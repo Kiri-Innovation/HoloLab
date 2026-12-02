@@ -1,7 +1,8 @@
+import { mediaVariant, PreviewQualityVideo, SourceUnavailable } from "./PreviewMedia";
+import { usePreviewIsFullscreen } from "./PreviewFullscreenContext";
 import { colmap4dUrl } from './colmap4dUrls';
 import { Colmap4DPreview } from "./Colmap4DPreview";
 import { MediaResolution } from "./MediaResolution";
-import { VideoResolution } from "./VideoResolution";
 // In-canvas preview drawers.
 //
 // Each viewer takes a fully-resolved fetch URL (the gateway's
@@ -684,12 +685,50 @@ function summariseListing(summary: HandleSummary): {
 // Concrete viewers
 // ---------------------------------------------------------------------------
 
+function QualityImage({ source, src, thumbnail: Thumbnail = DeferredProxyImage, ...props }:
+  React.ImgHTMLAttributes<HTMLImageElement> & {
+    source: string; src: string;
+    thumbnail?: typeof DeferredProxyImage;
+  }) {
+  const fullscreen = usePreviewIsFullscreen();
+  const upgrade = fullscreen && source !== src;
+  const [loaded, setLoaded] = useState<string>();
+  const [failed, setFailed] = useState<string>();
+  useEffect(() => {
+    if (!upgrade) {
+      setLoaded(undefined);
+      setFailed(undefined);
+    }
+  }, [upgrade, source]);
+  const showSource = upgrade && loaded === source && failed !== source;
+  return <>
+    <Thumbnail {...props} src={src}
+      onLoad={event => { if (!showSource) props.onLoad?.(event); }}
+      style={showSource ? { ...props.style, display: "none" } : props.style} />
+    {upgrade && <img {...props} key={source} src={source} loading="lazy"
+      aria-hidden={!showSource || undefined}
+      style={showSource ? props.style : { ...props.style, position: "absolute", top: 0, width: 1, height: 1, opacity: 0 }}
+      onLoad={event => {
+        const image = event.currentTarget;
+        props.onLoad?.(event);
+        void image.decode().then(() => {
+          if (!image.isConnected) return;
+          setLoaded(source);
+        }).catch(() => { if (image.isConnected) setFailed(source); });
+      }}
+      onError={() => setFailed(source)} />}
+    {upgrade && failed === source && <SourceUnavailable />}
+  </>;
+}
+
 function VideoPreview({ url }: { url: string }) {
   const background = useVideoBackground();
   return (
     <div className="hl-video-preview hl-video-native" data-video-background={background} style={{ ...PREVIEW_SHELL, position: "relative" }}>
-      <video
-        src={url}
+      <PreviewQualityVideo
+        source={url}
+        showResolution
+        preview={mediaVariant(url, "_preview", "320x180", "fps=15&v=3-contain-even")}
         controls
         playsInline
         style={{
@@ -700,7 +739,7 @@ function VideoPreview({ url }: { url: string }) {
           borderRadius: "var(--radius-sm)",
         }}
       />
-      <VideoResolution src={url} />
+
       <VideoBackgroundButton mode={background} />
     </div>
   );
@@ -711,10 +750,11 @@ function ImagePreview({ url }: { url: string }) {
   return (
     <div style={{ ...PREVIEW_SHELL, position: "relative" }}>
       {/* Back only the image pixels; keep the surrounding shell unchanged. */}
-      <DeferredProxyImage
+      <QualityImage
         className="hl-image-background"
         key={url}
-        src={url}
+        source={url}
+        src={mediaVariant(url, "_thumb", "480x320", "at=0&unpadded=true")}
         onLoad={(event) => {
           const image = event.currentTarget;
           setSize({ src: url, width: image.naturalWidth, height: image.naturalHeight });
@@ -1672,9 +1712,11 @@ function VideoTile({ baseUrl, entry, isMaster, sync, onZoom, label, showResoluti
       }}
     >
       {deferred.active ? (
-        <video
-          ref={setRef}
-          src={previewUrl}
+        <PreviewQualityVideo
+          activeRef={setRef}
+          showResolution={showResolution}
+          preview={previewUrl}
+          source={`${baseUrl.replace(/\/$/, "")}/${encodedEntry}`}
           poster={thumbUrl}
           muted
           playsInline
@@ -1712,7 +1754,7 @@ function VideoTile({ baseUrl, entry, isMaster, sync, onZoom, label, showResoluti
           }}
         />
       )}
-      {showResolution && <VideoResolution src={`${baseUrl.replace(/\/$/, "")}/${encodedEntry}`} />}
+
       {label && (
         <div
           data-hl-tile-label={label}
@@ -1785,9 +1827,11 @@ function ZoomOverlay({
         justifyContent: "center",
       }}
     >
-      <video
-        ref={setRef}
-        src={videoUrl}
+      <PreviewQualityVideo
+        activeRef={setRef}
+        showResolution
+        source={videoUrl}
+        preview={mediaVariant(videoUrl, "_preview", `${PREVIEW_W}x${PREVIEW_H}`, `fps=${PREVIEW_FPS}&v=3-contain-even`)}
         poster={thumbUrl}
         muted
         playsInline
@@ -1804,7 +1848,7 @@ function ZoomOverlay({
           background: "var(--video-background)",
         }}
       />
-      <VideoResolution src={videoUrl} />
+
       <button
         type="button"
         onClick={onClose}
@@ -2550,7 +2594,9 @@ function FrameStripPreview({ baseUrl, handleId }: FrameStripProps) {
                   boxShadow: "0 1px 3px rgba(0,0,0,0.35)",
                 }}
               >
-                <LazyThumb
+                <QualityImage
+                  thumbnail={LazyThumb}
+                  source={rawFrameUrl(frameIdx)}
                   className="hl-image-background"
                   src={thumbUrl(frameIdx)}
                   alt={imageName}
@@ -2645,9 +2691,10 @@ function FrameZoomOverlay({
         zIndex: 10,
       }}
     >
-      <img
+      <QualityImage
         className="hl-image-background"
-        src={url}
+        source={url}
+        src={mediaVariant(url, "_thumb", "480x320", "at=0&unpadded=true")}
         alt={`frame ${index}`}
         style={{
           display: "block",
@@ -3042,7 +3089,9 @@ function NestedGroupCard({
               boxShadow: "0 1px 2px rgba(0,0,0,0.35)",
             }}
           >
-            <LazyThumb
+            <QualityImage
+              thumbnail={LazyThumb}
+              source={`${nodeRoot}/${dirSub}/${encodeURIComponent(group.name)}/${group.pathPrefix}${encodeURIComponent(imgName)}`}
               className="hl-image-background"
               // Depends on the fileserver's still-image branch in
               // ``_thumb_response`` (dropping ``-ss`` for jpg/png/…):
@@ -3218,7 +3267,9 @@ function NestedGroupDetail({
                   boxShadow: "0 1px 3px rgba(0,0,0,0.35)",
                 }}
               >
-                <LazyThumb
+                <QualityImage
+                  thumbnail={LazyThumb}
+                  source={`${dirBase}/${encodeURIComponent(group.name)}/${group.pathPrefix}${encodeURIComponent(imgName)}`}
                   className="hl-image-background"
                   // Same fileserver still-image-branch dependency as the
                   // outer card thumb above — keep the two call sites in
@@ -4113,9 +4164,10 @@ function RigTimelinePreview({ baseUrl }: { baseUrl: string }) {
   const htmlUrl = `${dir}/exposure_timeline_zoom.html`;
   return (
     <div style={{ ...PREVIEW_SHELL, position: "relative" }}>
-      <img
+      <QualityImage
         className="hl-image-background"
-        src={pngUrl}
+        source={pngUrl}
+        src={mediaVariant(pngUrl, "_thumb", "480x320", "at=0&unpadded=true")}
         alt="exposure timeline (full public overlap window)"
         style={{
           display: "block",

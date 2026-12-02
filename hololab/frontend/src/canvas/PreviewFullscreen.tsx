@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import "./previewFullscreen.css";
+import { connectPreviewFullscreenFrames } from "./previewFullscreenFrames";
+import { PreviewFullscreenContext } from "./PreviewFullscreenContext";
 
 const enterLabel = "全屏预览";
 const exitLabel = "退出全屏";
@@ -134,6 +136,19 @@ export function PreviewFullscreenSurface({ fullscreen, available, children }: {
   children: ReactNode;
 }) {
   const { surface, dialog, slot, opener, attempt } = fullscreen;
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const frameState = useRef<ReturnType<typeof connectPreviewFullscreenFrames> | null>(null);
+  useLayoutEffect(() => {
+    const element = surface.current;
+    if (!element) return;
+    const channel = connectPreviewFullscreenFrames(element, () => isPreviewFullscreen(element));
+    frameState.current = channel;
+    return () => {
+      if (isPreviewFullscreen(element)) channel.update(false);
+      channel.disconnect();
+      frameState.current = null;
+    };
+  }, [surface]);
   const restoreFocus = useCallback(() => {
     opener.current?.focus({ preventScroll: true });
     opener.current = null;
@@ -148,7 +163,7 @@ export function PreviewFullscreenSurface({ fullscreen, available, children }: {
     setViewportMode(element, null);
   }, [attempt, dialog, surface]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = surface.current;
     const layoutSlot = slot.current;
     const modal = dialog.current;
@@ -195,6 +210,8 @@ export function PreviewFullscreenSurface({ fullscreen, available, children }: {
       const next = isPreviewFullscreen(element);
       if (next === active) return;
       active = next;
+      setIsFullscreen(active);
+      frameState.current?.update(active);
       element.classList.toggle("nowheel", active);
       element.classList.toggle("nopan", active);
       element.classList.toggle("nodrag", active);
@@ -233,10 +250,14 @@ export function PreviewFullscreenSurface({ fullscreen, available, children }: {
       element.removeEventListener("keydown", onEscape);
       element.removeEventListener("fullscreenchange", sync);
       detachFrames();
+      if (active) frameState.current?.update(false);
       close(element, modal);
       layoutSlot.style.height = "";
       element.classList.remove("nowheel", "nopan", "nodrag");
-      if (active) restoreFocus();
+      if (active) {
+        setIsFullscreen(false);
+        restoreFocus();
+      }
     };
   }, [attempt, available, close, dialog, restoreFocus, slot, surface]);
 
@@ -248,7 +269,7 @@ export function PreviewFullscreenSurface({ fullscreen, available, children }: {
         onKeyDown={event => { if (isPreviewFullscreen(event.currentTarget)) event.stopPropagation(); }}
         onContextMenu={event => { if (isPreviewFullscreen(event.currentTarget)) event.stopPropagation(); }}>
         <div className="hl-preview-fullscreen-exit"><FullscreenButton label={exitLabel} exit onClick={() => close()} /></div>
-        {children}
+        <PreviewFullscreenContext.Provider value={isFullscreen}>{children}</PreviewFullscreenContext.Provider>
       </div>
     </dialog>
   </div>;
