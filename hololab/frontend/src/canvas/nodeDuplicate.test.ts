@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { duplicateNode } from "./nodeDuplicate";
+import type { CatalogPack, GraphEdge, GraphNode } from "../wire";
+import { duplicateInputs, duplicateNode, hydrateDraftEdge, serializeDraftEdge } from "./nodeDuplicate";
 
 describe("node duplicate", () => {
   it("copies editable algorithm configuration, selects the duplicate, and excludes execution results", () => {
@@ -13,5 +14,27 @@ describe("node duplicate", () => {
     expect(copied.data).not.toHaveProperty("runtime");
     expect(copied.data).not.toHaveProperty("previews");
     expect(copied.data).not.toHaveProperty("previewOpen");
+  });
+
+  it("ignores invalid edges and preserves the first valid wire's extensions", () => {
+    const definition = { tags: ["image"], storage: "file" };
+    const pack = {
+      name: "demo", version: "1", inputs: { in: definition }, outputs: { out: definition },
+    } as CatalogPack;
+    const edge = (id: string, source = "upstream", sourceHandle = "out"): GraphEdge => ({
+      id, source, sourceHandle, target: "original", targetHandle: "in",
+    });
+    const valid = { ...edge("valid"), annotation: { priority: [1, 2] }, extension: null };
+    const edges = [
+      edge("self", "original"), edge("missing", "missing"), edge("bad-port", "upstream", "bad"),
+      valid, edge("duplicate"), { ...edge("outbound", "original"), target: "upstream" },
+    ];
+    const context = {
+      edges, catalogByKey: new Map([["demo@1", pack]]),
+      nodes: ["original", "upstream"].map(id => ({ id, algorithm_name: "demo", algorithm_version: "1" }) as GraphNode),
+    };
+    const copies = duplicateInputs("original", "copy", edges.map(hydrateDraftEdge), context, new Set(), () => "new-edge");
+    expect(copies.map(serializeDraftEdge)).toEqual([{ ...valid, id: "new-edge", target: "copy" }]);
+    expect(serializeDraftEdge(hydrateDraftEdge(valid))).toEqual(valid);
   });
 });

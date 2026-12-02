@@ -649,6 +649,8 @@ class GraphEdgeOut(BaseModel):
     ``source_label[sourceHandle] → target_label[targetHandle]`` without
     cross-referencing the node array."""
 
+    model_config = ConfigDict(extra="allow")
+
     id: str
     source: str
     sourceHandle: str

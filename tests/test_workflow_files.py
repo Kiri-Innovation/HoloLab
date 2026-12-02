@@ -10,7 +10,7 @@ from hololab.gateway.workflow_files import (
     serialize,
     write_document,
 )
-from hololab.gateway.workflows import GraphNode, WorkflowGraph, WorkflowStore
+from hololab.gateway.workflows import GraphEdge, GraphNode, WorkflowGraph, WorkflowStore
 from hololab.persistence.db import open_database
 
 
@@ -33,6 +33,41 @@ def test_document_roundtrip_and_stability(tmp_path):
     other = document.model_copy(deep=True)
     other.graph.nodes[0].params = {"a": {"a": 3, "z": 2}, "z": 1}
     assert serialize(document) == serialize(other)
+
+
+def test_canvas_get_retains_edge_extensions(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from hololab.gateway.app import create_app
+
+    graph = WorkflowGraph(
+        nodes=[
+            GraphNode(id=i, algorithm_name="demo/pack", algorithm_version="1.0.0")
+            for i in ("up", "down")
+        ],
+        edges=[
+            GraphEdge.model_validate(
+                {
+                    "id": "wire",
+                    "source": "up",
+                    "sourceHandle": "out",
+                    "target": "down",
+                    "targetHandle": "in",
+                    "annotation": {"order": [2, 1]},
+                    "extension": None,
+                }
+            ),
+        ],
+    )
+    root = tmp_path / "workflows"
+    root.mkdir()
+    write_document(root / "w.workflow", WorkflowDocument(id="w", name="test", graph=graph))
+    with TestClient(create_app(db_path=tmp_path / "db.sqlite", workflows_dir=root)) as client:
+        response = client.get("/api/workflows/w")
+        assert response.status_code == 200, response.text
+        edge = response.json()["graph"]["edges"][0]
+        assert edge["annotation"] == {"order": [2, 1]}
+        assert "extension" in edge and edge["extension"] is None
 
 
 def test_future_version(tmp_path):

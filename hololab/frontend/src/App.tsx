@@ -130,7 +130,8 @@ import { NodeContextMenu, type NodeMenuPosition } from "./canvas/NodeContextMenu
 import { requestStopNode } from "./canvas/NodeRunControl";
 import { AlgorithmReplacementDialog } from "./canvas/AlgorithmReplacementDialog";
 import { samePorts, replacementBaselineFromGraph, replacementCandidates, replacementCandidatesFromConnections, replaceAlgorithm } from "./canvas/algorithmReplacement";
-import { duplicateNode } from "./canvas/nodeDuplicate";
+import { duplicateInputs, duplicateNode, hydrateDraftEdge, serializeDraftEdge } from "./canvas/nodeDuplicate";
+import { newId } from "./newId";
 import "./canvas/nodeContextMenu.css";
 import { PackPalette } from "./canvas/PackPalette";
 import { ComputeNodesPanel } from "./canvas/ComputeNodesPanel";
@@ -2032,9 +2033,12 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
 
   const duplicateNodeAtOffset = useCallback((source: Node<Record<string, unknown>>) => {
     setFitInitialGraph(false);
-    const copied = duplicateNode(source, mintId(source.type === "view" ? "view" : "n"));
+    const copied = duplicateNode(source, newId());
+    const inputs = duplicateInputs(source.id, copied.id, edges, connectionContext, viewIds, newId);
+    // Commit the node and its inputs in the same event so autosave sees one draft edit.
     setNodes(current => current.map(node => node.selected ? { ...node, selected: false } : node).concat(copied));
-  }, [setNodes]);
+    if (inputs.length) setEdges(current => current.concat(inputs));
+  }, [edges, connectionContext, viewIds, setNodes, setEdges]);
 
   const onNodeContextMenu = useCallback((event: React.MouseEvent, node: Node) => {
     event.preventDefault();
@@ -2456,13 +2460,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
           preview_open: previewOpenByGraphNode[n.id] ?? null,
         };
       }),
-      edges: edges.map((e) => ({
-        id: e.id,
-        source: e.source,
-        sourceHandle: e.sourceHandle ?? "",
-        target: e.target,
-        targetHandle: e.targetHandle ?? "",
-      })),
+      edges: edges.map(serializeDraftEdge),
     } as unknown as WorkflowGraph;
   }, [nodes, edges, previewOpenByGraphNode, pinnedParams, variables, variableValues]);
 
@@ -2569,17 +2567,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         );
       }
       setNodes(hydratedNodes);
-      setEdges(
-        graph.edges.map((ge) => ({
-          id: ge.id,
-          source: ge.source,
-          sourceHandle: ge.sourceHandle,
-          target: ge.target,
-          targetHandle: ge.targetHandle,
-          type: "typed",
-          data: {},
-        })),
-      );
+      setEdges(graph.edges.map(hydrateDraftEdge));
       // Defensive re-measure kick — see the useEffect below. We
       // record which node ids just got hydrated so the effect knows
       // to call ``updateNodeInternals`` on them once the DOM has
