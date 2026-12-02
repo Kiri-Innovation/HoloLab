@@ -1,9 +1,15 @@
-import type { WorkflowGraph } from "../wire";
+import type { GraphEdge, WorkflowGraph } from "../wire";
 
 export type DocumentState = { name: string; graph: WorkflowGraph };
 export type WorkflowOp = Record<string, any> & { op: string };
 const equal = (a: unknown, b: unknown) =>
   JSON.stringify(a) === JSON.stringify(b);
+function equalEdges(a: GraphEdge, b: GraphEdge): boolean {
+  // API labels are derived. Extension key order can differ after hydration.
+  return [...new Set([...Object.keys(a), ...Object.keys(b)])].every(
+    key => key === "source_label" || key === "target_label" || equal(a[key], b[key]),
+  );
+}
 const nodeFields = [
   "kind",
   "operation",
@@ -101,7 +107,7 @@ export function diffDocument(
   for (const edge of after.graph.edges) {
     const previous = edges.get(edge.id);
     if (!previous) ops.push({ op: "edge.add", edge });
-    else if (!equal(previous, edge))
+    else if (!equalEdges(previous, edge))
       ops.push({ op: "edge.set", id: edge.id, value: edge });
   }
   for (const field of graphFields) {

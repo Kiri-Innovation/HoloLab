@@ -673,6 +673,7 @@ export interface GraphNode {
 }
 
 export interface GraphEdge {
+  [key: string]: unknown;
   id: string;
   source: string;
   sourceHandle: string;
