@@ -24,6 +24,9 @@ for (const fallback of [false, true]) {
     const scene = surface.frameLocator("iframe").getByRole("textbox", { name: "Scene control" });
     await scene.fill("current scene state");
     const initialLoads = frameLoads;
+    const initialNodeHeight = await node.evaluate(element => element.offsetHeight);
+    const viewport = page.locator(".react-flow__viewport").first();
+    const initialTransform = await viewport.evaluate(element => element.style.transform);
 
     await entry.click();
     const active = surface.and(page.locator(fallback ? ":popover-open" : ":fullscreen"));
@@ -32,6 +35,14 @@ for (const fallback of [false, true]) {
       const rect = element.getBoundingClientRect();
       return [rect.x, rect.y, rect.width, rect.height].join() === [0, 0, innerWidth, innerHeight].join();
     })).toBe(true);
+    await expect.poll(() => node.evaluate(element => element.offsetHeight)).toBe(initialNodeHeight);
+    for (const button of ["left", "middle"] as const) {
+      await page.mouse.move(4, 90);
+      await page.mouse.down({ button });
+      await page.mouse.move(40, 100, { steps: 5 });
+      await page.mouse.up({ button });
+    }
+    expect(await viewport.evaluate(element => element.style.transform)).toBe(initialTransform);
     await expect(scene).toHaveValue("current scene state");
     await scene.press("Escape");
     await expect(active).toHaveCount(0);
