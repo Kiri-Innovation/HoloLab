@@ -61,7 +61,7 @@ export function usePreviewFullscreen() {
         const native = element.requestFullscreen();
         void native.then(() => {
           // Hosts can resolve after the viewport fallback has already opened.
-          if (document.fullscreenElement === element && (element.hasAttribute("data-preview-maximized")
+          if (document.fullscreenElement === element && (!attempt.current || element.hasAttribute("data-preview-maximized")
             || !element.hasAttribute("data-preview-fullscreen-available"))) {
             return document.exitFullscreen();
           }
@@ -205,6 +205,7 @@ export function PreviewFullscreenSurface({ fullscreen, available, children }: {
       } else {
         document.removeEventListener("focusin", holdFocus);
         detachFrames();
+        attempt.current = null;
         layoutSlot.style.height = "";
         restoreFocus();
       }
@@ -237,7 +238,7 @@ export function PreviewFullscreenSurface({ fullscreen, available, children }: {
       element.classList.remove("nowheel", "nopan", "nodrag");
       if (active) restoreFocus();
     };
-  }, [available, close, dialog, restoreFocus, slot, surface]);
+  }, [attempt, available, close, dialog, restoreFocus, slot, surface]);
 
   return <div ref={slot}>
     <dialog ref={dialog} className="hl-preview-dialog" aria-label={enterLabel}>
