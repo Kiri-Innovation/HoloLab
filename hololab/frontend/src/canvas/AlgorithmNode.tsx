@@ -1,3 +1,4 @@
+import { PreviewFullscreenButton, usePreviewFullscreen } from "./PreviewFullscreen";
 import { CapabilityContext } from "./EnvironmentChecks";
 import { canonicalPackageName } from "../packageIdentity";
 import { newId } from "../newId";
@@ -440,9 +441,16 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
     : undefined;
   const runBlockReason = inputProblem ?? upstreamProblem ?? environmentProblem;
   const runState = runtime?.state;
+  const fullscreen = usePreviewFullscreen();
+  const [showCropOutput, setShowCropOutput] = useState(false);
+  const [showCompositionOutput, setShowCompositionOutput] = useState(false);
   const previewSelection = useNodePreviewSelection(data as AlgorithmNodeData);
   const { defaultNodeViewer, expandables, currentPreview } = previewSelection;
   const expanded = currentPreview?.name ?? null;
+  const isComposition = canonicalPackageName(pack.name) === "kiri/compose-video";
+  const isCrop = canonicalPackageName(pack.name) === "kiri/image-crop";
+  const showFullscreen = (previewSelection.outputFullscreen || previewSelection.packFullscreen)
+    && (!expanded || ((!isComposition || showCompositionOutput) && (!isCrop || showCropOutput)));
   const width =
     (defaultNodeViewer || expanded)
       ? NODE_WIDTH_EXPANDED
@@ -453,7 +461,6 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
   // separately updated dispatch id cannot establish that this job is historical.
   const historicalOnly = Boolean(!readOnly && runtime?.historical_only);
 
-  const [showCompositionOutput, setShowCompositionOutput] = useState(false);
   const [runClickPending, setRunClickPending] = useState(false);
   const [runErrorMsg, setRunErrorMsg] = useState<string | null>(null);
   // React state is committed after this click handler returns.  A ref closes
@@ -754,6 +761,7 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
               computeNode={artifactComputeNode}
             />
           )}
+          {showFullscreen && <PreviewFullscreenButton fullscreen={fullscreen} />}
           {expandables.length > 0 && (
             <button
               type="button"
@@ -781,17 +789,17 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
       {inputProblem && firstArtifactTarget && <div data-hl-historical-preview="" style={{padding: "6px 12px", fontSize: "var(--fs-xs)", color: "var(--text-muted)", overflowWrap: "anywhere"}}>
         历史运行产物 · 不代表当前配置可运行
       </div>}
-      {canonicalPackageName(pack.name) === "kiri/compose-video" && expanded ? <>
+      {isComposition && expanded ? <>
         <ComposeVideoEditor id={id} readOnly={readOnly} />
         <details className="nodrag" onToggle={e=>setShowCompositionOutput(e.currentTarget.open)} style={{padding:8,fontSize:"var(--fs-xs)"}}><summary>上次运行产物</summary>
-          {showCompositionOutput && <NodePreviews data={data as AlgorithmNodeData} selection={previewSelection} onRun={runBlockReason ? undefined : () => dispatchRunNode(id)} />}
+          {showCompositionOutput && <NodePreviews data={data as AlgorithmNodeData} selection={previewSelection} fullscreen={fullscreen} onRun={runBlockReason ? undefined : () => dispatchRunNode(id)} />}
         </details>
-      </> : canonicalPackageName(pack.name) === "kiri/image-crop" && expanded ? <>
+      </> : isCrop && expanded ? <>
         <ImageCropEditor id={id} readOnly={readOnly} />
-        <details className="nodrag" style={{padding:8,fontSize:"var(--fs-xs)"}}><summary>上次运行产物</summary>
-          <NodePreviews data={data as AlgorithmNodeData} selection={previewSelection} onRun={runBlockReason ? undefined : () => dispatchRunNode(id)} />
+        <details className="nodrag" onToggle={e=>setShowCropOutput(e.currentTarget.open)} style={{padding:8,fontSize:"var(--fs-xs)"}}><summary>上次运行产物</summary>
+          <NodePreviews data={data as AlgorithmNodeData} selection={previewSelection} fullscreen={fullscreen} fullscreenAvailable={showFullscreen} onRun={runBlockReason ? undefined : () => dispatchRunNode(id)} />
         </details>
-      </> : <NodePreviews data={data as AlgorithmNodeData} selection={previewSelection} onRun={runBlockReason ? undefined : () => dispatchRunNode(id)} />}
+      </> : <NodePreviews data={data as AlgorithmNodeData} selection={previewSelection} fullscreen={fullscreen} onRun={runBlockReason ? undefined : () => dispatchRunNode(id)} />}
     </div>
   );
 

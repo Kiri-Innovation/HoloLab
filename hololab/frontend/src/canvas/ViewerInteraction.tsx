@@ -1,3 +1,4 @@
+import { isPreviewFullscreen } from "./PreviewFullscreen";
 import { useEffect, useRef, useState, type ReactNode, type RefObject, type MouseEvent as ReactMouseEvent } from "react";
 
 const SCROLL_GATE_ID = "hololab-host-scroll-gate";
@@ -95,7 +96,8 @@ export function ViewerInteractionShield({ activate, forwardCanvasDrag = false }:
 }) {
   const start = useRef<{x: number; y: number} | null>(null);
   return <div onPointerDown={event => { if (forwardCanvasDrag) event.stopPropagation(); }} onMouseDown={event => {
-    if (!forwardCanvasDrag || event.button !== 0) return;
+    start.current = null;
+    if (!forwardCanvasDrag || event.button !== 0 || isPreviewFullscreen(event.currentTarget)) return;
     start.current = {x: event.clientX, y: event.clientY};
     const pane = event.currentTarget.closest(".react-flow")?.querySelector(".react-flow__pane");
     if (!pane) return;
