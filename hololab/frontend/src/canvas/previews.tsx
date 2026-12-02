@@ -1,3 +1,4 @@
+import { useVideoProgress, videoSliderGesture } from "./VideoProgress";
 import { mediaVariant, PreviewQualityVideo, SourceLoading, SourceUnavailable } from "./PreviewMedia";
 import { usePreviewIsFullscreen } from "./PreviewFullscreenContext";
 import { colmap4dUrl } from './colmap4dUrls';
@@ -1538,7 +1539,7 @@ function VideoGridPreview({
   }
   if (state.kind === "err") {
     return (
-      <div style={PREVIEW_SHELL}>
+      <div style={PREVIEW_SHELL} data-preview-load-failed="">
         <Status text={`load failed: ${state.message}`} kind="error" />
         <div style={{ textAlign: "center", marginTop: 4 }}>
           <RetryLink onRetry={retry.bump} />
@@ -1933,6 +1934,7 @@ interface ControlsProps {
  */
 function VideoArrayControls({ sync }: ControlsProps) {
   const disabled = sync.duration <= 0;
+  const progress = useVideoProgress(sync.duration, sync.seek);
 
   // Track the pre-drag playing state so pointerup can restore it —
   // matches YouTube / Vimeo / QuickTime: drag pauses immediately,
@@ -1982,11 +1984,7 @@ function VideoArrayControls({ sync }: ControlsProps) {
       // release point (the throttled writes might have skipped it).
       if (rafRef.current !== null) {
         cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
-      }
-      const finalV = scrubTargetRef.current;
-      if (Number.isFinite(finalV)) {
-        syncRef.current.seek(finalV);
+        flushScrub();
       }
       // ``sync.seek`` set ``sync.currentTime = finalV`` on the same
       // event tick, so releasing ``dragValue`` in the same batch
@@ -1997,15 +1995,29 @@ function VideoArrayControls({ sync }: ControlsProps) {
     };
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
+    window.addEventListener("blur", onUp);
     return () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("blur", onUp);
     };
-  }, []);
+  }, [flushScrub]);
 
   const atEnd = sync.duration > 0 && sync.currentTime >= sync.duration - 0.05;
   const sliderValue =
     dragValue !== null ? dragValue : Math.min(sync.currentTime, sync.duration || 0);
+
+  const change = (value: number) => {
+    scrubTargetRef.current = value;
+    progress.change(value);
+    if (!draggingRef.current) {
+      syncRef.current.seek(value);
+      return;
+    }
+    setDragValue(value);
+    if (rafRef.current === null) rafRef.current = requestAnimationFrame(flushScrub);
+  };
 
   return (
     <div
@@ -2020,6 +2032,7 @@ function VideoArrayControls({ sync }: ControlsProps) {
         fontSize: 11,
       }}
     >
+      {progress.bridge}
       <button
         type="button"
         onClick={sync.togglePlay}
@@ -2055,49 +2068,25 @@ function VideoArrayControls({ sync }: ControlsProps) {
         step={0.01}
         value={sliderValue}
         disabled={disabled}
-        onChange={(e) => {
-          const v = Number.parseFloat(e.target.value);
-          scrubTargetRef.current = v;
-          if (draggingRef.current) {
-            // Slider tracks the drag *immediately* via dragValue;
-            // media seeks queue behind a single rAF so 21 tiles
-            // don't stampede.
-            setDragValue(v);
-            if (rafRef.current === null) {
-              rafRef.current = requestAnimationFrame(flushScrub);
-            }
-          } else {
-            // Bare click on the track (no pointerdown+drag) — commit
-            // instantly. (In practice pointerdown always fires
-            // first, but a keyboard-arrow-driven change is a click
-            // in this sense and hitting seek() is the right thing.)
-            syncRef.current.seek(v);
-          }
-        }}
+        onChange={event => change(event.currentTarget.valueAsNumber)}
         data-hl-scrub=""
         data-tooltip="跳转播放位置"
         aria-label="播放进度"
         className="nodrag nopan"
-        // Pause immediately on any interaction (click or drag) so
-        // the playhead doesn't advance while the user is choosing
-        // a position — resume happens on the window pointerup
-        // handler above. Only ``stopPropagation`` here, never
-        // ``preventDefault``: preventing the default kills the
-        // browser's native range-slider drag tracking entirely.
-        onPointerDown={(e) => {
-          e.stopPropagation();
-          if (disabled) return;
-          draggingRef.current = true;
-          wasPlayingRef.current = syncRef.current.playing;
-          if (syncRef.current.playing) syncRef.current.pause();
-          // Seed dragValue with the current playhead so the very
-          // first render during drag has a defined thumb position
-          // (React's re-render for setDragValue is scheduled but
-          // the initial slider paint uses sliderValue derived here).
-          setDragValue(syncRef.current.currentTime);
-          scrubTargetRef.current = syncRef.current.currentTime;
-        }}
+        {...videoSliderGesture({
+          change,
+          finish: progress.finish,
+          start(id, control) {
+            progress.start(id, control);
+            draggingRef.current = true;
+            wasPlayingRef.current = syncRef.current.playing;
+            if (syncRef.current.playing) syncRef.current.pause();
+            setDragValue(syncRef.current.currentTime);
+            scrubTargetRef.current = syncRef.current.currentTime;
+          },
+        })}
         style={{
+          touchAction: "none",
           flex: 1,
           minWidth: 0,
           cursor: disabled ? "default" : "pointer",

@@ -381,7 +381,7 @@ export function NodeViewerFrame({
     );
   }
   if (assetError) {
-    return <div style={{ padding: 12, color: "var(--status-failed)", fontSize: 11 }}>{assetError}</div>;
+    return <div data-preview-load-failed="" style={{ padding: 12, color: "var(--status-failed)", fontSize: 11 }}>{assetError}</div>;
   }
   return (
     <div ref={wrapperRef} tabIndex={-1} className={activated && trackpadNavigation ? "nowheel" : undefined} data-viewer-interaction={activated ? "active" : "inactive"} data-wheel-owner={activated ? "local" : undefined} style={{ position: "relative", outline: "none" }}>

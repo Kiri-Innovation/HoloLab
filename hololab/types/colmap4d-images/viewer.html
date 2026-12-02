@@ -14,6 +14,9 @@ body { margin: 0; display: flex; flex-direction: column; height: 100vh; }
 #partitions button { min-width: 22px; height: 20px; padding: 0; }
 #partition-label { flex: 1; text-align: center; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #status { z-index: 1; background: #171717dd; padding: 4px; }
+#video-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 3px; }
+#video-progress { flex: 1; min-width: 4rem; }
+#video-volume { width: 3rem; }
 #cameras { padding: 6px 8px; }
 button, select, input { accent-color: #aaa; color: inherit; background: #292929; border: 1px solid #555; border-radius: 3px; }
 button, select { padding: 4px 8px; } button { min-width: 54px; }
@@ -22,6 +25,13 @@ label { display: inline-flex; gap: 4px; align-items: center; }
 </style>
 <nav id="partitions" aria-label="Fan-out partitions" hidden><button id="previous" aria-label="previous element">‹</button><span id="partition-label"></span><button id="next" aria-label="next element">›</button></nav>
 <div id="stage"><video id="video" controls muted playsinline loop preload="auto"></video><span id="status" role="status">Waiting for sequence…</span></div>
+<div id="video-controls" hidden>
+  <button id="video-play" type="button">Play</button>
+  <input id="video-progress" type="range" aria-label="Playback progress">
+  <button id="video-mute" type="button">Unmute</button>
+  <input id="video-volume" type="range" min="0" max="1" step="0.05" value="0" aria-label="Volume">
+  <button id="video-fullscreen" type="button">Fullscreen</button>
+</div>
 <div id="cameras" hidden><label>Camera <select id="camera" aria-label="Camera"></select></label></div>
 <script type="module">
 import {safeName, readImages, readTimes, legacyImages, groupImages, partitions} from './sequence.js';
@@ -30,6 +40,26 @@ import {PreviewCache} from './preview-cache.js';
 const $ = id => document.getElementById(id);
 const video = $('video'), status = $('status'), camera = $('camera'), pager = $('partitions');
 const cache = new PreviewCache();
+import('/viewer-video.js').then(({connectVideoProgress}) => {
+  connectVideoProgress(video, $('video-progress'));
+  video.controls = false;
+  $('video-controls').hidden = false;
+  const play = $('video-play'), mute = $('video-mute'), volume = $('video-volume');
+  play.onclick = () => video.paused ? void video.play().catch(() => {}) : video.pause();
+  mute.onclick = () => { video.muted = !video.muted; };
+  volume.oninput = () => { video.volume = volume.valueAsNumber; video.muted = false; };
+  video.addEventListener('play', () => { play.textContent = 'Pause'; });
+  video.addEventListener('pause', () => { play.textContent = 'Play'; });
+  video.addEventListener('volumechange', () => {
+    volume.value = String(video.muted ? 0 : video.volume);
+    mute.textContent = video.muted ? 'Unmute' : 'Mute';
+  });
+  $('video-fullscreen').hidden = !document.fullscreenEnabled;
+  $('video-fullscreen').onclick = () => {
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+    else void document.body.requestFullscreen?.().catch(() => {});
+  };
+}).catch(() => { /* Older installations keep their native controls. */ });
 let base = '', members = [], page = 0, preferred = '', currentKey = '', generation = 0;
 let listingController, viewController, task, objectUrl, warmTimer, resume = false;
 const urlFor = (root, name) => root + '/' + name.split('/').map(encodeURIComponent).join('/');

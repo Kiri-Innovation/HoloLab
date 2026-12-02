@@ -7,10 +7,15 @@ let current;
 
 /** Follow the fullscreen state of the owned same-origin canvas preview. */
 export function subscribePreviewFullscreen(onChange) {
+  return subscribePreviewState(({ isFullscreen }) => onChange({ isFullscreen }));
+}
+
+/** Follow both fullscreen and parallel state for the owning preview. */
+export function subscribePreviewState(onChange) {
   const subscriber = { onChange };
   subscribers.add(subscriber);
   if (!disconnect) disconnect = connect();
-  if (current !== undefined) onChange({ isFullscreen: current });
+  if (current !== undefined) onChange({ ...current });
   return () => {
     subscribers.delete(subscriber);
     if (!subscribers.size) disconnect?.();
@@ -29,9 +34,10 @@ function connect() {
       || data.token !== token || typeof data.payload?.isFullscreen !== "boolean") return;
     host = event.source;
     const { isFullscreen } = data.payload;
-    if (current === isFullscreen) return;
-    current = isFullscreen;
-    for (const subscriber of subscribers) subscriber.onChange({ isFullscreen });
+    const isParallelPreview = isFullscreen && data.payload.isParallelPreview === true;
+    if (current?.isFullscreen === isFullscreen && current.isParallelPreview === isParallelPreview) return;
+    current = { isFullscreen, isParallelPreview };
+    for (const subscriber of subscribers) subscriber.onChange({ ...current });
   };
   window.addEventListener("message", receive);
   let parent = window;

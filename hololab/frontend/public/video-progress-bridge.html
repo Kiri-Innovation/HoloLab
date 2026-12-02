@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Video progress channel</title></head>
+<body>
+<script type="module">
+  import { connectViewerBus } from '/colmaputil/viewerBus.js';
+  const topic = 'hololab:video/progress';
+  const bus = connectViewerBus();
+  bus.subscribe(topic, progress => {
+    parent.postMessage({ type: 'hololab-native-video-progress', progress }, location.origin);
+  });
+  let pending;
+  let timer;
+  function flush() {
+    if (bus.publish(topic, pending)) {
+      clearInterval(timer);
+      timer = undefined;
+    } else if (timer === undefined) {
+      const started = performance.now();
+      timer = setInterval(() => {
+        flush();
+        if (performance.now() - started > 2000) {
+          clearInterval(timer);
+          timer = undefined;
+        }
+      }, 50);
+    }
+  }
+  window.addEventListener('pagehide', () => clearInterval(timer), { once: true });
+  window.addEventListener('message', event => {
+    if (event.source !== parent || event.origin !== location.origin ||
+      event.data?.type !== 'hololab-native-video-progress') return;
+    const { progress } = event.data;
+    if (typeof progress === 'number' && progress >= 0 && progress <= 1) {
+      pending = progress;
+      flush();
+    }
+  });
+</script>
+</body>
+</html>
