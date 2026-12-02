@@ -1,0 +1,55 @@
+import { expect, test } from "@playwright/test";
+
+for (const fallback of [false, true]) {
+  test(`maximizes the mounted result preview and restores it (${fallback ? "permission denied" : "native"})`, async ({ page }) => {
+    if (fallback) {
+      await page.addInitScript(() => {
+        HTMLElement.prototype.requestFullscreen = () => Promise.reject(new DOMException("Denied", "NotAllowedError"));
+      });
+    }
+    let frameLoads = 0;
+    await page.route("**/api/types/custom/assets/viewer/index.html?*", route => {
+      frameLoads++;
+      return route.fulfill({
+        contentType: "text/html",
+        body: '<input aria-label="Scene control" value="initial">',
+      });
+    });
+    await page.goto("/e2e/fixtures/inspector-preview.html?mode=type-viewer&theme=dark");
+    const node = page.locator(".react-flow__node");
+    const footer = node.locator("[data-hl-node-footer]");
+    const entry = footer.getByRole("button", { name: "全屏预览", exact: true });
+    await expect(entry.locator("+ button")).toHaveAttribute("aria-expanded", "true");
+    const surface = node.locator(".hl-preview-surface");
+    const scene = surface.frameLocator("iframe").getByRole("textbox", { name: "Scene control" });
+    await scene.fill("current scene state");
+    const initialLoads = frameLoads;
+
+    await entry.click();
+    const active = surface.and(page.locator(fallback ? ":popover-open" : ":fullscreen"));
+    await expect(active).toBeVisible();
+    await expect.poll(() => active.evaluate(element => {
+      const rect = element.getBoundingClientRect();
+      return [rect.x, rect.y, rect.width, rect.height].join() === [0, 0, innerWidth, innerHeight].join();
+    })).toBe(true);
+    await expect(scene).toHaveValue("current scene state");
+    await scene.press("Escape");
+    await expect(active).toHaveCount(0);
+    await expect(entry).toBeFocused();
+
+    await entry.click();
+    await expect(active).toBeVisible();
+    await active.getByRole("button", { name: "退出全屏" }).click();
+    await expect(active).toHaveCount(0);
+    await expect(scene).toHaveValue("current scene state");
+    expect(frameLoads).toBe(initialLoads);
+  });
+}
+
+for (const mode of ["empty", "unsupported"]) {
+  test(`omits the fullscreen entry for a ${mode} result`, async ({ page }) => {
+    await page.goto(`/e2e/fixtures/inspector-preview.html?mode=${mode}`);
+    await expect(page.locator("[data-hl-node-footer] button[aria-expanded]")).toBeVisible();
+    await expect(page.getByRole("button", { name: "全屏预览", exact: true })).toHaveCount(0);
+  });
+}

@@ -1,3 +1,4 @@
+import { PreviewFullscreenSurface, type usePreviewFullscreen } from "./PreviewFullscreen";
 import { packAssetUrl } from "../packageIdentity";
 // Shared preview policy and composition. Low-level viewers remain unchanged.
 import { useEffect, useMemo, useState } from "react";
@@ -123,12 +124,27 @@ export function useNodePreviewSelection(data: AlgorithmNodeData, defaultOpen = f
     requestedPreview?.kind === "info" && preferredPreview?.kind === "viewer"
       ? preferredPreview
       : requestedPreview ?? (defaultOpen ? preferredPreview : null);
-  return { defaultNodeViewer, defaultNodeViewerFrames, expandables, currentPreview };
+  const resultSpec = currentPreview?.target?.preview ?? currentPreview?.spec.preview;
+  const outputFullscreen = currentPreview?.kind === "viewer"
+    && Boolean(resultSpec && (resultSpec.entry || resultSpec.viewer !== "unregistered"))
+    && (currentPreview.target
+      ? !currentPreview.target.deleted
+      : Boolean(data.previewShards?.[currentPreview.name]?.length));
+  const packFullscreen = Boolean(defaultNodeViewer) && Boolean(
+    defaultNodeViewerFrames[defaultNodeViewerFrames.length - 1]?.node_id
+      ?? (defaultNodeViewer?.history_output
+        ? data.runtime?.node_id ?? previews?.[defaultNodeViewer.history_output]?.node_id
+        : null)
+      ?? assigned_node_id,
+  );
+  return { defaultNodeViewer, defaultNodeViewerFrames, expandables, currentPreview, outputFullscreen, packFullscreen };
 }
 
-export function NodePreviews({ data, selection, onRun, inspector = false }: {
+export function NodePreviews({ data, selection, fullscreen, fullscreenAvailable = selection.outputFullscreen || selection.packFullscreen, onRun, inspector = false }: {
   data: AlgorithmNodeData;
   selection: ReturnType<typeof useNodePreviewSelection>;
+  fullscreen: ReturnType<typeof usePreviewFullscreen>;
+  fullscreenAvailable?: boolean;
   onRun?: () => Promise<void>;
   inspector?: boolean;
 }) {
@@ -157,7 +173,7 @@ export function NodePreviews({ data, selection, onRun, inspector = false }: {
       proxy_url: `/proxy/${encodeURIComponent(runtime.node_id)}/w/${encodeURIComponent(runtime.workflow_id)}/j/${encodeURIComponent(runtime.job_id)}/${encodeURIComponent(defaultNodeViewer.history_output)}`,
     }
     : null;
-  return <>
+  return <PreviewFullscreenSurface fullscreen={fullscreen} available={fullscreenAvailable}>
       {inspector && !currentPreview && !defaultNodeViewer && <p className="hl-preview-empty">No preview output is available for this node.</p>}
       {expanded && currentPreview && (
         <div
@@ -172,6 +188,7 @@ export function NodePreviews({ data, selection, onRun, inspector = false }: {
           // mode, zoom in mouse mode. Embedded viewers opt out through
           // their explicit ``data-wheel-owner="local"`` containers.
           className="nodrag hl-preview-drawer"
+          data-preview-information={selection.outputFullscreen ? undefined : ""}
           style={{
             padding: 8,
             borderTop: "1px solid var(--border)",
@@ -421,6 +438,7 @@ export function NodePreviews({ data, selection, onRun, inspector = false }: {
       {defaultNodeViewer && (
         <div
           className="nodrag"
+          data-preview-information={selection.packFullscreen ? undefined : ""}
           style={{
             padding: 8,
             borderTop: "1px solid var(--border)",
@@ -453,5 +471,5 @@ export function NodePreviews({ data, selection, onRun, inspector = false }: {
           />
         </div>
       )}
-  </>;
+  </PreviewFullscreenSurface>;
 }

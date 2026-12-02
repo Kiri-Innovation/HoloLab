@@ -11,5 +11,5 @@ export function shouldPanWheel(enabled: boolean, event: Pick<WheelEvent, "ctrlKe
  * Keep `nowheel` on owners which also need XYFlow's native zoom isolation.
  */
 export function keepsExistingWheelBehavior(target: EventTarget | null): boolean {
-  return target instanceof Element && Boolean(target.closest('[data-wheel-owner="local"]'));
+  return target instanceof Element && Boolean(target.closest('[data-wheel-owner="local"], .hl-preview-surface:is(:fullscreen, [popover])'));
 }

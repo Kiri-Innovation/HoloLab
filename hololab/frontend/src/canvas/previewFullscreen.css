@@ -1,0 +1,55 @@
+.hl-preview-surface {
+  display: contents;
+}
+
+.hl-preview-fullscreen-exit {
+  display: none;
+}
+
+.hl-preview-surface:is(:fullscreen, [popover]:popover-open) {
+  display: block;
+  position: fixed;
+  inset: 0;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0 var(--space-2) var(--space-2);
+  border: 0;
+  background: var(--surface);
+  color: var(--text);
+  overflow: auto;
+  overscroll-behavior: contain;
+  outline: none;
+}
+
+.hl-preview-surface:is(:fullscreen, [popover]:popover-open) > .hl-preview-fullscreen-exit {
+  display: flex;
+  justify-content: flex-end;
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  padding: var(--space-1);
+  background: var(--surface);
+}
+
+.hl-preview-surface:is(:fullscreen, [popover]:popover-open) > [data-preview-information] {
+  display: none;
+}
+
+.hl-preview-surface:is(:fullscreen, [popover]:popover-open) iframe,
+.hl-preview-surface:is(:fullscreen, [popover]:popover-open) [data-viewer-interaction]:has(> iframe) {
+  height: max(160px, calc(100dvh - 7rem)) !important;
+}
+
+.hl-preview-surface:is(:fullscreen, [popover]:popover-open) .hl-video-native > video,
+.hl-preview-surface:is(:fullscreen, [popover]:popover-open) img[alt="preview"] {
+  max-height: max(160px, calc(100dvh - 7rem)) !important;
+}
+
+.hl-preview-surface:is(:fullscreen, [popover]:popover-open) img[alt="preview"] {
+  width: 100%;
+  object-fit: contain;
+}
