@@ -2008,9 +2008,9 @@ function VideoArrayControls({ sync }: ControlsProps) {
   const sliderValue =
     dragValue !== null ? dragValue : Math.min(sync.currentTime, sync.duration || 0);
 
-  const change = (value: number) => {
+  const change = (value: number, moved = false) => {
     scrubTargetRef.current = value;
-    progress.change(value);
+    progress.change(value, moved);
     if (!draggingRef.current) {
       syncRef.current.seek(value);
       return;
@@ -2076,8 +2076,8 @@ function VideoArrayControls({ sync }: ControlsProps) {
         {...videoSliderGesture({
           change,
           finish: progress.finish,
-          start(id, control) {
-            progress.start(id, control);
+          start(slider, id, control) {
+            progress.start(slider, id, control);
             draggingRef.current = true;
             wasPlayingRef.current = syncRef.current.playing;
             if (syncRef.current.playing) syncRef.current.pause();

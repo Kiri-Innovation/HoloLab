@@ -5,7 +5,7 @@ type State = { selected: HTMLElement[]; active: boolean; limit: boolean };
 const empty: State = { selected: [], active: false, limit: false };
 const canvases = new WeakMap<Element, ReturnType<typeof createSelection>>();
 
-function createSelection() {
+function createSelection(canvas: Element) {
   let state = empty;
   let opener: HTMLButtonElement | undefined;
   const listeners = new Set<() => void>();
@@ -14,6 +14,7 @@ function createSelection() {
     for (const listener of listeners) listener();
   };
   return {
+    canvas,
     read: () => state,
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -62,7 +63,7 @@ export function bindParallelPreview(element: HTMLElement) {
   if (!canvas) return;
   let selection = canvases.get(canvas);
   if (!selection) {
-    selection = createSelection();
+    selection = createSelection(canvas);
     canvases.set(canvas, selection);
   }
   return selection;
@@ -106,6 +107,20 @@ export function ParallelPreviewControls({ selection, state }: { selection: Selec
       if (toolbar.contains(event.target) || selection.read().selected.some(cell => cell.contains(event.target as Node))) return;
       toolbar.querySelector("button")?.focus({ preventScroll: true });
     };
+    const position = () => {
+      if (state.active) return;
+      const bounds = selection.canvas.getBoundingClientRect();
+      toolbar.style.left = `${bounds.left + bounds.width / 2}px`;
+      toolbar.style.bottom = `${Math.max(12, window.innerHeight - bounds.bottom + 12)}px`;
+      toolbar.style.maxWidth = `${Math.max(0, bounds.width - 16)}px`;
+    };
+    const resize = new ResizeObserver(position);
+    if (!state.active) {
+      resize.observe(selection.canvas);
+      window.addEventListener("resize", position);
+      document.addEventListener("scroll", position, true);
+      position();
+    }
     document.addEventListener("keydown", escape, true);
     if (state.active) {
       showPreviewPopover(toolbar);
@@ -116,6 +131,12 @@ export function ParallelPreviewControls({ selection, state }: { selection: Selec
       document.removeEventListener("keydown", escape, true);
       document.removeEventListener("focusin", holdFocus);
       hidePreviewPopover(toolbar);
+      resize.disconnect();
+      window.removeEventListener("resize", position);
+      document.removeEventListener("scroll", position, true);
+      toolbar.style.removeProperty("left");
+      toolbar.style.removeProperty("bottom");
+      toolbar.style.removeProperty("max-width");
     };
   }, [selection, state.active, toolbar]);
   return createPortal(<>{state.active && <div className="hl-parallel-shield" aria-hidden="true" />}
