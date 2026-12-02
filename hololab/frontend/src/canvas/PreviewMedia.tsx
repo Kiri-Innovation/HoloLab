@@ -1,3 +1,4 @@
+import "./previewSourceLoading.css";
 import { useLayoutEffect, useRef, useState, type VideoHTMLAttributes } from "react";
 import { MediaResolution } from "./MediaResolution";
 import { usePreviewIsFullscreen } from "./PreviewFullscreenContext";
@@ -12,8 +13,24 @@ export function mediaVariant(source: string, route: "_thumb" | "_preview", size:
   return `${match[1]}/${route}/${size}/${match[2]}${url.search}`;
 }
 
-export function SourceUnavailable() {
-  return <span role="status" className="hl-preview-source-status">原文件无法播放或显示，正在使用预览版本</span>;
+export function SourceLoading({ kind }: { kind: "image" | "video" }) {
+  const label = kind === "image" ? "正在加载原图" : "正在加载原视频";
+  return <span className="hl-preview-source-loading">
+    <span>
+      <span role="status">{label}</span>
+      <progress aria-label={label} />
+    </span>
+  </span>;
+}
+
+export function SourceUnavailable({ retry }: { retry?: () => void }) {
+  return <span className="hl-preview-source-status">
+    <span role="status">原文件无法播放或显示，正在使用预览版本</span>
+    {retry && <button className="nodrag nopan hl-button--ghost" type="button" onClick={event => {
+      event.stopPropagation();
+      retry();
+    }}>重试</button>}
+  </span>;
 }
 
 type VideoProps = VideoHTMLAttributes<HTMLVideoElement> & {
@@ -47,7 +64,11 @@ function mediaTime(time: number, video: HTMLVideoElement) {
   return Math.min(time, video.duration);
 }
 
-export function PreviewQualityVideo({ source, preview, activeRef, showResolution, style, ...props }: VideoProps) {
+export function PreviewQualityVideo(props: VideoProps) {
+  return <QualityVideo key={JSON.stringify([props.source, props.preview])} {...props} />;
+}
+
+function QualityVideo({ source, preview, activeRef, showResolution, style, ...props }: VideoProps) {
   const fullscreen = usePreviewIsFullscreen();
   const wantsSource = fullscreen && source !== preview;
   const [sourceVisible, setSourceVisible] = useState(false);
@@ -69,6 +90,7 @@ export function PreviewQualityVideo({ source, preview, activeRef, showResolution
   useLayoutEffect(() => {
     const normal = low.current;
     const original = high.current;
+    if (!wantsSource) setFailed(false);
     if (!normal || !original) return;
     const swap = (from: HTMLVideoElement, to: HTMLVideoElement, useSource: boolean) => {
       const playing = !from.paused && !from.ended;
@@ -97,7 +119,6 @@ export function PreviewQualityVideo({ source, preview, activeRef, showResolution
     };
     if (!wantsSource) {
       if (playingSource.current) swap(original, normal, false);
-      setFailed(false);
       return;
     }
     let seekPrepared = false;
@@ -121,21 +142,17 @@ export function PreviewQualityVideo({ source, preview, activeRef, showResolution
       if (playingSource.current) swap(original, normal, false);
       setFailed(true);
     };
-    const timeout = window.setTimeout(() => {
-      if (!playingSource.current) fail();
-    }, 15000);
     original.addEventListener("canplay", ready);
     original.addEventListener("seeked", ready);
     original.addEventListener("error", fail);
     if (original.error) fail();
     else ready();
     return () => {
-      window.clearTimeout(timeout);
       original.removeEventListener("canplay", ready);
       original.removeEventListener("seeked", ready);
       original.removeEventListener("error", fail);
     };
-  }, [wantsSource, preview, source, showResolution]);
+  }, [failed, wantsSource, preview, source, showResolution]);
 
   // Low quality stays mounted so exit restores a ready stream. Only the
   // foreground element drives grid time and controls.
@@ -148,9 +165,10 @@ export function PreviewQualityVideo({ source, preview, activeRef, showResolution
   const highProps = sourceVisible ? { ...props, onLoadedMetadata } : { ...props, onTimeUpdate: undefined, onEnded: undefined, onLoadedMetadata: undefined };
   return <>
     <video {...lowProps} ref={low} src={preview} style={sourceVisible ? { ...style, display: "none" } : style} />
-    {(wantsSource || sourceVisible) && <video {...highProps} ref={high} src={source} preload="auto"
+    {((wantsSource && !failed) || sourceVisible) && <video {...highProps} ref={high} src={source} preload="auto"
       style={sourceVisible ? style : { ...style, display: "none" }} />}
     {showResolution && size && <MediaResolution {...size} kind="video" besideBackground />}
-    {wantsSource && failed && <SourceUnavailable />}
+    {wantsSource && !sourceVisible && !failed && <SourceLoading kind="video" />}
+    {wantsSource && failed && <SourceUnavailable retry={() => setFailed(false)} />}
   </>;
 }
