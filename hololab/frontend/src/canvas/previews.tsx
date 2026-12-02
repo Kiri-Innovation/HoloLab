@@ -1,4 +1,4 @@
-import { mediaVariant, PreviewQualityVideo, SourceUnavailable } from "./PreviewMedia";
+import { mediaVariant, PreviewQualityVideo, SourceLoading, SourceUnavailable } from "./PreviewMedia";
 import { usePreviewIsFullscreen } from "./PreviewFullscreenContext";
 import { colmap4dUrl } from './colmap4dUrls';
 import { Colmap4DPreview } from "./Colmap4DPreview";
@@ -694,6 +694,7 @@ function QualityImage({ source, src, thumbnail: Thumbnail = DeferredProxyImage, 
   const upgrade = fullscreen && source !== src;
   const [loaded, setLoaded] = useState<string>();
   const [failed, setFailed] = useState<string>();
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     if (!upgrade) {
       setLoaded(undefined);
@@ -705,7 +706,7 @@ function QualityImage({ source, src, thumbnail: Thumbnail = DeferredProxyImage, 
     <Thumbnail {...props} src={src}
       onLoad={event => { if (!showSource) props.onLoad?.(event); }}
       style={showSource ? { ...props.style, display: "none" } : props.style} />
-    {upgrade && <img {...props} key={source} src={source} loading="lazy"
+    {upgrade && failed !== source && <img {...props} key={`${source}:${attempt}`} src={source} loading="lazy"
       aria-hidden={!showSource || undefined}
       style={showSource ? props.style : { ...props.style, position: "absolute", top: 0, width: 1, height: 1, opacity: 0 }}
       onLoad={event => {
@@ -717,7 +718,11 @@ function QualityImage({ source, src, thumbnail: Thumbnail = DeferredProxyImage, 
         }).catch(() => { if (image.isConnected) setFailed(source); });
       }}
       onError={() => setFailed(source)} />}
-    {upgrade && failed === source && <SourceUnavailable />}
+    {upgrade && !showSource && failed !== source && <SourceLoading kind="image" />}
+    {upgrade && failed === source && <SourceUnavailable retry={Thumbnail === DeferredProxyImage ? () => {
+      setAttempt(previous => previous + 1);
+      setFailed(undefined);
+    } : undefined} />}
   </>;
 }
 

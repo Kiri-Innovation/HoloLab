@@ -1,0 +1,41 @@
+.hl-preview-source-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 11;
+  display: grid;
+  place-items: center;
+  padding: var(--space-2);
+  border-radius: inherit;
+  background: rgb(0 0 0 / 32%);
+  pointer-events: none;
+}
+
+.hl-preview-source-loading > span {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-1);
+  max-width: 100%;
+  padding: var(--space-2);
+  color: var(--text-body);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+  text-align: center;
+}
+
+.hl-preview-source-loading progress {
+  width: min(7rem, 100%);
+  height: 0.5rem;
+  accent-color: var(--accent);
+}
+
+.hl-preview-source-status > button {
+  margin-inline-start: var(--space-1);
+  pointer-events: auto;
+}
+
+.hl-preview-source-status {
+  color: var(--text-body);
+  background: var(--surface);
+}
