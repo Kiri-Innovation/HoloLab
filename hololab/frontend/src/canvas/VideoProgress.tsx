@@ -16,7 +16,7 @@ export function useVideoProgress(duration: number, seek: (seconds: number) => bo
   const latest = useRef({ duration, seek });
   latest.current = { duration, seek };
   const pending = useRef<number>();
-  const drag = useRef<{ id: number; shared: boolean; progress?: number; sent?: number; sentAt: number }>();
+  const drag = useRef<{ slider: HTMLInputElement; id: number; shared: boolean; progress?: number; sent?: number; sentAt: number }>();
 
   function applyPending() {
     const { duration, seek } = latest.current;
@@ -45,16 +45,20 @@ export function useVideoProgress(duration: number, seek: (seconds: number) => bo
       gesture.sent = gesture.progress;
     }
   }
-  function change(seconds: number) {
+  function change(seconds: number, moved = false) {
     pending.current = undefined;
-    if (latest.current.duration > 0 && drag.current) {
+    if (moved && latest.current.duration > 0 && drag.current) {
       drag.current.progress = Math.min(1, Math.max(0, seconds / latest.current.duration));
       send(false);
     }
   }
   function finish() {
     send(true);
+    const gesture = drag.current;
     drag.current = undefined;
+    if (!gesture) return;
+    sliderGestures.delete(gesture.slider);
+    if (gesture.slider.hasPointerCapture(gesture.id)) gesture.slider.releasePointerCapture(gesture.id);
   }
   useEffect(() => {
     window.addEventListener("blur", finish);
@@ -65,8 +69,8 @@ export function useVideoProgress(duration: number, seek: (seconds: number) => bo
     change,
     finish,
     retry: applyPending,
-    start(id: number, control: boolean) {
-      drag.current = { id, shared: parallel || control, sentAt: -Infinity };
+    start(slider: HTMLInputElement, id: number, control: boolean) {
+      drag.current = { slider, id, shared: parallel || control, sentAt: -Infinity };
     },
   };
 }
@@ -111,10 +115,10 @@ export function NativeVideoControls({ video }: { video: RefObject<HTMLVideoEleme
     };
   }, [video]);
   const tracks = Array.from(element?.textTracks ?? []).filter(track => track.kind === "subtitles" || track.kind === "captions");
-  function change(seconds: number) {
+  function change(seconds: number, moved = false) {
     if (seek(seconds) === false) pendingSeek.current = seconds;
     else pendingSeek.current = undefined;
-    progress.change(seconds);
+    progress.change(seconds, moved);
   }
   return <div className="hl-video-controls nodrag nopan nowheel"
     onPointerDown={event => event.stopPropagation()} onKeyDown={event => event.stopPropagation()}>
@@ -148,11 +152,11 @@ export function NativeVideoControls({ video }: { video: RefObject<HTMLVideoEleme
 const sliderGestures = new WeakMap<HTMLInputElement, { id: number; value?: number }>();
 
 export function videoSliderGesture({ start, finish, change }: {
-  start: (id: number, control: boolean) => void;
+  start: (slider: HTMLInputElement, id: number, control: boolean) => void;
   finish: () => void;
-  change: (value: number) => void;
+  change: (value: number, moved: boolean) => void;
 }) {
-  function move(event: ReactPointerEvent<HTMLInputElement>) {
+  function move(event: ReactPointerEvent<HTMLInputElement>, moved: boolean) {
     const slider = event.currentTarget;
     const gesture = sliderGestures.get(slider);
     if (gesture?.id !== event.pointerId) return;
@@ -161,7 +165,7 @@ export function videoSliderGesture({ start, finish, change }: {
     const value = fraction * Number(slider.max);
     if (gesture.value === value) return;
     gesture.value = value;
-    change(value);
+    change(value, moved);
   }
   function complete(event: ReactPointerEvent<HTMLInputElement>) {
     const slider = event.currentTarget;
@@ -172,17 +176,17 @@ export function videoSliderGesture({ start, finish, change }: {
   return {
     onContextMenu: (event: ReactMouseEvent<HTMLInputElement>) => event.preventDefault(),
     onPointerDown(event: ReactPointerEvent<HTMLInputElement>) {
-      if (event.button !== 0 || event.currentTarget.disabled) return;
+      if (event.button !== 0 || !event.isPrimary || event.currentTarget.disabled) return;
       event.preventDefault();
       event.stopPropagation();
       event.currentTarget.focus({ preventScroll: true });
       event.currentTarget.setPointerCapture(event.pointerId);
       sliderGestures.set(event.currentTarget, { id: event.pointerId });
-      start(event.pointerId, event.ctrlKey);
-      move(event);
+      start(event.currentTarget, event.pointerId, event.ctrlKey);
+      move(event, false);
     },
     onPointerMove(event: ReactPointerEvent<HTMLInputElement>) {
-      if (event.currentTarget.hasPointerCapture(event.pointerId)) move(event);
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) move(event, true);
     },
     onPointerUp: complete,
     onPointerCancel: complete,

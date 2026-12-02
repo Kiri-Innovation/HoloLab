@@ -50,26 +50,27 @@ export function connectVideoProgress(video, slider, { topic = VIDEO_PROGRESS_TOP
       }, 50);
     }
   }
-  function choose(fraction) {
+  function choose(fraction, moved = false) {
     if (gesture?.value === fraction) return;
     pending = fraction;
     apply();
     if (!gesture) return;
     gesture.value = fraction;
     slider.value = String(fraction);
-    if (gesture.shared && performance.now() - gesture.lastTime >= 50) {
+    if (moved) gesture.moved = true;
+    if (gesture.shared && moved && performance.now() - gesture.lastTime >= 50) {
       gesture.lastTime = performance.now();
       gesture.lastValue = fraction;
       publish(fraction);
     }
   }
-  function move(event) {
+  function move(event, moved) {
     if (gesture?.id !== event.pointerId) return;
     const { left, width } = slider.getBoundingClientRect();
-    choose(Math.min(1, Math.max(0, (event.clientX - left - 7) / Math.max(1, width - 14))));
+    choose(Math.min(1, Math.max(0, (event.clientX - left - 7) / Math.max(1, width - 14))), moved);
   }
   function finish() {
-    if (gesture?.shared && gesture.value !== undefined && gesture.value !== gesture.lastValue) publish(gesture.value);
+    if (gesture?.shared && gesture.moved && gesture.value !== undefined && gesture.value !== gesture.lastValue) publish(gesture.value);
     const id = gesture?.id;
     gesture = undefined;
     if (id !== undefined && slider.hasPointerCapture(id)) slider.releasePointerCapture(id);
@@ -80,14 +81,14 @@ export function connectVideoProgress(video, slider, { topic = VIDEO_PROGRESS_TOP
   slider.step = 'any';
   slider.style.touchAction = 'none';
   slider.addEventListener('pointerdown', event => {
-    if (event.button !== 0 || slider.disabled || gesture) return;
+    if (event.button !== 0 || !event.isPrimary || slider.disabled || gesture) return;
     event.preventDefault();
     slider.focus({ preventScroll: true });
     slider.setPointerCapture(event.pointerId);
     gesture = { id: event.pointerId, shared: event.ctrlKey || parallel, lastTime: -Infinity };
-    move(event);
+    move(event, false);
   }, { signal });
-  slider.addEventListener('pointermove', move, { signal });
+  slider.addEventListener('pointermove', event => move(event, true), { signal });
   for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
     slider.addEventListener(event, finish, { signal });
   }

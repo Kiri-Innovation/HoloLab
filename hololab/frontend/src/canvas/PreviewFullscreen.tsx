@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import "./previewFullscreen.css";
 import { connectPreviewFullscreenFrames } from "./previewFullscreenFrames";
 import { bindParallelPreview, hidePreviewPopover, isParallelModifier, ParallelPreviewControls, showPreviewPopover, useParallelPreview } from "./ParallelPreview";
@@ -110,24 +110,33 @@ type Fullscreen = ReturnType<typeof usePreviewFullscreen>;
 export function PreviewFullscreenButton({ fullscreen }: { fullscreen: Fullscreen }) {
   const label = fullscreen.unavailable ? "浏览器不支持全屏预览" : enterLabel;
   const { parallel, surface } = fullscreen;
+  const choose = (button: HTMLButtonElement) => {
+    if (surface.current && !surface.current.querySelector("[data-preview-load-failed]")) {
+      parallel.selection?.toggle(surface.current, button);
+    }
+  };
   return <FullscreenButton label={label} pressed={parallel.selection ? parallel.index >= 0 : undefined}
     onClick={(button, event) => {
-      if (parallel.selection && surface.current && isParallelModifier(event)) {
-        if (!surface.current.querySelector("[data-preview-load-failed]")) parallel.selection.toggle(surface.current, button);
-      } else {
-        void fullscreen.enter(button);
-      }
+      if (parallel.selection && isParallelModifier(event)) choose(button);
+      else void fullscreen.enter(button);
+    }}
+    onKeyDown={event => {
+      if (!parallel.selection || !isParallelModifier(event) || (event.key !== "Enter" && event.key !== " ")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) choose(event.currentTarget);
     }} />;
 }
 
-function FullscreenButton({ label, exit = false, pressed, onClick }: {
+function FullscreenButton({ label, exit = false, pressed, onClick, onKeyDown }: {
   label: string;
   exit?: boolean;
   pressed?: boolean;
+  onKeyDown?: (event: ReactKeyboardEvent<HTMLButtonElement>) => void;
   onClick: (button: HTMLButtonElement, event: ReactMouseEvent<HTMLButtonElement>) => void;
 }) {
   return <button type="button" className="nodrag nopan hl-icon-button hl-button--ghost hl-node-footer-action"
-    aria-label={label} aria-pressed={pressed} data-tooltip={label} title={label}
+    aria-label={label} aria-pressed={pressed} data-tooltip={label} title={label} onKeyDown={onKeyDown}
     onClick={event => {
       event.stopPropagation();
       onClick(event.currentTarget, event);
