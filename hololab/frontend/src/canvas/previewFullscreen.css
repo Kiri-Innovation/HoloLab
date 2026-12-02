@@ -172,6 +172,19 @@
   display: none;
 }
 
+@media (width > 680px) {
+  .hl-preview-surface[data-preview-parallel][data-preview-parallel-row] {
+    display: flex;
+    flex-direction: column;
+    justify-content: safe center;
+  }
+
+  .hl-preview-surface[data-preview-parallel][data-preview-parallel-row] > * {
+    /* Keep tall previews at their measured height with a reachable scroll start. */
+    flex-shrink: 0;
+  }
+}
+
 .hl-preview-surface[data-preview-parallel] iframe,
 .hl-preview-surface[data-preview-parallel] [data-viewer-interaction]:has(> iframe) {
   height: max(96px, calc(var(--cell-height) - 2rem)) !important;

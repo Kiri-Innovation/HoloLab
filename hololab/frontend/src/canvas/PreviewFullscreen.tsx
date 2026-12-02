@@ -340,6 +340,7 @@ export function PreviewFullscreenSurface({ fullscreen, available, children }: {
       {available && index === 0 && selection && <ParallelPreviewControls selection={selection} state={state} />}
       <div ref={surface} tabIndex={-1} className="hl-preview-surface"
         data-preview-candidate={index >= 0 && !state.active ? "" : undefined}
+        data-preview-parallel-row={isParallel && state.selected.length < 4 ? "" : undefined}
         style={isParallel ? {
           "--index": index, "--count": state.selected.length, "--columns": columns,
           "--rows": Math.ceil(state.selected.length / columns), "--row": Math.floor(index / columns), "--column": index % columns,
