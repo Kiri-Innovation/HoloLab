@@ -1,12 +1,18 @@
 import { expect, test } from "@playwright/test";
 
-for (const fallback of [false, true]) {
-  test(`maximizes the mounted result preview and restores it (${fallback ? "permission denied" : "native"})`, async ({ page }) => {
-    if (fallback) {
-      await page.addInitScript(() => {
+for (const mode of ["native", "dialog", "css", "pending"]) {
+  test(`maximizes the mounted result preview and restores it (${mode})`, async ({ page }) => {
+    await page.addInitScript(mode => {
+      if (mode === "dialog" || mode === "css") {
         HTMLElement.prototype.requestFullscreen = () => Promise.reject(new DOMException("Denied", "NotAllowedError"));
-      });
-    }
+      }
+      if (mode === "css") {
+        Object.defineProperty(HTMLDialogElement.prototype, "showModal", { value: undefined });
+      }
+      if (mode === "pending") {
+        HTMLElement.prototype.requestFullscreen = () => new Promise(() => {});
+      }
+    }, mode);
     let frameLoads = 0;
     await page.route("**/api/types/custom/assets/viewer/index.html?*", route => {
       frameLoads++;
@@ -29,7 +35,7 @@ for (const fallback of [false, true]) {
     const initialTransform = await viewport.evaluate(element => element.style.transform);
 
     await entry.click();
-    const active = surface.and(page.locator(fallback ? ":popover-open" : ":fullscreen"));
+    const active = surface.and(page.locator(mode === "native" ? ":fullscreen" : `[data-preview-maximized="${mode === "css" ? "css" : "dialog"}"]`));
     await expect(active).toBeVisible();
     await expect.poll(() => active.evaluate(element => {
       const rect = element.getBoundingClientRect();
@@ -47,6 +53,7 @@ for (const fallback of [false, true]) {
     await scene.press("Escape");
     await expect(active).toHaveCount(0);
     await expect(entry).toBeFocused();
+    await expect(page.locator("[data-preview-maximized-ancestor]")).toHaveCount(0);
 
     await entry.click();
     await expect(active).toBeVisible();

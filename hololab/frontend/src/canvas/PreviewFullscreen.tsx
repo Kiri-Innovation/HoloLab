@@ -4,8 +4,38 @@ import "./previewFullscreen.css";
 const enterLabel = "全屏预览";
 const exitLabel = "退出全屏";
 
+const previewModeEvent = "hololab-preview-mode";
+const nativeTimeoutMs = 1000;
+const maximizedAncestors = new WeakMap<HTMLDivElement, HTMLElement[]>();
+
+function setViewportMode(element: HTMLDivElement, mode: "dialog" | "css" | null) {
+  const previous = element.getAttribute("data-preview-maximized");
+  if (previous === mode) return;
+  if (previous === "css") {
+    for (const parent of maximizedAncestors.get(element) ?? []) {
+      parent.removeAttribute("data-preview-maximized-ancestor");
+    }
+    maximizedAncestors.delete(element);
+  }
+  if (mode === "css") {
+    // A transformed canvas ancestor otherwise becomes the fixed-position
+    // containing block. Release clipping and stacking only during this fallback.
+    const ancestors: HTMLElement[] = [];
+    for (let parent = element.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+      parent.setAttribute("data-preview-maximized-ancestor", "");
+      ancestors.push(parent);
+    }
+    maximizedAncestors.set(element, ancestors);
+  }
+  if (mode) element.setAttribute("data-preview-maximized", mode);
+  else element.removeAttribute("data-preview-maximized");
+  element.dispatchEvent(new Event(previewModeEvent));
+}
+
 export function usePreviewFullscreen() {
   const surface = useRef<HTMLDivElement>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const attempt = useRef<object | null>(null);
   const slot = useRef<HTMLDivElement>(null);
   const opener = useRef<HTMLButtonElement | null>(null);
   const [unavailable, setUnavailable] = useState(false);
@@ -13,44 +43,62 @@ export function usePreviewFullscreen() {
   const enter = async (button: HTMLButtonElement) => {
     const element = surface.current;
     const layoutSlot = slot.current;
-    if (!element || !layoutSlot || !element.hasAttribute("data-preview-fullscreen-available")
+    const modal = dialog.current;
+    if (!element || !modal || !layoutSlot || !element.hasAttribute("data-preview-fullscreen-available")
       || document.fullscreenElement || layoutSlot.style.height) return;
     // The top layer removes the surface from normal layout. Preserve the
     // node's dimensions so React Flow keeps the canvas and edges in place.
     layoutSlot.style.height = getComputedStyle(layoutSlot).height;
     opener.current = button;
     setUnavailable(false);
+    const entry = {};
+    attempt.current = entry;
+    const stillAvailable = () => attempt.current === entry && element.isConnected
+      && element.hasAttribute("data-preview-fullscreen-available");
+    if (document.fullscreenEnabled && element.requestFullscreen) {
+      let timeout = 0;
+      try {
+        const native = element.requestFullscreen();
+        void native.then(() => {
+          // Hosts can resolve after the viewport fallback has already opened.
+          if (document.fullscreenElement === element && (element.hasAttribute("data-preview-maximized")
+            || !element.hasAttribute("data-preview-fullscreen-available"))) {
+            return document.exitFullscreen();
+          }
+        }).catch(() => {});
+        await Promise.race([
+          native,
+          new Promise<void>(resolve => { timeout = window.setTimeout(resolve, nativeTimeoutMs); }),
+        ]);
+        if (document.fullscreenElement === element && stillAvailable()) return;
+      } catch {
+        // Denied permissions or unavailable native UI both use the viewport.
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    }
+    if (!stillAvailable()) return;
     try {
-      if (document.fullscreenEnabled && element.requestFullscreen) {
-        await element.requestFullscreen();
-        if (!element.hasAttribute("data-preview-fullscreen-available") && document.fullscreenElement === element) {
-          await document.exitFullscreen();
+      if (typeof modal.showModal === "function") {
+        modal.showModal();
+        if (modal.open) {
+          setViewportMode(element, "dialog");
+          return;
         }
-        return;
       }
     } catch {
-      // The browser or an embedding page can deny native fullscreen.
+      // Some embedding environments also restrict the modal top layer.
     }
-    if (!element.isConnected || surface.current !== element
-      || !element.hasAttribute("data-preview-fullscreen-available")) {
-      layoutSlot.style.height = "";
-      return;
-    }
-    try {
-      // Use the top layer without moving the React subtree or reparenting
-      // an iframe. A fixed descendant alone still inherits canvas zoom.
-      element.setAttribute("popover", "manual");
-      element.showPopover();
-      element.classList.add("nowheel", "nopan", "nodrag");
-      element.focus({ preventScroll: true });
-    } catch {
-      element.removeAttribute("popover");
-      layoutSlot.style.height = "";
+    setViewportMode(element, "css");
+    const rect = element.getBoundingClientRect();
+    if (rect.width < document.documentElement.clientWidth - 2
+      || rect.height < document.documentElement.clientHeight - 2) {
+      setViewportMode(element, null);
       setUnavailable(true);
     }
   };
 
-  return { surface, slot, opener, enter, unavailable };
+  return { surface, dialog, slot, opener, attempt, enter, unavailable };
 }
 
 type Fullscreen = ReturnType<typeof usePreviewFullscreen>;
@@ -85,28 +133,31 @@ export function PreviewFullscreenSurface({ fullscreen, available, children }: {
   available: boolean;
   children: ReactNode;
 }) {
-  const { surface, slot, opener } = fullscreen;
+  const { surface, dialog, slot, opener, attempt } = fullscreen;
   const restoreFocus = useCallback(() => {
     opener.current?.focus({ preventScroll: true });
     opener.current = null;
   }, [opener]);
-  const close = useCallback((element: HTMLElement | null = surface.current) => {
+  const close = useCallback((element: HTMLDivElement | null = surface.current, modal = dialog.current) => {
     if (!element) return;
+    attempt.current = null;
     if (document.fullscreenElement === element) {
       void document.exitFullscreen().catch(() => {});
     }
-    if (element.hasAttribute("popover")) {
-      element.removeAttribute("popover");
-      element.classList.remove("nowheel", "nopan", "nodrag");
-    }
-  }, [restoreFocus, surface]);
+    if (modal?.open) modal.close();
+    setViewportMode(element, null);
+  }, [attempt, dialog, surface]);
 
   useEffect(() => {
     const element = surface.current;
     const layoutSlot = slot.current;
-    if (!element || !layoutSlot || !available) return;
+    const modal = dialog.current;
+    if (!element || !modal || !layoutSlot || !available) return;
+    const focusExit = () => {
+      element.querySelector<HTMLButtonElement>(".hl-preview-fullscreen-exit button")?.focus({ preventScroll: true });
+    };
     const holdFocus = (event: FocusEvent) => {
-      if (!element.contains(event.target as Node)) element.focus({ preventScroll: true });
+      if (!element.contains(event.target as Node)) focusExit();
     };
     let active = false;
     const onEscape = (event: KeyboardEvent) => {
@@ -150,7 +201,7 @@ export function PreviewFullscreenSurface({ fullscreen, available, children }: {
       if (active) {
         document.addEventListener("focusin", holdFocus);
         element.querySelectorAll("iframe").forEach(attachFrame);
-        element.focus({ preventScroll: true });
+        focusExit();
       } else {
         document.removeEventListener("focusin", holdFocus);
         detachFrames();
@@ -163,37 +214,45 @@ export function PreviewFullscreenSurface({ fullscreen, available, children }: {
       if (active && event.button === 1) event.stopPropagation();
     };
     element.addEventListener("mousedown", onMiddleDown);
-    element.addEventListener("toggle", sync);
+    const onCancel = (event: Event) => {
+      event.preventDefault();
+      close(element);
+    };
+    modal.addEventListener("cancel", onCancel);
+    element.addEventListener(previewModeEvent, sync);
     element.addEventListener("load", onLoad, true);
     element.addEventListener("keydown", onEscape);
     element.addEventListener("fullscreenchange", sync);
     return () => {
       document.removeEventListener("focusin", holdFocus);
       element.removeEventListener("mousedown", onMiddleDown);
-      element.removeEventListener("toggle", sync);
+      modal.removeEventListener("cancel", onCancel);
+      element.removeEventListener(previewModeEvent, sync);
       element.removeEventListener("load", onLoad, true);
       element.removeEventListener("keydown", onEscape);
       element.removeEventListener("fullscreenchange", sync);
       detachFrames();
-      close(element);
+      close(element, modal);
       layoutSlot.style.height = "";
       element.classList.remove("nowheel", "nopan", "nodrag");
       if (active) restoreFocus();
     };
-  }, [available, close, restoreFocus, slot, surface]);
+  }, [available, close, dialog, restoreFocus, slot, surface]);
 
   return <div ref={slot}>
-    <div ref={surface} tabIndex={-1} className="hl-preview-surface"
-      data-preview-fullscreen-available={available ? "" : undefined}
-      onClick={event => { if (isPreviewFullscreen(event.currentTarget)) event.stopPropagation(); }}
-      onKeyDown={event => { if (isPreviewFullscreen(event.currentTarget)) event.stopPropagation(); }}
-      onContextMenu={event => { if (isPreviewFullscreen(event.currentTarget)) event.stopPropagation(); }}>
-      <div className="hl-preview-fullscreen-exit"><FullscreenButton label={exitLabel} exit onClick={() => close()} /></div>
-      {children}
-    </div>
+    <dialog ref={dialog} className="hl-preview-dialog" aria-label={enterLabel}>
+      <div ref={surface} tabIndex={-1} className="hl-preview-surface"
+        data-preview-fullscreen-available={available ? "" : undefined}
+        onClick={event => { if (isPreviewFullscreen(event.currentTarget)) event.stopPropagation(); }}
+        onKeyDown={event => { if (isPreviewFullscreen(event.currentTarget)) event.stopPropagation(); }}
+        onContextMenu={event => { if (isPreviewFullscreen(event.currentTarget)) event.stopPropagation(); }}>
+        <div className="hl-preview-fullscreen-exit"><FullscreenButton label={exitLabel} exit onClick={() => close()} /></div>
+        {children}
+      </div>
+    </dialog>
   </div>;
 }
 
 export function isPreviewFullscreen(target: Element) {
-  return Boolean(target.closest(".hl-preview-surface:is(:fullscreen, [popover])"));
+  return Boolean(target.closest(".hl-preview-surface:is(:fullscreen, [data-preview-maximized])"));
 }
