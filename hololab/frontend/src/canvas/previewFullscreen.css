@@ -107,3 +107,123 @@
   font-size: var(--fs-xs);
   pointer-events: none;
 }
+
+.hl-node-footer-action[aria-pressed="true"] {
+  color: var(--accent, #60a5fa);
+  outline: 2px solid currentColor;
+}
+
+.hl-preview-surface[data-preview-candidate] {
+  outline: 2px solid var(--accent, #60a5fa);
+  outline-offset: 2px;
+}
+
+.hl-parallel-toolbar {
+  display: flex;
+  gap: .5rem;
+  align-items: center;
+  position: fixed;
+  inset: auto auto .75rem 50%;
+  transform: translateX(-50%);
+  box-sizing: border-box;
+  max-width: calc(100vw - 1rem);
+  width: max-content;
+  margin: 0;
+  padding: .5rem;
+  border: 1px solid var(--border, #777);
+  border-radius: .5rem;
+  background: var(--surface, #222);
+  color: var(--text, white);
+  z-index: 2147483647;
+}
+
+.hl-parallel-toolbar[data-active]::backdrop {
+  pointer-events: none;
+}
+
+.hl-parallel-shield {
+  position: fixed;
+  inset: 0;
+  background: var(--surface, #222);
+  z-index: 2147483645;
+}
+
+.hl-preview-surface[data-preview-parallel] {
+  --cell-width: calc(100vw / var(--columns));
+  --cell-height: calc((100dvh - 4rem) / var(--rows));
+  position: fixed;
+  inset: calc(var(--row) * var(--cell-height)) auto auto calc(var(--column) * var(--cell-width));
+  width: var(--cell-width);
+  height: var(--cell-height);
+  box-sizing: border-box;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: .25rem;
+  border: 1px solid var(--border, #777);
+  color: var(--text);
+  background: var(--surface);
+  overflow: auto;
+  overscroll-behavior: contain;
+  z-index: 2147483646;
+}
+
+.hl-preview-surface[data-preview-parallel] > [data-preview-information] {
+  display: none;
+}
+
+.hl-preview-surface[data-preview-parallel] iframe,
+.hl-preview-surface[data-preview-parallel] [data-viewer-interaction]:has(> iframe) {
+  height: max(96px, calc(var(--cell-height) - 2rem)) !important;
+}
+
+.hl-preview-surface[data-preview-parallel] .hl-video-native > video,
+.hl-preview-surface[data-preview-parallel] img[alt="preview"] {
+  width: 100%;
+  max-height: max(96px, calc(var(--cell-height) - 3rem)) !important;
+  object-fit: contain;
+}
+
+[data-preview-parallel-ancestor] {
+  transform: none !important;
+  filter: none !important;
+  perspective: none !important;
+  contain: none !important;
+  overflow: visible !important;
+  will-change: auto !important;
+  z-index: auto !important;
+}
+
+@media (max-width: 680px) {
+  .hl-preview-surface[data-preview-parallel] {
+    --cell-width: 100vw;
+    --cell-height: calc((100dvh - 4rem) / var(--count));
+    --column: 0 !important;
+    --row: var(--index) !important;
+  }
+}
+
+.hl-video-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .3rem;
+  padding: .25rem;
+}
+
+.hl-video-controls input[aria-label="播放进度"] {
+  flex: 1;
+  min-width: 4rem;
+  touch-action: none;
+}
+
+.hl-video-controls input[aria-label="音量"] {
+  width: 3rem;
+}
+
+.hl-video-native:fullscreen > video {
+  width: 100%;
+  height: calc(100dvh - 3rem);
+  max-height: none !important;
+  object-fit: contain;
+}

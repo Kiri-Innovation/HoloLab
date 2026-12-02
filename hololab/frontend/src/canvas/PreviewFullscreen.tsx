@@ -1,7 +1,8 @@
-import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import "./previewFullscreen.css";
 import { connectPreviewFullscreenFrames } from "./previewFullscreenFrames";
-import { PreviewFullscreenContext } from "./PreviewFullscreenContext";
+import { bindParallelPreview, hidePreviewPopover, isParallelModifier, ParallelPreviewControls, showPreviewPopover, useParallelPreview } from "./ParallelPreview";
+import { PreviewParallelContext, PreviewFullscreenContext } from "./PreviewFullscreenContext";
 
 const enterLabel = "全屏预览";
 const exitLabel = "退出全屏";
@@ -36,6 +37,7 @@ function setViewportMode(element: HTMLDivElement, mode: "dialog" | "css" | null)
 
 export function usePreviewFullscreen() {
   const surface = useRef<HTMLDivElement>(null);
+  const parallel = useParallelPreview(surface);
   const dialog = useRef<HTMLDialogElement>(null);
   const attempt = useRef<object | null>(null);
   const slot = useRef<HTMLDivElement>(null);
@@ -46,7 +48,7 @@ export function usePreviewFullscreen() {
     const element = surface.current;
     const layoutSlot = slot.current;
     const modal = dialog.current;
-    if (!element || !modal || !layoutSlot || !element.hasAttribute("data-preview-fullscreen-available")
+    if (parallel.state.active || !element || !modal || !layoutSlot || !element.hasAttribute("data-preview-fullscreen-available")
       || document.fullscreenElement || layoutSlot.style.height) return;
     // The top layer removes the surface from normal layout. Preserve the
     // node's dimensions so React Flow keeps the canvas and edges in place.
@@ -100,26 +102,35 @@ export function usePreviewFullscreen() {
     }
   };
 
-  return { surface, dialog, slot, opener, attempt, enter, unavailable };
+  return { surface, dialog, slot, opener, attempt, enter, unavailable, parallel };
 }
 
 type Fullscreen = ReturnType<typeof usePreviewFullscreen>;
 
 export function PreviewFullscreenButton({ fullscreen }: { fullscreen: Fullscreen }) {
   const label = fullscreen.unavailable ? "浏览器不支持全屏预览" : enterLabel;
-  return <FullscreenButton label={label} onClick={fullscreen.enter} />;
+  const { parallel, surface } = fullscreen;
+  return <FullscreenButton label={label} pressed={parallel.selection ? parallel.index >= 0 : undefined}
+    onClick={(button, event) => {
+      if (parallel.selection && surface.current && isParallelModifier(event)) {
+        if (!surface.current.querySelector("[data-preview-load-failed]")) parallel.selection.toggle(surface.current, button);
+      } else {
+        void fullscreen.enter(button);
+      }
+    }} />;
 }
 
-function FullscreenButton({ label, exit = false, onClick }: {
+function FullscreenButton({ label, exit = false, pressed, onClick }: {
   label: string;
   exit?: boolean;
-  onClick: (button: HTMLButtonElement) => void;
+  pressed?: boolean;
+  onClick: (button: HTMLButtonElement, event: ReactMouseEvent<HTMLButtonElement>) => void;
 }) {
   return <button type="button" className="nodrag nopan hl-icon-button hl-button--ghost hl-node-footer-action"
-    aria-label={label} data-tooltip={label} title={label}
+    aria-label={label} aria-pressed={pressed} data-tooltip={label} title={label}
     onClick={event => {
       event.stopPropagation();
-      onClick(event.currentTarget);
+      onClick(event.currentTarget, event);
     }}>
     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"
       strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -135,16 +146,66 @@ export function PreviewFullscreenSurface({ fullscreen, available, children }: {
   available: boolean;
   children: ReactNode;
 }) {
-  const { surface, dialog, slot, opener, attempt } = fullscreen;
+  const { surface, dialog, slot, opener, attempt, parallel } = fullscreen;
+  const { selection, setSelection, state, index } = parallel;
+  const isParallel = available && state.active && index >= 0;
+
+  useLayoutEffect(() => {
+    const element = surface.current;
+    if (!element || !available) {
+      setSelection(undefined);
+      return;
+    }
+    const scope = bindParallelPreview(element);
+    setSelection(scope);
+    if (!scope) return;
+    const failure = () => {
+      if (element.querySelector("[data-preview-load-failed]")) scope.remove(element);
+    };
+    const observer = new MutationObserver(failure);
+    observer.observe(element, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-preview-load-failed"] });
+    return () => {
+      observer.disconnect();
+      scope.remove(element);
+    };
+  }, [available, setSelection, surface]);
+
+  useLayoutEffect(() => {
+    const element = surface.current;
+    const layoutSlot = slot.current;
+    if (!element || !layoutSlot || !isParallel || !selection) return;
+    layoutSlot.style.height = getComputedStyle(layoutSlot).height;
+    element.setAttribute("data-preview-parallel", "");
+    const topLayer = showPreviewPopover(element);
+    const ancestors: HTMLElement[] = [];
+    if (!topLayer) {
+      for (let parent = element.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        parent.setAttribute("data-preview-parallel-ancestor", "");
+        ancestors.push(parent);
+      }
+    }
+    element.dispatchEvent(new Event(previewModeEvent));
+    return () => {
+      hidePreviewPopover(element);
+      element.removeAttribute("data-preview-parallel");
+      for (const ancestor of ancestors) {
+        if (!ancestor.querySelector("[data-preview-parallel]:not([popover])")) {
+          ancestor.removeAttribute("data-preview-parallel-ancestor");
+        }
+      }
+      layoutSlot.style.height = "";
+      element.dispatchEvent(new Event(previewModeEvent));
+    };
+  }, [isParallel, selection, slot, surface]);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const frameState = useRef<ReturnType<typeof connectPreviewFullscreenFrames> | null>(null);
   useLayoutEffect(() => {
     const element = surface.current;
     if (!element) return;
-    const channel = connectPreviewFullscreenFrames(element, () => isPreviewFullscreen(element));
+    const channel = connectPreviewFullscreenFrames(element, () => readPreviewState(element));
     frameState.current = channel;
     return () => {
-      if (isPreviewFullscreen(element)) channel.update(false);
+      if (isPreviewFullscreen(element)) channel.update(false, false);
       channel.disconnect();
       frameState.current = null;
     };
@@ -180,7 +241,8 @@ export function PreviewFullscreenSurface({ fullscreen, available, children }: {
         || (document.fullscreenElement && document.fullscreenElement !== element)) return;
       event.preventDefault();
       event.stopPropagation();
-      close(element);
+      if (element.hasAttribute("data-preview-parallel")) selection?.close();
+      else close(element);
     };
     const frameDocuments = new Map<HTMLIFrameElement, Document>();
     const attachFrame = (frame: HTMLIFrameElement) => {
@@ -211,14 +273,15 @@ export function PreviewFullscreenSurface({ fullscreen, available, children }: {
       if (next === active) return;
       active = next;
       setIsFullscreen(active);
-      frameState.current?.update(active);
+      const parallel = element.hasAttribute("data-preview-parallel");
+      frameState.current?.update(active, parallel);
       element.classList.toggle("nowheel", active);
       element.classList.toggle("nopan", active);
       element.classList.toggle("nodrag", active);
       if (active) {
-        document.addEventListener("focusin", holdFocus);
+        if (!parallel) document.addEventListener("focusin", holdFocus);
         element.querySelectorAll("iframe").forEach(attachFrame);
-        focusExit();
+        if (!parallel) focusExit();
       } else {
         document.removeEventListener("focusin", holdFocus);
         detachFrames();
@@ -241,6 +304,7 @@ export function PreviewFullscreenSurface({ fullscreen, available, children }: {
     element.addEventListener("load", onLoad, true);
     element.addEventListener("keydown", onEscape);
     element.addEventListener("fullscreenchange", sync);
+    sync();
     return () => {
       document.removeEventListener("focusin", holdFocus);
       element.removeEventListener("mousedown", onMiddleDown);
@@ -250,7 +314,7 @@ export function PreviewFullscreenSurface({ fullscreen, available, children }: {
       element.removeEventListener("keydown", onEscape);
       element.removeEventListener("fullscreenchange", sync);
       detachFrames();
-      if (active) frameState.current?.update(false);
+      if (active) frameState.current?.update(false, false);
       close(element, modal);
       layoutSlot.style.height = "";
       element.classList.remove("nowheel", "nopan", "nodrag");
@@ -259,22 +323,35 @@ export function PreviewFullscreenSurface({ fullscreen, available, children }: {
         restoreFocus();
       }
     };
-  }, [attempt, available, close, dialog, restoreFocus, slot, surface]);
+  }, [attempt, available, close, dialog, restoreFocus, selection, slot, surface]);
 
+  const columns = state.selected.length === 4 ? 2 : state.selected.length;
   return <div ref={slot}>
     <dialog ref={dialog} className="hl-preview-dialog" aria-label={enterLabel}>
+      {available && index === 0 && selection && <ParallelPreviewControls selection={selection} state={state} />}
       <div ref={surface} tabIndex={-1} className="hl-preview-surface"
+        data-preview-candidate={index >= 0 && !state.active ? "" : undefined}
+        style={isParallel ? {
+          "--index": index, "--count": state.selected.length, "--columns": columns,
+          "--rows": Math.ceil(state.selected.length / columns), "--row": Math.floor(index / columns), "--column": index % columns,
+        } as CSSProperties : undefined}
         data-preview-fullscreen-available={available ? "" : undefined}
         onClick={event => { if (isPreviewFullscreen(event.currentTarget)) event.stopPropagation(); }}
         onKeyDown={event => { if (isPreviewFullscreen(event.currentTarget)) event.stopPropagation(); }}
         onContextMenu={event => { if (isPreviewFullscreen(event.currentTarget)) event.stopPropagation(); }}>
         <div className="hl-preview-fullscreen-exit"><FullscreenButton label={exitLabel} exit onClick={() => close()} /></div>
-        <PreviewFullscreenContext.Provider value={isFullscreen}>{children}</PreviewFullscreenContext.Provider>
+        <PreviewFullscreenContext.Provider value={isFullscreen || isParallel}>
+          <PreviewParallelContext.Provider value={isParallel}>{children}</PreviewParallelContext.Provider>
+        </PreviewFullscreenContext.Provider>
       </div>
     </dialog>
   </div>;
 }
 
 export function isPreviewFullscreen(target: Element) {
-  return Boolean(target.closest(".hl-preview-surface:is(:fullscreen, [data-preview-maximized])"));
+  return Boolean(target.closest(".hl-preview-surface:is(:fullscreen, [data-preview-maximized], [data-preview-parallel])"));
+}
+
+function readPreviewState(element: HTMLElement) {
+  return { isFullscreen: isPreviewFullscreen(element), isParallelPreview: element.hasAttribute("data-preview-parallel") };
 }

@@ -1,5 +1,6 @@
 import "./previewSourceLoading.css";
 import { useLayoutEffect, useRef, useState, type VideoHTMLAttributes } from "react";
+import { NativeVideoControls } from "./VideoProgress";
 import { MediaResolution } from "./MediaResolution";
 import { usePreviewIsFullscreen } from "./PreviewFullscreenContext";
 
@@ -68,10 +69,11 @@ export function PreviewQualityVideo(props: VideoProps) {
   return <QualityVideo key={JSON.stringify([props.source, props.preview])} {...props} />;
 }
 
-function QualityVideo({ source, preview, activeRef, showResolution, style, ...props }: VideoProps) {
+function QualityVideo({ source, preview, activeRef, showResolution, style, controls, ...props }: VideoProps) {
   const fullscreen = usePreviewIsFullscreen();
   const wantsSource = fullscreen && source !== preview;
   const [sourceVisible, setSourceVisible] = useState(false);
+  const [previewFailed, setPreviewFailed] = useState(false);
   const [failed, setFailed] = useState(false);
   const [size, setSize] = useState<{ width: number; height: number }>();
   const low = useRef<HTMLVideoElement>(null);
@@ -164,9 +166,13 @@ function QualityVideo({ source, preview, activeRef, showResolution, style, ...pr
   const lowProps = sourceVisible ? { ...props, onTimeUpdate: undefined, onEnded: undefined, onLoadedMetadata: undefined } : { ...props, onLoadedMetadata };
   const highProps = sourceVisible ? { ...props, onLoadedMetadata } : { ...props, onTimeUpdate: undefined, onEnded: undefined, onLoadedMetadata: undefined };
   return <>
-    <video {...lowProps} ref={low} src={preview} style={sourceVisible ? { ...style, display: "none" } : style} />
+    <video {...lowProps} data-preview-load-failed={previewFailed && !sourceVisible ? "" : undefined}
+      onError={event => { setPreviewFailed(true); props.onError?.(event); }}
+      onCanPlay={event => { setPreviewFailed(false); props.onCanPlay?.(event); }}
+      ref={low} src={preview} style={sourceVisible ? { ...style, display: "none" } : style} />
     {((wantsSource && !failed) || sourceVisible) && <video {...highProps} ref={high} src={source} preload="auto"
       style={sourceVisible ? style : { ...style, display: "none" }} />}
+    {controls && <NativeVideoControls video={sourceVisible ? high : low} />}
     {showResolution && size && <MediaResolution {...size} kind="video" besideBackground />}
     {wantsSource && !sourceVisible && !failed && <SourceLoading kind="video" />}
     {wantsSource && failed && <SourceUnavailable retry={() => setFailed(false)} />}

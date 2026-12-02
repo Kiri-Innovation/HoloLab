@@ -1,7 +1,8 @@
 const type = "hololab-viewer-context";
 const topic = "hololab:preview/fullscreen";
 type Subscription = { document: Document; token: string };
-type Preview = { frames: Map<Window, Subscription>; readState: () => boolean };
+type State = { isFullscreen: boolean; isParallelPreview: boolean };
+type Preview = { frames: Map<Window, Subscription>; readState: () => State };
 
 const previews = new Map<Element, Preview>();
 
@@ -16,8 +17,8 @@ function owner(target: Window): Element | null {
   return null;
 }
 
-function send(target: Window, token: string, isFullscreen: boolean) {
-  target.postMessage({ type, topic, version: 1, op: "state", token, payload: { isFullscreen } }, location.origin);
+function send(target: Window, token: string, payload: State) {
+  target.postMessage({ type, topic, version: 1, op: "state", token, payload }, location.origin);
 }
 
 function receive(event: MessageEvent) {
@@ -37,15 +38,15 @@ function receive(event: MessageEvent) {
 }
 
 /** State is private to this mounted surface, with a snapshot on subscribe. */
-export function connectPreviewFullscreenFrames(surface: HTMLElement, readState: () => boolean) {
+export function connectPreviewFullscreenFrames(surface: HTMLElement, readState: () => State) {
   const frames = new Map<Window, Subscription>();
   if (!previews.size) window.addEventListener("message", receive);
   previews.set(surface, { frames, readState });
   return {
-    update(isFullscreen: boolean) {
+    update(isFullscreen: boolean, isParallelPreview: boolean) {
       for (const [target, entry] of frames) {
         if (owner(target) !== surface || target.document !== entry.document) frames.delete(target);
-        else send(target, entry.token, isFullscreen);
+        else send(target, entry.token, { isFullscreen, isParallelPreview });
       }
     },
     disconnect() {
