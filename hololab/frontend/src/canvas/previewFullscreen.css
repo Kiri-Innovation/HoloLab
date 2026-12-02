@@ -1,8 +1,50 @@
+/* Keep the same mounted preview in the ordinary node layout and top layer. */
+.hl-preview-dialog {
+  display: block;
+  position: static;
+  width: auto;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  overflow: visible;
+}
+
+.hl-preview-dialog[open] {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+[data-preview-maximized-ancestor] {
+  transform: none !important;
+  translate: none !important;
+  scale: none !important;
+  filter: none !important;
+  perspective: none !important;
+  contain: none !important;
+  container-type: normal !important;
+  content-visibility: visible !important;
+  overflow: visible !important;
+  clip-path: none !important;
+  isolation: auto !important;
+  will-change: auto !important;
+  z-index: auto !important;
+}
+
+.hl-preview-surface[data-preview-maximized="css"] {
+  z-index: 2147483647;
+}
+
 .hl-preview-fullscreen-exit {
   display: none;
 }
 
-.hl-preview-surface:is(:fullscreen, [popover]:popover-open) {
+.hl-preview-surface:is(:fullscreen, [data-preview-maximized]) {
   display: block;
   position: fixed;
   inset: 0;
@@ -21,7 +63,7 @@
   outline: none;
 }
 
-.hl-preview-surface:is(:fullscreen, [popover]:popover-open) > .hl-preview-fullscreen-exit {
+.hl-preview-surface:is(:fullscreen, [data-preview-maximized]) > .hl-preview-fullscreen-exit {
   display: flex;
   justify-content: flex-end;
   position: sticky;
@@ -31,21 +73,23 @@
   background: var(--surface);
 }
 
-.hl-preview-surface:is(:fullscreen, [popover]:popover-open) > [data-preview-information] {
+.hl-preview-surface:is(:fullscreen, [data-preview-maximized]) > [data-preview-information] {
   display: none;
 }
 
-.hl-preview-surface:is(:fullscreen, [popover]:popover-open) iframe,
-.hl-preview-surface:is(:fullscreen, [popover]:popover-open) [data-viewer-interaction]:has(> iframe) {
+.hl-preview-surface:is(:fullscreen, [data-preview-maximized]) iframe,
+.hl-preview-surface:is(:fullscreen, [data-preview-maximized]) [data-viewer-interaction]:has(> iframe) {
+  height: max(160px, calc(100vh - 7rem)) !important;
   height: max(160px, calc(100dvh - 7rem)) !important;
 }
 
-.hl-preview-surface:is(:fullscreen, [popover]:popover-open) .hl-video-native > video,
-.hl-preview-surface:is(:fullscreen, [popover]:popover-open) img[alt="preview"] {
+.hl-preview-surface:is(:fullscreen, [data-preview-maximized]) .hl-video-native > video,
+.hl-preview-surface:is(:fullscreen, [data-preview-maximized]) img[alt="preview"] {
+  max-height: max(160px, calc(100vh - 7rem)) !important;
   max-height: max(160px, calc(100dvh - 7rem)) !important;
 }
 
-.hl-preview-surface:is(:fullscreen, [popover]:popover-open) img[alt="preview"] {
+.hl-preview-surface:is(:fullscreen, [data-preview-maximized]) img[alt="preview"] {
   width: 100%;
   object-fit: contain;
 }
