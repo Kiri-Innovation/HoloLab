@@ -213,10 +213,22 @@ class GraphNode(ExtensionModel):
     # Nullable so old graph JSON blobs (produced before this field
     # existed) round-trip cleanly through pydantic.
     preview_open: str | None = None
+    # Cosmetic — optional plain-text note rendered above the node card.
+    # Never participates in dispatch, staleness, or Fork decisions.
+    comment: str | None = None
     # View-only cosmetic data. ``view_type`` is intentionally explicit so
     # future non-artifact stickers do not require another schema migration.
     view_type: Literal["artifact-preview"] | None = None
     title: str | None = None
+
+    @field_validator("comment")
+    @classmethod
+    def _normalize_comment(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            return None
+        return value
 
     @model_validator(mode="before")
     @classmethod
@@ -790,6 +802,8 @@ class WorkflowStore:
         graph: WorkflowGraph,
         parent_snapshot_id: str | None = None,
         catalog: list[dict[str, Any]] | None = None,
+        adopted_members: dict[str, str] | None = None,
+        expected_attempts: dict[str, str] | None = None,
     ) -> SnapshotRow:
         """Create a new snapshot row.
 
@@ -875,6 +889,35 @@ class WorkflowStore:
             # Runs in the same writer transaction as binding creation. A
             # pending cleanup cannot acquire a new literal reference via Fork.
             await validate_value_references(conn, digests)
+            if adopted_members is not None:
+                from fastapi import HTTPException
+
+                from hololab.gateway.registry import SnapshotJobsStore
+
+                async with conn.execute(
+                    "SELECT snapshot_id FROM snapshots WHERE workflow_id=? AND snapshot_id!=? ORDER BY created_ts DESC LIMIT 1",
+                    (workflow_id, snapshot_id),
+                ) as cur:
+                    head = await cur.fetchone()
+                if not head or head[0] != parent_snapshot_id:
+                    raise HTTPException(409, "Run head changed")
+                for nid, expected_job in (expected_attempts or {}).items():
+                    async with conn.execute(
+                        "SELECT job_id,state FROM jobs WHERE workflow_id=? AND graph_node_id=? AND parent_job_id IS NULL ORDER BY created_ts DESC,job_id DESC LIMIT 1",
+                        (workflow_id, nid),
+                    ) as cur:
+                        attempt = await cur.fetchone()
+                    if (
+                        not attempt
+                        or attempt[0] != expected_job
+                        or attempt[1] not in ("done", "cancelled", "failed", "interrupted")
+                    ):
+                        raise HTTPException(409, "Latest attempt changed or active")
+                    if attempt[1] == "done" and attempt[0] != adopted_members[nid]:
+                        raise HTTPException(409, "A newer successful result already exists")
+                await SnapshotJobsStore.attribute_in_transaction(
+                    conn, snapshot_id, [(jid, nid) for nid, jid in adopted_members.items()]
+                )
 
         await self._db.write(_write)
         return SnapshotRow(
@@ -918,10 +961,14 @@ class WorkflowStore:
                 "SELECT graph_json FROM snapshots WHERE snapshot_id=?", (sid,)
             ) as cur:
                 row = await cur.fetchone()
-            # Snapshots are only written through ``model_dump_json`` below.
-            # Comparing that canonical representation avoids reparsing a large
-            # graph merely to implement a compare-and-swap guard.
-            if not row or row[0] != baseline.graph.model_dump_json(exclude_none=True):
+            # Cosmetic patches preserve raw fields and can change JSON
+            # formatting. Compare the document when the fast path differs.
+            baseline_json = baseline.graph.model_dump_json(exclude_none=True)
+            if not row or (
+                row[0] != baseline_json
+                and json.dumps(json.loads(row[0]), sort_keys=True)
+                != json.dumps(json.loads(baseline_json), sort_keys=True)
+            ):
                 raise HTTPException(409, "Run evidence changed before Continue commit")
             await conn.execute(
                 "UPDATE snapshots SET graph_json=? WHERE snapshot_id=?",
@@ -1604,21 +1651,6 @@ def validate_snapshot(
         if not is_algorithm_node(node):
             continue
         key = package_key(node.algorithm_name, node.algorithm_version)
-        pack_for_toggle = alias_index(packs_by_key).get(key)
-        if (
-            node.arrayed_toggle
-            and pack_for_toggle is not None
-            and any(
-                port.any_of and len({(arrayed, labels) for _, arrayed, labels in port.any_of}) > 1
-                for port in pack_for_toggle.inputs.values()
-            )
-        ):
-            issues.append(
-                ValidationIssue(
-                    where=f"node:{node.id}",
-                    message="arrayed_toggle cannot be enabled on a node with mixed-shape any_of inputs",
-                )
-            )
         if node.kind != "intrinsic":
             matches = {
                 p
@@ -1755,13 +1787,38 @@ def validate_snapshot(
         target_types, _ = resolved_port_types(tgt, tgt_pack, graph, node_by_id, packs_by_key)
         source_type = source_types.outputs[edge.sourceHandle].views.aggregate
         target_type = target_types.inputs[edge.targetHandle].views.aggregate
-        if not compatible(
-            source_type,
-            target_type,
-            tags_compatible,
-            broadcast=tgt_in.scalar,
-            require_axis_label_match=tgt_in.require_axis_label_match,
+        from hololab.gateway.port_type_ir import ArrayType, UnionType, mapped_union_matches
+
+        if (
+            isinstance(target_type, ArrayType)
+            and isinstance(target_type.element, UnionType)
+            and tgt.arrayed_toggle
+            and tgt_pack.arrayable
+            and not tgt_in.scalar
         ):
+            matches = mapped_union_matches(
+                source_type,
+                target_type,
+                tags_compatible,
+                require_axis_label_match=tgt_in.require_axis_label_match,
+            )
+            if len(matches) > 1:
+                issues.append(
+                    ValidationIssue(
+                        where=f"edge:{edge.id}",
+                        message="ambiguous any_of branch for arrayed fan-out",
+                    )
+                )
+            matches_type = bool(matches)
+        else:
+            matches_type = compatible(
+                source_type,
+                target_type,
+                tags_compatible,
+                broadcast=tgt_in.scalar,
+                require_axis_label_match=tgt_in.require_axis_label_match,
+            )
+        if not matches_type:
             src_arr = source_type.kind == "array"
             tgt_arr = target_type.kind == "array"
             reason = (
@@ -2099,11 +2156,7 @@ def resolved_port_types(
                         for tags, arrayed, labels in port.any_of
                     ]
                 )
-                if (
-                    fanout
-                    and not port.scalar
-                    and len({(arrayed, labels) for _, arrayed, labels in port.any_of}) == 1
-                ):
+                if fanout and not port.scalar:
                     aggregate = wrap_array(aggregate)
             views = views_from_aggregate(aggregate, participation)
             group[name] = PortTypeIR(

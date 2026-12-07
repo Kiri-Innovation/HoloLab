@@ -1,7 +1,7 @@
 import {describe, it, expect} from 'vitest';
 import type {CatalogPack, WorkflowGraph} from '../wire';
-import {samePorts, replacementBaselineFromGraph, replacementCandidates, replacementCandidatesFromConnections, replacementChoices, replacementParameterChanges, replaceAlgorithm} from './algorithmReplacement';
-const pack = (name='demo', version='1.0.0') => ({name, version, inputs:{in:{tags:['image'],arrayed:true,dim_labels:['frame']}}, outputs:{out:{tags:['image']}}, params:{count:{type:'int',default:2},mode:{type:'enum',values:['a','b'],default:'a'},old:{type:'string',default:''}},node_ids:[]} as unknown as CatalogPack);
+import {samePorts, replacementBaselineFromGraph, replacementCandidates, replacementCandidatesFromConnections, replacementChoices, replacementDisconnects, replacementParameterChanges, replaceAlgorithm} from './algorithmReplacement';
+const pack = (name='demo', version='1.0.0') => ({name, version, manifest_hash:'catalog', inputs:{in:{tags:['image'],arrayed:true,dim_labels:['frame']}}, outputs:{out:{tags:['image']}}, params:{count:{type:'int',default:2},mode:{type:'enum',values:['a','b'],default:'a'},old:{type:'string',default:''}},node_ids:[]} as unknown as CatalogPack);
 describe('algorithm replacement',()=>{
   it('compares complete named declarations, not connection compatibility',()=>{
     const a=pack(),b=pack('other'); expect(samePorts(a,b)).toBe(true);
@@ -32,11 +32,31 @@ describe('algorithm replacement',()=>{
     const candidates = replacementCandidates(current, catalog);
     expect(replacementChoices(current, catalog, candidates).map(({pack, active, canReplace}) =>
       [pack.version, active, canReplace])).toEqual([
-      ['0.1.5', false, false], ['0.1.4', false, true], ['0.1.3', true, false], ['0.1.3', false, true],
+      ['0.1.5', false, true], ['0.1.4', false, true], ['0.1.3', true, false], ['0.1.3', false, true],
     ]);
-    expect(replacementChoices(current, catalog, []).map(({canReplace}) => canReplace)).toEqual([false, false, false]);
+    expect(replacementChoices(current, catalog, []).map(({canReplace}) => canReplace)).toEqual([true, true, false]);
     const node = {id:'rig', position:{x:0,y:0}, data:{pack:current}};
-    expect(replaceAlgorithm(node, changed)).toBe(node);
+    expect(replaceAlgorithm(node, changed).data.pack).toBe(changed);
+    expect(replaceAlgorithm(node, differentNamespace)).toBe(node);
+  });
+  it('checks the replacement fan-out and keeps view wires only for declared output handles', () => {
+    const current = {...pack(), arrayable:true};
+    const target = {...current, version:'2.0.0', outputs:{out:current.outputs.out}};
+    const source = {id:'replace', position:{x:0,y:0}, data:{pack:current,arrayed_toggle:true}};
+    const replacement = replaceAlgorithm(source, target);
+    const sink = {...pack('sink'), inputs:{in:{...pack().inputs.in,dim_labels:['']}}};
+    const graph: WorkflowGraph = {nodes:[source, {id:'sink',position:{x:0,y:0},data:{pack:sink}}]
+      .map(node => ({id:node.id, position:node.position, algorithm_name:node.data.pack.name,
+        algorithm_version:node.data.pack.version, params:{}, assigned_node_id:null})), edges:[
+      {id:'typed',source:'replace',sourceHandle:'out',target:'sink',targetHandle:'in'},
+      {id:'view-kept',source:'replace',sourceHandle:'out',target:'view',targetHandle:'in'},
+      {id:'view-removed',source:'replace',sourceHandle:'gone',target:'view2',targetHandle:'in'},
+    ]};
+    const ctx = {...graph,catalogByKey:new Map([['sink@1.0.0', sink]])};
+    const views = new Set(['view','view2']);
+    expect(replacementDisconnects(replacement,ctx,views).map(edge => edge.id)).toEqual(['view-removed']);
+    const noFanout = replaceAlgorithm(source,{...target,arrayable:false});
+    expect(replacementDisconnects(noFanout,ctx,views).map(edge => edge.id)).toEqual(['typed','view-removed']);
   });
   it('uses complete graph port declarations when the historical pack is gone',()=>{
     const current = {...pack('demo','1.0.0'), manifest_hash:''};
@@ -62,7 +82,7 @@ describe('algorithm replacement',()=>{
     expect(result.data.params).toEqual({count:12,mode:'a',new:true});
     expect(result.data.previews).toEqual(source.data.previews);
     expect(source.data.params.old).toBe('remove');
-    expect(replaceAlgorithm(source,{...target,outputs:{}})).toBe(source);
+    expect(replaceAlgorithm(source,{...target,name:'other',outputs:{}})).toBe(source);
   });
   it('translates frame-extraction skip while preserving the old extraction stride',()=>{
     const old={...pack('builtin/frame-extraction','0.2.1'),arrayable:true,params:{skip:{type:'int',default:1,min:1}}} as unknown as CatalogPack;

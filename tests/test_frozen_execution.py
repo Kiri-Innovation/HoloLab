@@ -202,10 +202,20 @@ def test_stale_preparation_and_retry_idempotency(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "changed_field", [None, "environment_fingerprint", "manifest_hash", "parameter_default"]
+    "changed_field, use_token",
+    [
+        (None, False),
+        (None, True),
+        ("environment_fingerprint", False),
+        ("environment_fingerprint", True),
+        ("manifest_hash", True),
+        ("parameter_default", True),
+        ("missing", False),
+        ("missing", True),
+    ],
 )
 def test_single_node_prepare_refreshes_evidence_before_dispatch(
-    tmp_path, monkeypatch, changed_field
+    tmp_path, monkeypatch, changed_field, use_token
 ):
     from hololab.protocol.messages import EnvironmentEvidenceEntry
 
@@ -214,10 +224,16 @@ def test_single_node_prepare_refreshes_evidence_before_dispatch(
         registry = app.state.registry
         session = registry.get_session("node")
         report = {
-            "status": "ok",
+            "status": "satisfied",
             "issues": [],
             "checked_at": 1,
             "environment_fingerprint": "original",
+            "cache_hit": False,
+            "hardware_cache_hit": True,
+            "next_recheck_at": 61,
+            "stale": False,
+            "runtime": {"mode": "conda", "env": "test"},
+            "environment_inventory_id": "scan",
         }
         inventory_id = "scan"
         session.environment_checks = True
@@ -242,8 +258,28 @@ def test_single_node_prepare_refreshes_evidence_before_dispatch(
         async def reply(_app, _session, kind, _request, _req_id, **_kwargs):
             assert kind == "capability_req"
             current = session.packs[0].environment
+            fresh = {
+                "status": "satisfied",
+                "issues": [],
+                "checked_at": current["checked_at"] + 1,
+                "environment_fingerprint": current["environment_fingerprint"],
+                "cache_hit": True,
+                "hardware_cache_hit": False,
+                "fresh_fingerprint_validated": True,
+            }
+            if changed_field == "environment_fingerprint" and not use_token:
+                fresh["environment_fingerprint"] = "changed"
+            if changed_field == "missing":
+                fresh.update(
+                    status="missing",
+                    issues=[
+                        dict(
+                            item="numpy", required="numpy", actual="missing", remedy="install numpy"
+                        )
+                    ],
+                )
             return {
-                "report": {**current, "checked_at": current["checked_at"] + 1},
+                "report": fresh,
                 "environment_inventory_id": inventory_id,
             }
 
@@ -277,6 +313,31 @@ def test_single_node_prepare_refreshes_evidence_before_dispatch(
         monkeypatch.setattr("hololab.gateway.app._await_node_reply", reply)
         row = client.portal.call(save)
         url = f"/api/workflows/{row.workflow_id}"
+        run_body = {"node_id": "a"}
+        if changed_field == "missing":
+            route = "/prepare" if use_token else "/run"
+            response = client.post(url + route, json=run_body)
+            assert response.status_code == 422, response.text
+            assert "numpy" in response.json()["detail"]
+            assert client.get("/api/jobs", params={"workflow_id": row.workflow_id}).json() == []
+            assert not received
+            return
+        if not use_token:
+            headers = {"X-Request-ID": "direct-node-run"}
+            dispatched = client.post(url + "/run", json=run_body, headers=headers)
+            if changed_field:
+                assert dispatched.status_code == 409
+                assert dispatched.json()["detail"] == "Configuration changed during preparation"
+                assert client.get("/api/jobs", params={"workflow_id": row.workflow_id}).json() == []
+                assert not received
+                return
+            assert dispatched.status_code == 200, dispatched.text
+            repeated = client.post(url + "/run", json=run_body, headers=headers)
+            assert repeated.json() == dispatched.json()
+            jobs = client.get("/api/jobs", params={"workflow_id": row.workflow_id}).json()
+            assert [job["job_id"] for job in jobs] == [dispatched.json()["job_id"]]
+            assert len(received) == 1
+            return
         attempts = []
         stale = "Preparation is stale; prepare the current configuration again"
         # Mirror the node button's one retry on this exact pre-dispatch 409.
@@ -291,14 +352,14 @@ def test_single_node_prepare_refreshes_evidence_before_dispatch(
                 "X-Preparation-Token": prepared.json()["token"],
                 "X-Request-ID": f"node-click-{attempt}",
             }
-            dispatched = client.post(url + "/dispatch/a", headers=headers)
+            dispatched = client.post(url + "/run", json=run_body, headers=headers)
             attempts.append(dispatched.status_code)
             if dispatched.status_code != 409 or dispatched.json()["detail"] != stale:
                 break
             assert not received
 
         assert attempts == ([409, 200] if changed_field else [200])
-        repeated = client.post(url + "/dispatch/a", headers=headers)
+        repeated = client.post(url + "/run", json=run_body, headers=headers)
         assert repeated.json() == dispatched.json()
         jobs = client.get("/api/jobs", params={"workflow_id": row.workflow_id}).json()
         assert len(jobs) == 1

@@ -65,6 +65,112 @@ export interface FlopsInsertReferenceResult {
   reason?: string;
 }
 
+export interface FlopsWaitNotificationInput {
+  title?: string;
+  subtitle?: string;
+  agentText?: string;
+  url?: string;
+}
+
+export interface FlopsWaitForTaskParams {
+  schemaVersion: 1;
+  mode: "frontend" | "backend";
+  requestId?: string;
+  title: string;
+  description?: string;
+  leaseSeconds?: number;
+  maxDurationSeconds?: number;
+  notification?: FlopsWaitNotificationInput;
+}
+
+export type FlopsWaitFailureReason =
+  | "declined"
+  | "cancelled"
+  | "timeout"
+  | "busy"
+  | "no_conversation"
+  | "quota"
+  | "invalid_params"
+  | "unsupported_mode"
+  | "request_conflict"
+  | "payload_too_large"
+  | "unavailable"
+  | "forbidden"
+  | "too_frequent"
+  | "not_active"
+  | "already_terminal"
+  | "not_found";
+
+export interface FlopsWaitFailure {
+  success: false;
+  reason: FlopsWaitFailureReason | string;
+  field?: string;
+  requestId?: string;
+  retryAfterMs?: number;
+}
+
+export type FlopsWaitForTaskResult =
+  | {
+      success: true;
+      mode: "frontend";
+      waitId: string;
+      leaseExpiresAt: string;
+      heartbeatIntervalMs: number;
+      requestId?: string;
+    }
+  | {
+      success: true;
+      mode?: "backend";
+      waitId: string;
+      claimCode: string;
+      claimExpiresAt: string;
+      endpoint: string;
+      notificationSealPubkey?: string;
+      requestId?: string;
+    }
+  | FlopsWaitFailure;
+
+export type FlopsHeartbeatTaskResult =
+  | {
+      success: true;
+      waitId: string;
+      leaseExpiresAt: string;
+    }
+  | FlopsWaitFailure;
+
+export type FlopsWaitOutcome = "succeeded" | "failed" | "cancelled";
+
+export interface FlopsFinishTaskParams {
+  completionId: string;
+  outcome: FlopsWaitOutcome;
+  result?: { ref?: string };
+  notification?: FlopsWaitNotificationInput;
+}
+
+export type FlopsFinishTaskResult =
+  | {
+      success: true;
+      waitId: string;
+      state: string;
+      idempotent?: boolean;
+      resultBody?: string;
+    }
+  | FlopsWaitFailure;
+
+export interface FlopsWaitBridge {
+  waitNotificationVersion?: number;
+  waitEncryptedNotificationVersion?: number;
+  waitBackendSealedNotificationVersion?: number;
+  waitForTask: (
+    params: FlopsWaitForTaskParams,
+  ) => Promise<FlopsWaitForTaskResult>;
+  heartbeatTask?: (waitId: string) => Promise<FlopsHeartbeatTaskResult>;
+  finishTask?: (
+    waitId: string,
+    options: FlopsFinishTaskParams,
+  ) => Promise<FlopsFinishTaskResult>;
+}
+
 interface FlopsWindow {
   version: number;
   showDocument: (
@@ -73,6 +179,80 @@ interface FlopsWindow {
   insertReference: (
     params: FlopsInsertReferenceParams,
   ) => Promise<FlopsInsertReferenceResult>;
+  waitNotificationVersion?: number;
+  waitEncryptedNotificationVersion?: number;
+  waitBackendSealedNotificationVersion?: number;
+  waitForTask?: (
+    params: FlopsWaitForTaskParams,
+  ) => Promise<FlopsWaitForTaskResult>;
+  heartbeatTask?: (waitId: string) => Promise<FlopsHeartbeatTaskResult>;
+  finishTask?: (
+    waitId: string,
+    options: FlopsFinishTaskParams,
+  ) => Promise<FlopsFinishTaskResult>;
+}
+
+/** True when CoBrowser supports backend-mode task waiting (window.flops.waitForTask). */
+export function flopsBackendWaitAvailable(): boolean {
+  if (typeof window === "undefined") return false;
+  const f = window.flops;
+  return !!f && typeof f.waitForTask === "function";
+}
+
+/** True when CoBrowser supports frontend-mode task waiting
+ * (waitForTask + heartbeatTask + finishTask). */
+export function flopsFrontendWaitAvailable(): boolean {
+  if (typeof window === "undefined") return false;
+  const f = window.flops;
+  return (
+    !!f &&
+    typeof f.waitForTask === "function" &&
+    typeof f.heartbeatTask === "function" &&
+    typeof f.finishTask === "function"
+  );
+}
+
+/** True when CoBrowser supports the v1 custom wait notification extension. */
+export function flopsWaitNotificationAvailable(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.flops?.waitNotificationVersion === 1;
+}
+
+/** True when CoBrowser supports backend HPKE-sealed completion notifications. */
+export function flopsBackendSealedNotificationAvailable(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.flops?.waitBackendSealedNotificationVersion === 1;
+}
+
+export async function flopsWaitForTask(
+  params: FlopsWaitForTaskParams,
+): Promise<FlopsWaitForTaskResult> {
+  const f = typeof window === "undefined" ? undefined : window.flops;
+  if (!f || typeof f.waitForTask !== "function") {
+    throw new Error("window.flops.waitForTask is not available");
+  }
+  return f.waitForTask(params);
+}
+
+export async function flopsHeartbeatTask(
+  waitId: string,
+): Promise<FlopsHeartbeatTaskResult> {
+  const f = typeof window === "undefined" ? undefined : window.flops;
+  if (!f || typeof f.heartbeatTask !== "function") {
+    throw new Error("window.flops.heartbeatTask is not available");
+  }
+  return f.heartbeatTask(waitId);
+}
+
+export async function flopsFinishTask(
+  waitId: string,
+  options: FlopsFinishTaskParams,
+): Promise<FlopsFinishTaskResult> {
+  const f = typeof window === "undefined" ? undefined : window.flops;
+  if (!f || typeof f.finishTask !== "function") {
+    throw new Error("window.flops.finishTask is not available");
+  }
+  return f.finishTask(waitId, options);
 }
 
 /** True only when the CoBrowser supports insert-reference v1. */

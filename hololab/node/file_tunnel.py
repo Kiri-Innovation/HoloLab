@@ -13,7 +13,18 @@ from websockets.exceptions import InvalidStatus
 
 TUNNEL_CONNECTIONS = 64
 _BODY_CHUNK_SIZE = 256 * 1024
-_FORWARD_HEADERS = frozenset({"range", "if-none-match", "if-modified-since"})
+_FORWARD_HEADERS = frozenset(
+    {
+        "range",
+        "if-range",
+        "if-none-match",
+        "if-modified-since",
+        "if-match",
+        "if-unmodified-since",
+        "cache-control",
+        "pragma",
+    }
+)
 _RESPONSE_HEADERS = frozenset(
     {
         "content-type",
@@ -23,6 +34,7 @@ _RESPONSE_HEADERS = frozenset(
         "last-modified",
         "cache-control",
         "accept-ranges",
+        "vary",
     }
 )
 log = logging.getLogger(__name__)

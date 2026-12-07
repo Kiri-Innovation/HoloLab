@@ -10,19 +10,27 @@ vi.mock("../flops", () => ({ flopsInsertReference: vi.fn(), flopsInsertReference
 
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); });
 
-it("inserts a workflow using the instance canvas URL, custom display and shared snapshot", async () => {
+it("inserts a workflow using the instance canvas URL, custom display and local locator", async () => {
   vi.stubGlobal("window", { location: { origin: "http://lan-host:8123" }, setTimeout: vi.fn() });
   vi.mocked(flopsInsertReferenceAvailable).mockReturnValue(true);
   vi.mocked(flopsInsertReference).mockResolvedValue({ success: true });
-  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({ kind: "workflow", ref: "hololab://workflow/w1", resource: { workflow_id: "w1", name: "Demo", graph: { nodes: [], edges: [] } } }) }));
+  const fetch = vi.fn(() => new Promise(() => {}));
+  vi.stubGlobal("fetch", fetch);
   const button = CopyRefButton({ kind: "workflow", id: "w1", referenceDisplay: { title: "Demo", subtitle: "0 个节点" } });
-  await button.props.children.props.onClick({ stopPropagation: vi.fn() });
+  const click = button.props.children.props.onClick({ stopPropagation: vi.fn() });
+  expect(flopsInsertReference).toHaveBeenCalledTimes(1);
+  await click;
+  expect(fetch).not.toHaveBeenCalled();
   expect(showToast).toHaveBeenCalledTimes(1);
   expect(showToast).toHaveBeenCalledWith({ message: "已插入 Flops 输入框（1 条）", tone: "success", action: undefined });
   expect(flopsInsertReference).toHaveBeenCalledWith(expect.objectContaining({
     provider: "hololab", type: "workflow", resource: { uri: "http://lan-host:8123/w/w1" },
     display: { title: "Demo", subtitle: "0 个节点", icon: "workflow" },
-    snapshot: { text: expect.stringContaining('"workflow_id": "w1"'), mediaType: "text/markdown" },
+    access: { mode: "link_only" },
+    snapshot: {
+      text: "HoloLab locator: hololab://workflow/w1\nFor current data, GET on demand: http://lan-host:8123/api/resolve?ref=hololab%3A%2F%2Fworkflow%2Fw1",
+      mediaType: "text/plain",
+    },
   }));
 });
 

@@ -8,7 +8,7 @@ import { ComposeVideoEditor } from "./ComposeVideoEditor";
 import { InlinePortCard, activeInlineValue } from "./CanvasInlineValues";
 import { inputValueProblems } from "./inlineValues";
 import { PinnedParameters } from "./PinnedParameters";
-import { NodePreviews, useNodePreviewSelection } from "./NodePreviews";
+import { NODE_VIEWER_CLOSED, NODE_VIEWER_OPEN, NodePreviews, useNodePreviewSelection } from "./NodePreviews";
 import { PortHandle } from "./PortHandle";
 // Custom xyflow node for one algorithm-pack instance.
 //
@@ -19,8 +19,11 @@ import { PortHandle } from "./PortHandle";
 
 import { useContext, useEffect, useRef, useState } from "react";
 import { NodeRunControl } from "./NodeRunControl";
+import { WatchResultButton } from "./WatchResultButton";
 import { nodeStatus } from "./nodeStatus";
+import { NodeProgressLine } from "./NodeProgressLine";
 import { NodeCardHeader } from "./NodeCardHeader";
+import { NodeCommentBanner } from "./NodeCommentBanner";
 import { Position, useStore, type NodeProps } from "@xyflow/react";
 import type {
   CatalogPack,
@@ -48,6 +51,8 @@ export interface NodeRuntime {
   // ``updated_ts`` = latest update. Nullable so aggregator output for a
   // brand-new-and-unrun graph_node stays a plain state string.
   started_ts?: number | null;
+  /** Execution start from Job rows, without the footer's creation-time fallback. */
+  execution_started_ts?: number | null;
   updated_ts?: number | null;
   /** Snapshot that directly attributes the representative job. */
   snapshot_id?: string | null;
@@ -165,6 +170,8 @@ export interface AlgorithmNodeData extends Record<string, unknown> {
   // Frontend-only: which preview drawer is expanded, if any. The node
   // grows a slot below its body when set. ``null`` = collapsed.
   previewOpen?: string | null;
+  // Cosmetic: optional plain-text comment displayed above the node card.
+  comment?: string | null;
   // Optional per-node toggle. When supplied, the expand caret calls this
   // callback instead of dispatching PREVIEW_TOGGLE_EVENT — used by the
   // read-only snapshot canvas so its toggles stay local to that view
@@ -445,14 +452,15 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
   const [showCropOutput, setShowCropOutput] = useState(false);
   const [showCompositionOutput, setShowCompositionOutput] = useState(false);
   const previewSelection = useNodePreviewSelection(data as AlgorithmNodeData);
-  const { defaultNodeViewer, expandables, currentPreview } = previewSelection;
+  const { expandables, currentPreview, collapsibleNodeViewer, nodeViewerVisible } = previewSelection;
   const expanded = currentPreview?.name ?? null;
   const isComposition = canonicalPackageName(pack.name) === "kiri/compose-video";
   const isCrop = canonicalPackageName(pack.name) === "kiri/image-crop";
   const showFullscreen = (previewSelection.outputFullscreen || previewSelection.packFullscreen)
     && (!expanded || ((!isComposition || showCompositionOutput) && (!isCrop || showCropOutput)));
+  const previewExpanded = collapsibleNodeViewer ? nodeViewerVisible : Boolean(expanded);
   const width =
-    (defaultNodeViewer || expanded)
+    (nodeViewerVisible || expanded)
       ? NODE_WIDTH_EXPANDED
       : NODE_WIDTH;
   const runInFlight =
@@ -500,10 +508,10 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
     assigned_node_id ? computeNodesById?.[assigned_node_id] ?? null : null;
   const route = deviceRoute(device, deviceBindings, assigned_node_id, computeNodesById, readOnly);
   const assignedLabel = `${device} · ${route.label}`;
-  const progressLabel =
-    runtime?.progress && runtime.progress.total > 0
-      ? `${runtime.progress.current}/${runtime.progress.total}`
-      : null;
+  const progress = runtime?.state === "running" ? runtime.progress : null;
+  const progressFill = progress && Number.isFinite(progress.total) && progress.total > 0
+    && Number.isFinite(progress.current) && progress.current >= 0 && progress.current <= progress.total
+    ? progress : null;
   const statusTitle = runtime?.fail_reason
     ? `${runState} · ${runtime.fail_reason}`
     : runState || "no run yet";
@@ -550,13 +558,26 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
       data-state={displayedState || ""}
       data-preview-open={expanded || ""}
     >
+      {!arrayedOn && <NodeCommentBanner comment={(data as AlgorithmNodeData).comment} />}
       {/* HEADER — status dot + pack name (ellipsis) + action icons */}
       <NodeCardHeader id={id} name={pack.name} displayName={packDisplayName?.(pack.name) ?? pack.name} version={pack.version} device={assignedLabel}
         certification={certification}
         subtitle={`${assignedLabel} · v${pack.version}${pack.version.endsWith("+") ? " · dev" : ""}`}
         state={displayedState} status={nodeStatus({ environment, state: displayedState, stale: staleness, failReason: runtime?.fail_reason, upstreamBlocked: !!upstreamProblem, missingAlgorithm: pack.manifest_hash ? null : {name: pack.name, version: pack.version}, missingInputs, readOnly })}
-        actions={!readOnly && <NodeRunControl id={id} pending={runClickPending} state={runState} jobId={runtime?.job_id}
-          stale={staleness?.kind === "self_dirty"} blockedReason={runBlockReason} onRun={handleRunClick} />}>
+        actions={!readOnly && <>
+          <WatchResultButton
+            graphNodeId={id}
+            displayName={packDisplayName?.(pack.name) ?? pack.name}
+            algorithmName={pack.name}
+            algorithmVersion={pack.version}
+            state={runState}
+            jobId={runtime?.job_id}
+            snapshotId={runtime?.snapshot_id ?? null}
+            computeNodeId={runtime?.node_id ?? assigned_node_id}
+          />
+          <NodeRunControl id={id} pending={runClickPending} state={runState} jobId={runtime?.job_id}
+            stale={staleness?.kind === "self_dirty"} blockedReason={runBlockReason} onRun={handleRunClick} />
+        </>}>
         {runErrorMsg && !runBlockReason && (
           <div
             style={{
@@ -709,6 +730,7 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
           padding: "var(--space-1)",
           paddingLeft: "var(--space-3)",
           borderTop: "1px solid var(--border-subtle)",
+          position: "relative",
           background: "var(--surface)",
           borderRadius: "0 0 var(--radius-md) var(--radius-md)",
           display: "flex",
@@ -720,6 +742,15 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
           minHeight: 20,
         }}
       >
+        {progressFill && (
+          <NodeProgressLine
+            key={`${runtime?.job_id}:${runtime?.execution_started_ts}:${progressFill.total}`}
+            current={progressFill.current}
+            total={progressFill.total}
+            startedAt={runtime?.execution_started_ts}
+            formatDuration={formatCardDuration}
+          />
+        )}
         <div style={{ display: "flex", alignItems: "center", gap: "var(--space-1)", flex: 1, minWidth: 0 }}>
           <FooterRunSummary
             runtime={runtime}
@@ -736,19 +767,6 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
               历史结果
             </span>
           )}
-          {progressLabel && (
-            <span
-              style={{
-                color: runColour,
-                fontVariantNumeric: "tabular-nums",
-                whiteSpace: "nowrap",
-                flexShrink: 0,
-              }}
-              data-tooltip={statusTitle}
-            >
-              {progressLabel}
-            </span>
-          )}
         </div>
         {/* Separate simultaneous focus/hover fills by half a spacing step (2px); retain 4px right inset and 8px to metadata. */}
         <div style={{ display: "flex", alignItems: "center", gap: "calc(var(--space-1) / 2)", flexShrink: 0 }}>
@@ -762,16 +780,18 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
             />
           )}
           {showFullscreen && <PreviewFullscreenButton fullscreen={fullscreen} />}
-          {expandables.length > 0 && (
+          {(collapsibleNodeViewer || expandables.length > 0) && (
             <button
               type="button"
               className="hl-icon-button hl-button--ghost hl-node-footer-action"
-              aria-expanded={Boolean(expanded)}
-              aria-label={expanded ? "收起预览" : "展开预览"}
-              data-tooltip={expanded ? "收起预览" : "展开预览"}
+              aria-expanded={previewExpanded}
+              aria-label={previewExpanded ? "收起预览" : "展开预览"}
+              data-tooltip={previewExpanded ? "收起预览" : "展开预览"}
               onClick={(e) => {
                 e.stopPropagation();
-                const next = expanded ? null : expandables[0].name;
+                const next = collapsibleNodeViewer
+                  ? (nodeViewerVisible ? NODE_VIEWER_CLOSED : NODE_VIEWER_OPEN)
+                  : (expanded ? null : expandables[0].name);
                 if (onPreviewToggle) onPreviewToggle(next); else dispatchToggle(id, next);
               }}
               style={{ flexShrink: 0 }}
@@ -779,7 +799,7 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
                 stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"
                 aria-hidden="true" focusable="false">
-                <path d={expanded ? "m6 15 6-6 6 6" : "m6 9 6 6 6-6"} />
+                <path d={previewExpanded ? "m6 15 6-6 6 6" : "m6 9 6 6 6-6"} />
               </svg>
             </button>
           )}
@@ -829,6 +849,7 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
         transition: "width 120ms ease-out",
       }}
     >
+      <NodeCommentBanner comment={(data as AlgorithmNodeData).comment} />
       <div
         data-hl-arrayed-band=""
         title="arrayed — pack fans out over its array input"

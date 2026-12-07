@@ -28,9 +28,24 @@ function loop(now){raf=0;meter.rafFrames++;if(!visible||document.hidden){meter.h
 function setVisible(next){visible=next&&!document.hidden;if(!visible&&raf){cancelAnimationFrame(raf);raf=0;meter.hiddenStops++;}if(visible)schedule();}
 new IntersectionObserver(es=>setVisible(es[0].isIntersecting)).observe(c);document.addEventListener('visibilitychange',()=>setVisible(!document.hidden));
 function initial(){const d=M.d;q=Float64Array.from(D.initial_u||Krauss2LNN.toU(M,values(D.zmid,d)));v=Float64Array.from(D.initial_v||Array(d).fill(0));elapsed=0;accumulator=0;slider.value=0;}
-function ready(){try{const packed=packedData(D);splat=GSSplat.create(c,packed.buffer,packed.meta,{maxSide:256});}catch(err){s.textContent='Official WebGL renderer unavailable: '+err.message;console.error(err);return;}initial();loaded=true;meter.mode='official-webgl2';redraw();schedule();}
+function ready(){try{const packed=packedData(D);splat=GSSplat.create(c,packed.buffer,packed.meta,{maxSide:256});}catch(err){s.textContent='Official WebGL renderer unavailable: '+err.message;console.error(err);return;}initial();loaded=true;meter.mode='official-webgl2';redraw();schedule();
+  if (parent !== window) {
+    import('/colmaputil/timeline-sync.js').then(({ bindTimelineRange }) => {
+      bindTimelineRange(slider, progress => seekSlider(progress * Number(slider.max)));
+    }).catch(() => {});
+  }
+}
 function boot(url){if(!url||loaded)return;const base=url.replace(/\/[^/]*$/,'/');Promise.all([fetch(url).then(r=>{if(!r.ok)throw Error('gaussians '+r.status);return r.text();}),fetch(base+'lnn_meta.js').then(r=>{if(!r.ok)throw Error('lnn_meta '+r.status);return r.text();})]).then(([a,b])=>{eval(a);eval(b);D=window.PEND_DATA;M=window.X_LNN;if(!D||!M)throw Error('missing official export');ready();}).catch(err=>{s.textContent='Official viewer data unavailable: '+err.message;console.error(err);});}
 addEventListener('message',e=>{if(e.data?.type==='lagsplat-model')boot(e.data.url);if(e.data?.type==='hololab-viewer-state')boot(e.data.frames?.[0]?.proxy_url);});
-pause.onclick=()=>{running=!running;pause.textContent=running?'Pause':'Play';if(running)schedule();};reset.onclick=()=>{if(loaded){initial();redraw();}};slider.oninput=()=>{if(!loaded)return;const seconds=Number(slider.value)/100;initial();advance(Math.round(seconds*M.fps));elapsed=seconds;slider.value=Math.min(1000,elapsed*100);redraw();};
+pause.onclick=()=>{running=!running;pause.textContent=running?'Pause':'Play';if(running)schedule();};reset.onclick=()=>{if(loaded){initial();redraw();}};function seekSlider(value) {
+  if (!loaded) return;
+  const seconds = value / 100;
+  initial();
+  advance(Math.round(seconds * M.fps));
+  elapsed = seconds;
+  slider.value = Math.min(1000, elapsed * 100);
+  redraw();
+}
+slider.oninput = () => seekSlider(Number(slider.value));
 })();
 </script>

@@ -1,8 +1,9 @@
 import {test,expect} from '@playwright/test';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 test.use({video:'on',viewport:{width:1500,height:1000}});
 
-test('lists loaded rig extraction versions and blocks replacement across an output change', async ({page}) => {
+test('confirms only the incompatible rig extraction wire before replacing', async ({page}) => {
   const old = {name:'rig-frame-extraction', version:'0.1.3', manifest_hash:'rig-013', node_ids:[],
     inputs:{capture:{tags:['rig_capture'], required:true}},
     outputs:{frames:{tags:['image'], arrayed:true, dim_labels:['cam', 'index']}}, params:{}};
@@ -12,14 +13,20 @@ test('lists loaded rig extraction versions and blocks replacement across an outp
   const alternative = {...old, name:'compatible-extraction'};
   const capture = {...old, name:'rig-capture-source', version:'0.1.1', inputs:{}, outputs:{capture:{tags:['rig_capture']}}};
   const sink = {...old, name:'frame-consumer', inputs:{frames:{...old.outputs.frames, required:true}}, outputs:{}};
-  const graph = {nodes:[capture, old, sink].map((pack, index) => ({
+  const observer = {...sink, name:'rig-observer', inputs:{capture:{tags:['rig_capture'], required:true}}};
+  const graph = {nodes:[capture, old, sink, observer].map((pack, index) => ({
     id:pack.name, algorithm_name:pack.name, algorithm_version:pack.version, params:{}, position:{x:index * 360, y:0},
   })), edges:[
     {id:'capture-wire', source:capture.name, sourceHandle:'capture', target:old.name, targetHandle:'capture'},
     {id:'frames-wire', source:old.name, sourceHandle:'frames', target:sink.name, targetHandle:'frames'},
+    {id:'unrelated', source:capture.name, sourceHandle:'capture', target:observer.name, targetHandle:'capture'},
   ]};
   let analyzed: typeof graph | undefined;
-  await page.routeWebSocket('**', () => {});
+  const edits: {op:string; id?:string; value?:{algorithm_version?:string}}[][] = [];
+  await page.routeWebSocket('**', ws => ws.onMessage(message => {
+    const frame = JSON.parse(String(message));
+    if (frame.kind === 'workflow_edit') edits.push(frame.payload.ops);
+  }));
   await page.route('**/api/**', async route => {
     const req = route.request();
     const path = new URL(req.url()).pathname;
@@ -42,22 +49,86 @@ test('lists loaded rig extraction versions and blocks replacement across an outp
   const dialog = page.getByRole('dialog');
   const choices = dialog.locator('.hl-algorithm-replacement-list button');
   await expect(choices).toHaveText([
-    /@0\.1\.5.*接口有变，需重新接线/, /@0\.1\.4/, /@0\.1\.3.*当前/, /compatible-extraction/,
+    /@0\.1\.5/, /@0\.1\.4/, /@0\.1\.3.*当前/, /compatible-extraction/,
   ]);
   const search = dialog.getByRole('textbox',{name:'搜索算法'});
   await search.fill('0.1.5');
   await expect(choices).toHaveCount(1);
-  await expect(choices.first()).toBeDisabled();
-  await choices.first().evaluate((button: HTMLButtonElement) => button.click());
-  await expect(dialog).toBeVisible();
+  await choices.first().click();
+  await expect(dialog).toContainText('替换将断开 1 条连线');
+  await expect(dialog).toContainText('rig-frame-extraction.frames → frame-consumer.frames');
+  await dialog.getByRole('button',{name:'取消', exact:true}).click();
   await expect(node).toContainText('v0.1.3');
-  await search.clear();
-  await expect(dialog.getByRole('button',{name:/当前/})).toBeDisabled();
-  await expect(dialog.getByRole('button',{name:/^compatible-extraction/})).toBeEnabled();
-  await dialog.getByRole('button',{name:'kiri/rig-frame-extraction @0.1.4'}).click();
-  await expect(node).toContainText('v0.1.4');
-  await expect.poll(() => analyzed?.nodes.find(node => node.id === old.name)?.algorithm_version).toBe('0.1.4');
+  expect(edits).toHaveLength(0);
+  await choices.first().click();
+  await dialog.getByRole('button',{name:'确认替换'}).click();
+  await expect(node).toContainText('v0.1.5');
+  await expect.poll(() => analyzed?.nodes.find(node => node.id === old.name)?.algorithm_version).toBe('0.1.5');
+  expect(analyzed?.edges).toEqual(graph.edges.filter(edge => edge.id !== 'frames-wire'));
+  await expect.poll(() => edits.find(ops => ops.some(op => op.value?.algorithm_version === '0.1.5'))
+    ?.filter(op => op.op === 'edge.remove').map(op => op.id)).toEqual(['frames-wire']);
+
+});
+
+for (const known of [true, false]) test(`col4d retains all wires with ${known ? 'ordinary saved ports' : 'unknown baseline'}`, async ({page}) => {
+  const name = 'col4d/colmap4d-images-to-images';
+  const inputs = {timed_images:{tags:['colmap4d-images'],any_of:[],arrayed:false,storage:'dir',required:true,require_axis_label_match:true}};
+  const outputs = {images:{tags:['image'],any_of:[],arrayed:true,storage:'dir',dim_labels:['frame'],dim_labels_from:'axis_labels',dim_labels_drop_outer:0}};
+  const old = {name,version:'0.3.0',manifest_hash:'a'.repeat(64),code_sha256:'c'.repeat(64),arrayable:true,inputs,outputs,
+    params:{axis_labels:{type:'array',items:'string',default:['frame']}},node_ids:[]};
+  const next = {...old,version:'0.3.1',manifest_hash:'b'.repeat(64),code_sha256:'d'.repeat(64),
+    params:{...old.params,output_format:{type:'enum',values:['source','png'],default:'source'}}};
+  const other = {...next,name:'community/colmap4d-images-to-images',outputs:{}};
+  const source = {...old,name:'data-source',inputs:{},outputs:{out:{tags:['colmap4d-images']}},params:{}};
+  const sink = {...old,name:'image-sink',inputs:{in:{tags:['image'],arrayed:true,dim_labels:['frame']}},outputs:{},params:{}};
+  const declaration_json = JSON.stringify({...old,source:{kind:'catalog'}});
+  const graph = {nodes:[source,old,sink].map((pack,index) => ({
+    id:`col4d-slot-${index}`,algorithm_name:pack.name,algorithm_version:pack.version,params:{},position:{x:index*360,y:0},
+    ...(known && index === 1 ? {
+      code_identity:{source:`${name}@0.3.0`,sha256:old.code_sha256,manifest:{sha256:old.manifest_hash}},
+      interface_snapshot:{schemaVersion:1,declaration_json,sha256:createHash('sha256').update(declaration_json).digest('hex')},
+    } : {}),
+  })),edges:[
+    {id:'timed',source:'col4d-slot-0',sourceHandle:'out',target:'col4d-slot-1',targetHandle:'timed_images'},
+    {id:'images',source:'col4d-slot-1',sourceHandle:'images',target:'col4d-slot-2',targetHandle:'in'},
+  ]};
+  let analyzed: typeof graph | undefined;
+  await page.route('**/openapi.json', route => route.fulfill({json:{
+    components:{schemas:{GraphNodeOut:{properties:{interface_snapshot:{}}}}},
+  }}));
+  await page.routeWebSocket('**', () => {});
+  await page.route('**/api/**', async route => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    let body: unknown = [];
+    if (path === '/api/pack-catalog') body = [source,sink,next,other,...(known ? [old] : [])];
+    else if (path.endsWith('/device-bindings')) body = {workflow_id:'col4d-test',revision:0,bindings:{}};
+    else if (path.endsWith('/canvas-state')) body = {canvas_jobs:[],staleness:{}};
+    else if (path === '/api/nodes/metrics/history') body = {nodes:{},sample_interval_s:3};
+    else if (path === '/api/workflows/col4d-test') body = {workflow_id:'col4d-test',name:'Col4d replacement',graph,created_ts:1,updated_ts:1};
+    else if (path.endsWith('/analyze')) {
+      analyzed = req.postDataJSON().graph;
+      body = {revision:'1',graph:analyzed,staleness:{},diff:[],environment_params:{},canvas_jobs:[]};
+    }
+    await route.fulfill({json:body});
+  });
+  await page.goto('/w/col4d-test');
+  const node = page.locator('.react-flow__node[data-id="col4d-slot-1"]');
+  await node.click({button:'right'});
+  await page.getByRole('menuitem',{name:'替换为算法…'}).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByText(other.name)).toHaveCount(0);
+  if (known) await expect(dialog.getByText('保存的接口声明不完整或包身份不匹配')).toHaveCount(0);
+  else await expect(dialog.getByText('此节点没有可验证的已运行历史接口声明')).toBeVisible();
+  await dialog.getByRole('button',{name:`${name} @0.3.1`}).click();
+  await expect(dialog).toHaveCount(0);
+  await expect.poll(() => analyzed?.nodes.find(node => node.id === 'col4d-slot-1')?.algorithm_version).toBe('0.3.1');
   expect(analyzed?.edges).toEqual(graph.edges);
+  const replaced = analyzed?.nodes.find(node => node.id === 'col4d-slot-1');
+  expect(replaced?.code_identity).toBeNull();
+  expect(JSON.parse(replaced!.interface_snapshot!.declaration_json)).toMatchObject({
+    name,version:'0.3.1',manifest_hash:next.manifest_hash,code_sha256:next.code_sha256,
+  });
 });
 
 for (const delayed of [false, true]) test(`replace algorithm updates analysis, autosave and reload (delayed=${delayed})`,async({page})=>{

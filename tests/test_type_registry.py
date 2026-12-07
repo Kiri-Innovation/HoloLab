@@ -3,8 +3,7 @@ from pathlib import Path
 from hololab.type_registry import TypeRegistry
 
 
-def test_read_batch_scans_once_and_next_operation_sees_edits(tmp_path, monkeypatch):
-    import pytest
+def test_reads_do_not_scan_and_batch_pins_catalogue(tmp_path, monkeypatch):
     import hololab.type_registry as types
     from hololab.manifest.data_contract import retired_tags
 
@@ -15,27 +14,23 @@ def test_read_batch_scans_once_and_next_operation_sees_edits(tmp_path, monkeypat
     registry = TypeRegistry([tmp_path], bundled=False)
     monkeypatch.setattr(types, "registry", registry)
     scans = []
-    original = Path.glob
+    original = types.discover
 
-    def glob(path, pattern, **kwargs):
-        if path == tmp_path / "types" and pattern == "**/*":
-            scans.append(pattern)
-        return original(path, pattern, **kwargs)
+    def discover(root):
+        scans.append(root)
+        return original(root)
 
-    monkeypatch.setattr(Path, "glob", glob)
+    monkeypatch.setattr(types, "discover", discover)
     with registry.read_batch():
-        for _ in range(100):
+        manifest.write_text("name: custom\nretired_tags: [new-tag]\n")
+        for _ in range(10):
             assert retired_tags() == {"old"}
-            with registry.read_batch():
-                assert registry.get("custom")
-    assert len(scans) == 1
-    manifest.write_text("name: custom\nretired_tags: [new-tag]\n")
-    with pytest.raises(RuntimeError), registry.read_batch():
-        assert retired_tags() == {"new-tag"}
-        raise RuntimeError("failed operation")
-    assert len(scans) == 2
-    assert registry.get("custom")
-    assert len(scans) == 3  # An exception must not leave refresh suppressed.
+            assert registry.get("custom")
+        assert scans == []
+        registry.reload()
+        assert retired_tags() == {"old"}
+    assert retired_tags() == {"new-tag"}
+    assert scans == [tmp_path]
 
 
 def test_bundled_hooks_are_type_owned():
@@ -106,9 +101,11 @@ def test_live_consumer_and_cache_follow_source_edit(tmp_path, monkeypatch):
     cache = HandleSummaryCache()
     assert cache.get_or_compute(handle, dim_labels=[])["internal_count"] == 3
     source.write_text(source.read_text().replace("3", "7"))
+    types.registry.reload()
     assert cache.get_or_compute(handle, dim_labels=[])["internal_count"] == 7
     assert infer_preview_for_output(None, ["custom"]).viewer == "text"
     manifest.write_text(manifest.read_text().replace("viewer: text", "viewer: image"))
+    types.registry.reload()
     assert infer_preview_for_output(None, ["custom"]).viewer == "image"
 
 
@@ -131,6 +128,7 @@ def test_type_assets_and_catalog_hot_reload(tmp_path, monkeypatch):
         entry = infer_preview_for_output(None, ["custom"]).entry
         assert client.get(entry).text == "<html>before</html>"
         html.write_text("<html>after</html>")
+        types.registry.reload()
         assert client.get(entry).text == "<html>after</html>"
         assert client.get("/api/types").json()["generation"] != before
         assert client.get("/api/types/custom/assets/%2e%2e/secret").status_code == 404
@@ -202,6 +200,7 @@ def test_durable_facts_recompute_after_type_edit(tmp_path, monkeypatch):
         first = client.portal.call(batch, client.app, [handle.handle_id])[0]
         assert first["facts"]["internal_count"] == 3
         source.write_text(source.read_text().replace("3", "7"))
+        types.registry.reload()
         assert client.portal.call(batch, client.app, [handle.handle_id])[0]["status"] == "pending"
         client.portal.call(persist, client.app, handle, [])
         second = client.portal.call(batch, client.app, [handle.handle_id])[0]
@@ -277,7 +276,10 @@ async def test_gateway_pack_update_uses_changed_type_roots(tmp_path, monkeypatch
     from hololab.gateway.tag_viewers import infer_preview_for_output
     from hololab.protocol.messages import PacksUpdated
 
-    directory = tmp_path / "new-root/types/custom"
+    monkeypatch.setenv("HOLOLAB_HOME", str(tmp_path / "state"))
+    from hololab.node.config import NodeConfig, write_node_config
+
+    directory = tmp_path / "new-root/group/custom"
     directory.mkdir(parents=True)
     (directory / "manifest.yaml").write_text("name: custom\npreview: {viewer: text}\n")
     monkeypatch.setattr(types, "registry", TypeRegistry([], bundled=False))
@@ -297,5 +299,18 @@ async def test_gateway_pack_update_uses_changed_type_roots(tmp_path, monkeypatch
         None,
         None,
     )
+    assert types.registry.get("custom") is None
+    write_node_config(NodeConfig(pack_dirs=[tmp_path / "new-root"]))
+    await _dispatch_node_frame(
+        "packs_updated",
+        PacksUpdated(type_roots=[]),
+        node,
+        None,
+        None,
+        hub,
+        nodes,
+        None,
+        None,
+    )
     assert infer_preview_for_output(None, ["custom"]).viewer == "text"
-    assert hub.broadcast.call_count == 1
+    assert hub.broadcast.call_count == 2

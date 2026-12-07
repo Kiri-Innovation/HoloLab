@@ -6,12 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+from hololab.source_loader import SourceOnlyLoader
 from hololab.type_registry import TypeDefinition
-
-
-class SourceOnlyLoader(importlib.machinery.SourceFileLoader):
-    def get_code(self, fullname):
-        return self.source_to_code(self.get_data(self.path), self.path)
 
 
 class TypeImportFinder:

@@ -1,4 +1,5 @@
 import { NodeCardHeader } from "./NodeCardHeader";
+import { NodeCommentBanner } from "./NodeCommentBanner";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { Preview } from "./previews";
 import type { PreviewTarget } from "./AlgorithmNode";
@@ -6,6 +7,7 @@ import type { PreviewTarget } from "./AlgorithmNode";
 export interface ViewNodeData extends Record<string, unknown> {
   kind: "view";
   title?: string | null;
+  comment?: string | null;
   target?: PreviewTarget | null;
 }
 
@@ -16,23 +18,25 @@ export function ViewNode({ id, data, selected }: NodeProps) {
   const title = d.title?.trim();
   const displayTitle = !title || title === "视图" || title === "视图贴纸" ? "visualize" : title;
   return (
-    <div
-      className="hololab-node"
-      data-hl-view-node={id}
-      style={{
-        width: 300,
-        minHeight: 124,
-        background: "var(--surface-2)",
-        border: `1px solid ${selected ? "var(--accent)" : "var(--border-strong)"}`,
-        borderRadius: "var(--radius-md)",
-        boxShadow: "var(--rf-node-shadow)",
-        fontFamily: "var(--font-sans)",
-        color: "var(--text-body)",
-        position: "relative",
-        transition: "width 120ms ease-out, box-shadow var(--dur-fast) var(--ease)",
-        overflow: "hidden",
-      }}
-    >
+    <div style={{ position: "relative", width: 300 }}>
+      <NodeCommentBanner comment={d.comment} />
+      <div
+        className="hololab-node"
+        data-hl-view-node={id}
+        style={{
+          width: 300,
+          minHeight: 124,
+          background: "var(--surface-2)",
+          border: `1px solid ${selected ? "var(--accent)" : "var(--border-strong)"}`,
+          borderRadius: "var(--radius-md)",
+          boxShadow: "var(--rf-node-shadow)",
+          fontFamily: "var(--font-sans)",
+          color: "var(--text-body)",
+          position: "relative",
+          transition: "width 120ms ease-out, box-shadow var(--dur-fast) var(--ease)",
+          overflow: "hidden",
+        }}
+      >
       <Handle
         type="target"
         position={Position.Left}
@@ -65,6 +69,7 @@ export function ViewNode({ id, data, selected }: NodeProps) {
             dimLabels={target.dim_labels ?? undefined}
           />
         )}
+      </div>
       </div>
     </div>
   );

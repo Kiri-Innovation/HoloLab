@@ -1,8 +1,20 @@
-# 静态中央注册表 v1
+# HoloLab 包注册表
 
-中央权威是一个可写的 `file://` 目录；`index.json` 与 `objects/<archive_sha256>.tar.gz`
-可整体镜像到 HTTP(S)。不需要动态服务。节点 `pack_sources` 按顺序列出同一权威的镜像，
-配方仍只保存 name/version。当前发布仅支持本地目录，HTTP(S) 为只读源。
+节点 `pack_sources` 配置额外的注册表根地址，默认官方源
+`https://packs.xenotech.studio/` 排在首位。显式 CLI `--source` 可覆盖
+安装、解析和状态查询的源列表。HTTP(S) 精确查询读取
+`/packs/<scope>/<name>/`，再按发布记录的 `archive` 相对源根下载。
+`/packs/` 用于列出包名。源配置填写根地址。精确查询无需下载全站索引。
+本地可写 `file://` 注册表保存 `index.json` 和
+`objects/<archive_sha256>.tar.gz`。线上读写接口见
+[注册表 API](../website/content/zh/contributor/registry-api.md)。
+
+算法仓库维护固定的 `packs/<name>/`，版本写在 `manifest.yaml` 中。
+需要保留的版本先发布到社区注册表，再在原目录升版。正式版本使用三段数字，
+发布后代码和清单均不可变。通过 `hololab pack install scope/name@MAJOR.MINOR.PATCH`
+恢复指定版本，有历史代码哈希时传 `--expected-hash`。旧无作用域包名按
+`kiri/` 别名解析。版本范围和自动选最新不适用于这个命令。
+节点扫描、库存和中央索引的关系见[写包指南](writing-a-pack.md#what-the-node-scans)。
 
 ## 索引与发布
 
@@ -35,9 +47,23 @@ yanked/yank_reason/yank_updated_at。哈希提供完整性；发布者字段不�
 目录就是 root，同一个 `.packignore` 仍只按原有 root 规则处理，不重复读取。
 哈希、执行前校验、内容展示和发布继续共用 `Scope.entries()`。
 
-写入者用 flock 串行化；先持久化内容对象，再原子替换索引。同版本重复发布一律拒绝，
+本地发布者用 flock 串行化；先持久化内容对象，再原子替换索引。同版本重复发布一律拒绝，
 不同身份给出冲突。对象不可覆盖；失败可能留下未引用对象，v1 没有自动回收。
 索引最大 16 MiB，归档最多 200,000 条目。旧包无需迁移。
+
+### 发布到官方注册表
+
+`pack publish` 总是需要可写的本地 `--source file://…`。传入
+`--publish-to https://packs.xenotech.studio/` 会将归档提交到远程，
+并在远程成功后更新本地索引。CLI 从 `--token-env` 指定的环境变量
+读取凭据，默认变量名为 `PUBLISHER_TOKEN`。凭据放在仓库之外的
+权限为 `0600` 的文件中，通过发布者环境加载。命令行仅传变量名。
+
+保留归档所需的源码、adapter、依赖声明、setup、权重规格及实际适用的许可文件。
+检查归档排除本机环境、缓存、数据集、运行产物、密钥和权重文件。
+临时验证优先使用 `file://`。确需验证公共发布时使用独立测试身份，
+并与注册表维护者确认验收后删除测试版本的数据库记录和 COS 归档。
+正式版本撤回使用 yank。
 
 ## 安装与三态
 
@@ -58,7 +84,7 @@ yanked/yank_reason/yank_updated_at。哈希提供完整性；发布者字段不�
 ```yaml
 installed_packs: /home/user/hololab-installed-packs   # 旧名 install_dir 仍可读取
 pack_dirs:
-  - /home/user/my-algorithm-repo
+  - /home/user/my-algorithm-repo  # scans its packs/ container
 ```
 
 `installed_packs`（原名 `install_dir`，旧配置照常加载，保存时写成新名；两者同时出现且不一致时拒绝）
@@ -84,6 +110,9 @@ CLI `pack install --destination` 优先于 `install_dir`；指定其它目录时
 
 ## yank 与历史
 
+CLI 的 `pack yank` 和 `pack unyank` 操作本地 `file://` 索引。
+官方源用注册表 API 的鉴权写接口。
+
 `yank` 拒绝新安装，不删除对象；已有安装与精确历史身份仍可解析。
 `unyank` 可恢复，重复相同操作幂等，仅改变 yank 元数据，不改发布身份。
 离线解析不要求查询中央；UI 安装收据状态明确标注“安装时记录”，可以手动查询当前状态。
@@ -96,49 +125,28 @@ CLI `pack install --destination` 优先于 `install_dir`；指定其它目录时
 
 ## 本地自验
 
-为避免影响现有节点，准备临时配置（envs 按样例包实际要求填写）：
-
-```yaml
-pack_dirs: [/tmp/registry-demo/installed]
-pack_sources: [file:///tmp/registry-demo/central]
-envs: {test: /your/conda/env}
-```
+用临时目录分别存放源包、索引和安装结果。以下命令假定
+`/path/to/self-contained-pack/manifest.yaml` 声明
+`community/registry-linkcheck@0.0.1`。
 
 ```bash
-hololab pack publish /path/to/self-contained-pack --source file:///tmp/registry-demo/central --publisher local --snapshot-db /tmp/registry-demo/snapshots.sqlite
-hololab pack install kiri/example@0.0.1 --config /tmp/registry-demo/node.yaml
-hololab pack resolve kiri/example@0.0.1 --config /tmp/registry-demo/node.yaml
-hololab pack yank kiri/example@0.0.1 --source file:///tmp/registry-demo/central --reason regression
-hololab pack status kiri/example@0.0.1 --config /tmp/registry-demo/node.yaml
-hololab pack unyank kiri/example@0.0.1 --source file:///tmp/registry-demo/central
+DEMO=$(mktemp -d)
+SOURCE="file://$DEMO/central"
+printf 'installed_packs: "%s"\n' "$DEMO/installed" > "$DEMO/node.yaml"
+
+hololab pack publish /path/to/self-contained-pack --source "$SOURCE" --publisher local --snapshot-db "$DEMO/snapshots.sqlite"
+hololab pack install community/registry-linkcheck@0.0.1 --config "$DEMO/node.yaml" --source "$SOURCE"
+hololab pack resolve community/registry-linkcheck@0.0.1 --config "$DEMO/node.yaml" --source "$SOURCE"
+hololab pack yank community/registry-linkcheck@0.0.1 --source "$SOURCE" --reason regression
+hololab pack status community/registry-linkcheck@0.0.1 --config "$DEMO/node.yaml" --source "$SOURCE"
+hololab pack unyank community/registry-linkcheck@0.0.1 --source "$SOURCE"
 ```
 
-若临时数据库不存在，注记扫描报告 no_snapshot_database，不创建历史。
-完整自动化真实进程验证：`python -m pytest tests/test_pack_registry.py -q -s`。
-覆盖不可变拒绝、内容哈希篡改、dev 发布等价与历史原文不变、yank/offline 运行、
-file:// 与本机 HTTP 安装，以及恶意归档路径拒绝。
-
-未实现：私有作用域授权、动态注册服务、公网部署/跨机分发、签名体系、
-自动环境安装与任意外部依赖封装。现有 91 个包不自动发布或迁移。
-
-## 本机验收记录（2026-10-24）
-
-- 完整后端：1557 passed、5 skipped（133.25 秒）。
-- 注册表专项：8 passed；新增 UI：2 passed；`npm run build` 成功。
-- CLI 发布 `kiri/registry-echo@0.0.1+`，file:// 安装到临时干净目录，
-  NodeRuntime 启动真实子进程；yank 前后各执行一次，均输出 REGISTRY_E2E_OK。
-  正式身份 `425e2b8709b15c8778ad613155b4f0f6bdfbfa1c98a3a1c5efde3336613da2dc`，
-  tarball 551 字节；另验证本机 HTTP 镜像安装。
-- 同版本同内容/不同内容分别拒绝；篡改索引 code_sha256 后安装硬停、无正式落点。
-- yank 后新装拒绝，已有安装离线运行、历史精确哈希解析成功；unyank 幂等。
-- `0.1.1+` 发布后代码身份相同；dev 快照加注一次，重复扫描不重复加注，
-  数据库原 graph_json 字节不变。
-- 实际配置扫描为 94 个唯一包（较需求背景数有增长）；本轮未移动或改写现有包，
-  验证前后 94 个 manifest 的 SHA-256 无变化。
-
-日志位于本机 `/tmp/hololab-registry-full-final.log`、`/tmp/hololab-registry-e2e-final.log`、
-`/tmp/hololab-registry-ui.log`、`/tmp/hololab-registry-build.log`。未连接公网注册服务，
-未重启现有服务；真实运行验证在临时工作区中直接调用节点执行流程。
+临时数据库不存在时，注记扫描报告 `no_snapshot_database`，不创建历史。
+显式指定这些临时路径可隔离现有节点和注册表。可运行
+`python -m pytest tests/test_pack_registry.py tests/test_pack_registry_urls.py -q`
+检查不可变约束、三态解析、哈希校验、yank、离线运行、本机 HTTP 镜像和不安全归档的拒绝。
+目标环境和实际执行需要单独验收，见[写包验证步骤](writing-a-pack.md#7-verify-the-pack-at-three-levels)。
 
 ## Versioned Type Packs
 
@@ -206,9 +214,3 @@ A failed dependency install leaves the algorithm undiscoverable. Reinstall
 of a valid local copy uses its existing lock. Separate algorithm
 installations own their dependency copies, even when they resolve the same
 global Type version. This client has no pack uninstall command.
-
-On Windows, use the same HTTPS install command in PowerShell. For example,
-`hololab pack install col4d/colmap4d-split@0.2.0 --source https://packs.xenotech.studio/`.
-The CLI uses a native exclusive file lock for concurrent installs and writes
-the receipts using an atomic replacement. Execution still needs the
-algorithm's configured interpreter and Python dependencies.

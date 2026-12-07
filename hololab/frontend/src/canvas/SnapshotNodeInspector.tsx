@@ -13,6 +13,7 @@ import { isConstantName } from "./constants";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { CatalogPack, SnapshotJob } from "../wire";
 import { stateColour } from "./AlgorithmNode";
+import { normalizeNodeComment } from "./NodeCommentBanner";
 import { MarkdownView } from "../ui/MarkdownView";
 import { Modal } from "../ui/Modal";
 
@@ -30,6 +31,7 @@ export interface SnapshotNodeInspectorProps {
   job: SnapshotJob | null;
   frozenParams?: Record<string, unknown>;
   frozenPortValues?: Record<string, unknown>;
+  frozenComment?: string | null;
   // Rerun-from action. Fired when the user clicks "Re-run from here" —
   // creates a new snapshot with reused upstream and re-executed
   // downstream, then navigates the App to view it.
@@ -72,6 +74,7 @@ export function SnapshotNodeInspector({
   onRerunFromHere,
   frozenParams,
   frozenPortValues,
+  frozenComment,
 }: SnapshotNodeInspectorProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [narrow, setNarrow] = useState(false);
@@ -130,9 +133,16 @@ export function SnapshotNodeInspector({
     );
   }
 
+  const displayComment = normalizeNodeComment(frozenComment);
+
   if (pack && isConstantName(pack.name)) return <div ref={rootRef} style={{padding: 20}}>
     <strong>{pack.name.replace('@builtin/constant-', '')}</strong>
-    <p>constant · 快照中的值</p><pre>{JSON.stringify(frozenParams ?? {}, null, 2)}</pre>
+    <p>constant · 快照中的值</p>
+    {displayComment !== null && <>
+      <div style={LABEL}>Comment</div>
+      <div className="hl-snapshot-comment-box" data-hl-snapshot-node-comment="">{displayComment}</div>
+    </>}
+    <pre>{JSON.stringify(frozenParams ?? {}, null, 2)}</pre>
   </div>;
 
   const hasDocs = !!pack?.docs && pack.docs.trim().length > 0;
@@ -233,6 +243,15 @@ export function SnapshotNodeInspector({
               {graphNodeId}
             </div>
           </div>
+
+          {displayComment !== null && (
+            <>
+              <div style={LABEL}>Comment</div>
+              <div className="hl-snapshot-comment-box" data-hl-snapshot-node-comment="">
+                {displayComment}
+              </div>
+            </>
+          )}
 
           <div style={LABEL}>State</div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 16 }}>

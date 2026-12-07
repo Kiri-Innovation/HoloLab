@@ -1,4 +1,5 @@
 import { NodeCardHeader } from "./NodeCardHeader";
+import { NodeCommentBanner } from "./NodeCommentBanner";
 import { useCanvasContext } from "./CanvasContext";
 import { deviceRoute } from "./WorkflowDevices";
 import { nodeStatus } from "./nodeStatus";
@@ -14,6 +15,7 @@ import { ASSEMBLE, assemblyFields, newAssembly, type AssemblyConfig } from "./as
 import { effectiveOutputType, formatTypeLabel } from "./edgeLabels";
 import type { GraphNode } from "../wire";
 import { NodeRunControl, canStopNode } from "./NodeRunControl";
+import { WatchResultButton } from "./WatchResultButton";
 import { newId } from "../newId";
 
 /** Share the existing executable-node plumbing, not pack execution semantics. */
@@ -105,13 +107,27 @@ export function AssemblyNode({ id, data }: NodeProps) {
 
   return (
     <div className="hololab-node" data-hl-intrinsic="array-assemble" style={{
+      position: "relative",
       width: 320, background: "var(--surface-2)", color: "var(--text-body)",
       border: "1px solid var(--border)", borderRadius: 8,
     }}>
+      <NodeCommentBanner comment={d.comment} />
       <NodeCardHeader id={id} name="array-assemble" version={d.pack?.version ?? "1"} subtitle={`${device} · ${route.label}`}
         state={d.runtime?.state} status={nodeStatus({ state: d.runtime?.state, stale: d.staleness, failReason: d.runtime?.fail_reason, readOnly: d.readOnly })}
-        actions={!d.readOnly && <NodeRunControl id={id} pending={runPending} state={d.runtime?.state}
-          jobId={d.runtime?.job_id} stale={!!d.staleness} onRun={run} />} />
+        actions={!d.readOnly && <>
+          <WatchResultButton
+            graphNodeId={id}
+            displayName="array-assemble"
+            algorithmName={d.pack?.name ?? "array-assemble"}
+            algorithmVersion={d.pack?.version ?? "1"}
+            state={d.runtime?.state}
+            jobId={d.runtime?.job_id}
+            snapshotId={d.runtime?.snapshot_id ?? null}
+            computeNodeId={d.runtime?.node_id ?? d.assigned_node_id}
+          />
+          <NodeRunControl id={id} pending={runPending} state={d.runtime?.state}
+            jobId={d.runtime?.job_id} stale={!!d.staleness} onRun={run} />
+        </>} />
       {runError && <div role="alert" className="nodrag nopan" style={{ padding: "6px 12px", color: "var(--status-failed)", overflowWrap: "anywhere" }}>运行失败：{runError}</div>}
       <div style={{ position: "relative", padding: "8px 16px", textAlign: "right" }}>
         {typeLabel}<Handle id="out" type="source" position={Position.Right} style={{ right: 6, background: "var(--text-muted)" }} />

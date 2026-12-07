@@ -98,6 +98,7 @@ from hololab.gateway.registry import (
     mark_stuck_jobs_orphaned_for_node,
     reset_all_online_flags,
 )
+from hololab.gateway.run_adoption import AdoptRun, adopt, require_operator
 from hololab.gateway.spa_staticfiles import SPAStaticFiles
 from hololab.gateway.tunnel import TunnelConnection, TunnelRegistry
 from hololab.gateway.workflows import (
@@ -273,6 +274,7 @@ def create_app(
     """
 
     app = FastAPI(title="HoloLab Gateway", version="0.0.1")
+    app.state.run_maintenance_token = os.environ.pop("HOLOLAB_RUN_MAINTENANCE_TOKEN", None)
     app.add_middleware(GZipMiddleware, minimum_size=1024)
 
     @app.exception_handler(sqlite3.IntegrityError)
@@ -309,6 +311,10 @@ def create_app(
         from hololab import type_registry
 
         type_registry.registry.bind_persistent_cache(path)
+        from hololab.node.config import node_config_path
+
+        if node_config_path().is_file():
+            await asyncio.to_thread(_reload_gateway_types)
         await reset_all_online_flags(db)
         # Any job that was in-flight when the previous gateway died
         # gets a *recoverable* ``orphaned`` marker so the register-
@@ -534,6 +540,19 @@ def create_app(
         app.state.orphan_finalizer_task = asyncio.create_task(
             _orphan_finalizer(app), name="hololab-orphan-finalizer"
         )
+        from hololab.gateway.flops_waits import FlopsWaitManager
+
+        app.state.flops_waits = FlopsWaitManager(
+            db=app.state.db,
+            jobs_store=app.state.jobs_store,
+            handles=app.state.handles,
+        )
+        await app.state.flops_waits.startup()
+        observers = getattr(app.state.hub, "_job_observers", None)
+        if observers is None:
+            observers = []
+            app.state.hub._job_observers = observers
+        observers.append(app.state.flops_waits.notify_job_update)
         log.info(
             "gateway started",
             db=str(path),
@@ -559,6 +578,9 @@ def create_app(
                     task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+        flops_waits = getattr(app.state, "flops_waits", None)
+        if flops_waits is not None:
+            await flops_waits.shutdown()
         library = getattr(app.state, "library", None)
         if library is not None:
             library.close()
@@ -578,6 +600,9 @@ def create_app(
     app.include_router(library_router)
     app.include_router(library_transfers_router)
     app.include_router(library_relay_router)
+    from hololab.gateway.flops_waits import router as flops_waits_router
+
+    app.include_router(flops_waits_router)
     app.include_router(library_distribution_router)
     _mount_routes(app)
     if not dev_mode:
@@ -2054,11 +2079,11 @@ def _mount_routes(app: FastAPI) -> None:
     async def type_catalog():
         from hololab.type_registry import registry as types
 
-        types.refresh()
-        return {
-            "generation": types.generation,
-            "types": [d.declaration for d in types.definitions.values()],
-        }
+        with types.read_batch():
+            return {
+                "generation": types.generation,
+                "types": [d.declaration for d in types.definitions.values()],
+            }
 
     @app.get("/api/types/{name}/assets/{asset:path}", tags=["packs"])
     async def type_asset(name: str, asset: str):
@@ -2175,6 +2200,12 @@ def _mount_routes(app: FastAPI) -> None:
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/workflows/{workflow_id}/adopt-run", tags=["workflows"])
+    async def adopt_workflow_run(workflow_id: str, body: AdoptRun, request: Request):
+        require_operator(request)
+        async with app.state.workflow_files.lock:
+            return await adopt(app, workflow_id, body)
 
     @app.get("/api/workflows/{workflow_id}/canvas-state", tags=["workflows"])
     async def workflow_canvas_state(workflow_id: str) -> dict[str, Any]:
@@ -3443,12 +3474,17 @@ def _mount_routes(app: FastAPI) -> None:
 
         return {
             "published_as": await notes_for(app.state.db, snapshot_id),
+            "result_adoption": (snap.graph.execution or {}).get("result_adoption"),
+            "historical_input_reference": (snap.graph.execution or {}).get(
+                "historical_input_reference"
+            ),
             "code_evidence": snapshot_code_evidence(snap.graph),
             "variable_evidence": snapshot_variable_evidence(snap.graph),
             "preparation_error": error_row[0] if error_row else None,
             "snapshot_id": snap.snapshot_id,
             "workflow_id": snap.workflow_id,
             "created_ts": snap.created_ts,
+            "snapshot_cosmetics_atomic": True,
             "graph": agent_graph_dict(snap.graph, packs_by_key, latest_runs=latest_runs),
             "jobs": jobs,
             "waited": waited,
@@ -3622,14 +3658,30 @@ def _mount_routes(app: FastAPI) -> None:
         )
 
         frozen = await historical_execution(app, old_snap)
+        if (frozen.execution or {}).get("historical_input_reference"):
+            raise HTTPException(
+                409, "This legacy run has frozen historical inputs; prepare the current draft"
+            )
         await validate_frozen_rerun_parameters(app, frozen, to_rerun)
+        from hololab.gateway.canvas_jobs import canvas_jobs, materialize_current_results
+
+        accepted_adoptions = {}
+        await canvas_jobs(app, old_snap.workflow_id, frozen, accepted_adoptions=accepted_adoptions)
+        # This child is an execution plan. Only its retained producers may
+        # inherit adoption; the source Run's authorization stays on that Run.
+        frozen.execution.pop("result_adoption", None)
+        frozen.execution.pop("continuation_evidence", None)
+        frozen.execution.pop("inherited_adoptions", None)
+        inherited = {
+            nid: record for nid, record in accepted_adoptions.items() if nid not in to_rerun
+        }
+        if inherited:
+            frozen.execution["inherited_adoptions"] = inherited
         new_snapshot = await workflows_store.create_snapshot(
             workflow_id=old_snap.workflow_id,
             graph=frozen,
             parent_snapshot_id=snapshot_id,
         )
-
-        from hololab.gateway.canvas_jobs import materialize_current_results
 
         inherited_outputs = await materialize_current_results(
             app, old_snap.workflow_id, frozen, new_snapshot.snapshot_id, cleared=to_rerun
@@ -3769,7 +3821,7 @@ def _mount_routes(app: FastAPI) -> None:
     # body contains — a client that tries to smuggle a ``params`` edit
     # through the cosmetic endpoint gets 400.
 
-    _COSMETIC_FIELDS: set[str] = {"preview_open", "position"}
+    _COSMETIC_FIELDS: set[str] = {"preview_open", "position", "comment"}
 
     def _validate_cosmetic_patch(patch: dict[str, Any]) -> dict[str, Any]:
         """Return the subset of ``patch`` in the cosmetic allowlist.
@@ -3790,7 +3842,17 @@ def _mount_routes(app: FastAPI) -> None:
             )
         if not patch:
             raise HTTPException(status_code=400, detail="cosmetic patch is empty")
-        return patch
+        validated = dict(patch)
+        if "comment" in validated:
+            comment = validated["comment"]
+            if comment is not None and not isinstance(comment, str):
+                raise HTTPException(
+                    status_code=400,
+                    detail="cosmetic field 'comment' must be a string or null",
+                )
+            if isinstance(comment, str) and not comment.strip():
+                validated["comment"] = None
+        return validated
 
     def _apply_cosmetic_to_graph_json(
         graph_json: str, graph_node_id: str, patch: dict[str, Any]
@@ -3818,13 +3880,33 @@ def _mount_routes(app: FastAPI) -> None:
                 detail=f"graph node {graph_node_id!r} not found in graph",
             )
         for key, value in patch.items():
-            target[key] = value
+            if key in ("preview_open", "comment") and value is None:
+                target.pop(key, None)
+            else:
+                target[key] = value
         return json.dumps(data)
+
+    async def _write_snapshot_cosmetic(
+        snapshot_id: str, graph_node_id: str, patch: dict[str, Any]
+    ) -> None:
+        async def write(conn: aiosqlite.Connection) -> None:
+            async with conn.execute(
+                "SELECT graph_json FROM snapshots WHERE snapshot_id=?", (snapshot_id,)
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                raise HTTPException(404, "snapshot not found")
+            graph_json = _apply_cosmetic_to_graph_json(row[0], graph_node_id, patch)
+            await conn.execute(
+                "UPDATE snapshots SET graph_json=? WHERE snapshot_id=?", (graph_json, snapshot_id)
+            )
+
+        await app.state.db.write(write)
 
     @app.patch(
         "/api/workflows/{workflow_id}/graph-nodes/{graph_node_id}/cosmetic",
         tags=["workflows"],
-        summary=("Update cosmetic fields (preview_open / position) on one graph node."),
+        summary=("Update cosmetic fields (preview_open / position / comment) on one graph node."),
     )
     async def patch_workflow_graph_node_cosmetic(
         workflow_id: str,
@@ -3876,33 +3958,16 @@ def _mount_routes(app: FastAPI) -> None:
         mirrored_to: str | None = None
         if snapshots:
             latest_snapshot = snapshots[0]
-            async with (
-                app.state.db.read() as conn,
-                conn.execute(
-                    "SELECT graph_json FROM snapshots WHERE snapshot_id=?",
-                    (latest_snapshot.snapshot_id,),
-                ) as cur,
-            ):
-                srow = await cur.fetchone()
-            if srow is not None:
-                try:
-                    new_snap_json = _apply_cosmetic_to_graph_json(srow[0], graph_node_id, validated)
-                except HTTPException:
-                    # Snapshot's frozen graph may not contain this
-                    # graph_node_id (draft was edited to add nodes
-                    # after the run). Mirror is best-effort — the
-                    # draft update above already succeeded.
-                    new_snap_json = None
-                if new_snap_json is not None:
-
-                    async def _write_snap(conn: aiosqlite.Connection) -> None:
-                        await conn.execute(
-                            "UPDATE snapshots SET graph_json=? WHERE snapshot_id=?",
-                            (new_snap_json, latest_snapshot.snapshot_id),
-                        )
-
-                    await app.state.db.write(_write_snap)
-                    mirrored_to = latest_snapshot.snapshot_id
+            try:
+                await _write_snapshot_cosmetic(
+                    latest_snapshot.snapshot_id, graph_node_id, validated
+                )
+            except HTTPException as exc:
+                if exc.status_code != 404:
+                    raise
+                # A node added after the run has no matching snapshot slot.
+            else:
+                mirrored_to = latest_snapshot.snapshot_id
 
         return {
             "workflow_id": workflow_id,
@@ -3934,25 +3999,7 @@ def _mount_routes(app: FastAPI) -> None:
 
         validated = _validate_cosmetic_patch(patch)
 
-        async with (
-            app.state.db.read() as conn,
-            conn.execute(
-                "SELECT graph_json FROM snapshots WHERE snapshot_id=?",
-                (snapshot_id,),
-            ) as cur,
-        ):
-            row = await cur.fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="snapshot not found")
-        new_json = _apply_cosmetic_to_graph_json(row[0], graph_node_id, validated)
-
-        async def _write(conn: aiosqlite.Connection) -> None:
-            await conn.execute(
-                "UPDATE snapshots SET graph_json=? WHERE snapshot_id=?",
-                (new_json, snapshot_id),
-            )
-
-        await app.state.db.write(_write)
+        await _write_snapshot_cosmetic(snapshot_id, graph_node_id, validated)
 
         return {
             "snapshot_id": snapshot_id,
@@ -4353,6 +4400,22 @@ def _mount_routes(app: FastAPI) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _reload_gateway_types() -> None:
+    """Only locally configured sources can supply gateway assets and hooks."""
+    import yaml
+
+    from hololab.node.config import load_node_config, node_config_path
+    from hololab.type_registry import configure
+
+    roots = []
+    if node_config_path().is_file():
+        try:
+            roots = load_node_config().pack_dirs
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            log.warning("could not load gateway-local type sources", error=str(exc))
+    configure(roots)
+
+
 async def _handle_node_socket(app: FastAPI, ws: WebSocket) -> None:
     """Full lifecycle: register → route messages → cleanup on disconnect."""
 
@@ -4468,11 +4531,7 @@ async def _handle_node_socket(app: FastAPI, ws: WebSocket) -> None:
         # ``node_online`` so a frontend watching a live workflow
         # already sees the node dot flip green before its orphaned
         # shard dots start refilling with real state.
-        from hololab.type_registry import configure
-
-        configure(
-            [Path(root) for node in registry.all_sessions() for root in (node.pack_dirs or [])]
-        )
+        await asyncio.to_thread(_reload_gateway_types)
         await _reconcile_orphaned_on_register(store, hub, session, payload.running_jobs)
 
         # Step 2: process subsequent frames until disconnect.
@@ -5011,11 +5070,7 @@ async def _dispatch_node_frame(
         assert isinstance(payload, PacksUpdated)
         if payload.type_roots is not None:
             session.pack_dirs = payload.type_roots
-        from hololab.type_registry import configure
-
-        configure(
-            [Path(root) for node in registry.all_sessions() for root in (node.pack_dirs or [])]
-        )
+        await asyncio.to_thread(_reload_gateway_types)
         await registry.replace_packs(
             session.node_id, payload.packs, payload.envs, expected_session=session
         )
@@ -5807,6 +5862,9 @@ def _push_job_update(
         ),
     )
     hub.broadcast(encode("job_update", update))
+    for observer in getattr(hub, "_job_observers", ()):
+        with contextlib.suppress(Exception):
+            observer(job.job_id, job.state.value)
 
 
 # ----------------------------------------------------------------------------

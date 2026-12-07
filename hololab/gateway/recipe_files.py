@@ -30,6 +30,7 @@ NODE_FIELDS = {
     "parallelism",
     "batch_size",
     "local_params",
+    "comment",
 }
 
 
@@ -70,6 +71,17 @@ def canonical(document: RecipeDocument) -> str:
     )
 
 
+def _contains_local_graph(raw: dict) -> bool:
+    sanitized = {
+        **raw,
+        "nodes": [
+            {k: v for k, v in node.items() if k != "comment"} if isinstance(node, dict) else node
+            for node in raw.get("nodes", [])
+        ],
+    }
+    return contains_local(sanitized)
+
+
 def graph_from_document(document: RecipeDocument) -> WorkflowGraph:
     raw = copy.deepcopy(document.graph)
     if set(raw) - {"nodes", "edges", "variables", "pinned_params"}:
@@ -77,7 +89,7 @@ def graph_from_document(document: RecipeDocument) -> WorkflowGraph:
     for node in raw.get("nodes", []):
         if set(node) - NODE_FIELDS or node.get("kind") == "view":
             raise ValueError("配方节点含本地绑定/UI 状态")
-    if contains_local(raw):
+    if _contains_local_graph(raw):
         raise ValueError("配方含绝对路径/本地句柄; 请通过本地绑定提供")
     graph = WorkflowGraph.model_validate(raw)
     from hololab.package_identity import validate_graph_identities

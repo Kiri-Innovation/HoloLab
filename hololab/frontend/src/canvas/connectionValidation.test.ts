@@ -46,7 +46,7 @@ it('accepts either shape of an any_of input and rejects fan-out ambiguity', () =
   expect(validateConnection(conn, context({ tags: ['colmap4d'] }, union)).ok).toBe(true);
   expect(validateConnection(conn, context({ tags: ['colmap-folder'], arrayed: true, dim_labels: ['frame'] }, union)).ok).toBe(true);
   expect(validateConnection(conn, context({ tags: ['colmap-folder'] }, union)).ok).toBe(false);
-  expect(validateConnection(conn, context({ tags: ['colmap4d'] }, union, true)).reason).toContain('fan-out');
+  expect(validateConnection(conn, context({ tags: ['colmap4d'] }, union, true)).reason).toContain('单个数据与数组');
 });
 it('explains scalar/array and tag mismatches separately', () => {
   expect(validateConnection(conn, context({ tags: ['image'], arrayed: true }, { tags: ['image'] })).reason).toContain('单个数据与数组');
@@ -177,4 +177,22 @@ it('rejects get-index image item → Vista frame array even with scalar broadcas
   expect(validateConnection(conn, ctx)).toMatchObject({ ok: false, actual: 'image', reason: '单个数据与数组不能直接连接。' });
   ctx.edges = [];
   expect(validateConnection(conn, ctx)).toMatchObject({ ok: false, reason: '源端口类型尚未确定，请先连接上游数据。' });
+});
+
+it('selects one mapped video, frame, or group invocation and rejects ambiguity', () => {
+  const input = { tags: [], any_of: [
+    { tags: ['video-source'] },
+    { tags: ['image'], arrayed: true, dim_labels: ['frame'] },
+    { tags: ['image'], arrayed: true, dim_labels: ['group'] },
+  ] };
+  for (const axis of ['group', 'frame']) {
+    const image = { tags: ['image'], arrayed: true, dim_labels: ['cam', axis] };
+    expect(validateConnection(conn, context(image, input, true)).ok).toBe(true);
+    expect(validateConnection(conn, context(image, input)).ok).toBe(false);
+  }
+  const video = { tags: ['video-source'], arrayed: true, dim_labels: ['cam'] };
+  expect(validateConnection(conn, context(video, input, true)).ok).toBe(true);
+  const images = { tags: ['image'], arrayed: true, dim_labels: ['cam', ''] };
+  expect(validateConnection(conn, context(images, input, true)).reason).toContain('匹配多个');
+  expect(validateConnection(conn, context({ ...images, dim_labels: ['cam', 'wrong'] }, input, true)).ok).toBe(false);
 });

@@ -20,6 +20,7 @@ import { CopyRefButton } from "./canvas/CopyRefButton";
 import { ThemeToggle } from "./theme/ThemeToggle";
 import { CONTROL_STYLE, PRIMARY_CONTROL_STYLE } from "./ui/controlStyles";
 import { Modal } from "./ui/Modal";
+import { GallerySkill } from "./GallerySkill";
 
 const CARD_MIN_WIDTH = 260;
 
@@ -270,6 +271,7 @@ function GalleryHeader({
         Artifacts
       </button>
       <div style={{ flex: 1 }} />
+      <GallerySkill />
       <ThemeToggle />
       <button data-tooltip="刷新" aria-label="刷新"
         type="button"

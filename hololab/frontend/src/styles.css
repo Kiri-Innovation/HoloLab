@@ -655,6 +655,11 @@ a:hover { text-decoration: underline; }
 .hl-node-run-control { width: var(--control-h-sm); height: var(--control-h-sm); padding: 0; border-radius: var(--radius-sm); display: flex; align-items: center; justify-content: center; flex-shrink: 0; line-height: 1; cursor: pointer; }
 .hl-node-run-control:has(span) { width: auto; padding-inline: var(--space-2); font-size: var(--fs-xs); white-space: nowrap; }
 .hl-node-run-control:disabled { cursor: default; opacity: .5; }
+.hl-node-watch-control { width: var(--control-h-sm); height: var(--control-h-sm); padding: 0; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--surface); color: var(--text-muted); display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; line-height: 1; cursor: pointer; transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease); }
+.hl-node-watch-control:hover:not(:disabled):not([aria-disabled="true"]), .hl-node-watch-control:focus-visible { color: var(--accent); border-color: var(--accent); background: var(--surface-raised); }
+.hl-node-watch-control:disabled, .hl-node-watch-control[aria-disabled="true"] { cursor: default; opacity: .5; }
+.hl-node-watch-control--active { color: var(--status-running); border-color: var(--status-running); background: var(--surface-raised); }
+.hl-node-watch-control--active[aria-disabled="true"] { opacity: 1; }
 .hl-node-stop-control:hover:not(:disabled), .hl-node-stop-control:focus-visible { color: var(--error) !important; background: var(--error-soft) !important; border-color: var(--error) !important; }
 .hl-node-stop-confirm { padding: var(--space-4); font-size: var(--fs-sm); }
 .hl-node-stop-confirm p { margin: 0 0 var(--space-3); }

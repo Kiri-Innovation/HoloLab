@@ -41,8 +41,11 @@ function validPort(port: any, input: boolean): boolean {
   if (!object(port) || !Array.isArray(port.tags) || !port.tags.every((x: unknown) => typeof x === 'string' && x.length)) return false;
   if (port.arrayed != null && typeof port.arrayed !== 'boolean' || port.scalar != null && typeof port.scalar !== 'boolean') return false;
   if (port.dim_labels != null && (!Array.isArray(port.dim_labels) || !port.dim_labels.every((x: unknown) => typeof x === 'string'))) return false;
-  if (port.any_of != null) return input && Array.isArray(port.any_of) && port.any_of.length > 0
-    && port.tags.length === 0 && port.any_of.every((v: any) => validPort({...v, any_of:undefined}, false));
+  if (port.any_of != null) {
+    if (!Array.isArray(port.any_of)) return false;
+    if (port.any_of.length) return input && port.tags.length === 0
+      && port.any_of.every((variant: unknown) => validPort(variant, false));
+  }
   // A missing tag is unknown, not the explicit `any` wildcard.
   return port.tags.length > 0;
 }

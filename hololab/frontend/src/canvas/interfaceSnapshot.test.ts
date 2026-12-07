@@ -12,6 +12,17 @@ const snapshot = ()=>({workflow_id:'w',snapshot_id:'s',graph:{nodes:[node()],edg
 const api = (snap=snapshot(),detail=job()): HistoryAPI=>({runs:async()=>[{snapshot_id:'s',workflow_id:'w'}],snapshot:async()=>snap,job:async()=>detail});
 beforeAll(initializeInterfaceSnapshots);
 describe('interface evidence',()=>{
+ it('accepts backend ordinary ports with an empty union list and still checks signatures',()=>{
+  const port = {tags:['colmap4d-images'],arrayed:false,any_of:[]};
+  const p = {name:'k4d/init',version:'0.1.7',manifest_hash:h('b'),arrayable:true,
+   inputs:{in:port},outputs:{out:{...port,tags:['image'],arrayed:true}},params:{}} as unknown as CatalogPack;
+  const saved = captureInterface(p)!;
+  expect(readInterface(node(),saved).pack?.inputs.in).toEqual(port);
+  expect(readInterface(node(),{...saved,sha256:h('a')}).reason).toMatch(/校验/);
+  const malformed = {...p,inputs:{in:{...p.inputs.in,tags:[],any_of:[]}}};
+  expect(readInterface(node(),captureInterface(malformed)).pack).toBeUndefined();
+ });
+
  it('recovers the exact attributed node and closed union despite missing downstream packs',async()=>{
   const result=await recoverHistoricalInterface('w',node(),api()); expect(result.pack).toBeDefined();
   const p=result.pack!; expect(p.inputs.colmap_4d.any_of).toHaveLength(2);expect(p.arrayable).toBe(false);

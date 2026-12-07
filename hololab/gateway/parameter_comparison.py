@@ -1,0 +1,198 @@
+"""Schema-aware comparison only; never coerce saved or execution parameters.
+
+JSON has one number type, whereas Python preserves ``10`` versus ``10.0``.
+Only a compatible, recorded float declaration permits that equivalence.
+Undeclared historical values retain their exact scalar types.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from typing import Any
+
+from hololab.manifest.schema import ParamSpec, ParamType
+from hololab.package_identity import canonical_name, same_package
+
+
+def strict_value_equal(left: Any, right: Any) -> bool:
+    """JSON equality without Python's bool/int or int/float type aliasing."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            strict_value_equal(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            strict_value_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, float) and not math.isfinite(left):
+        return False
+    return left == right
+
+
+def _declaration(graph, node) -> dict | None:
+    execution = graph.execution or {}
+    # historical_execution marks catalog backfills as legacy. They are not
+    # evidence of the declaration under which the old job actually ran.
+    if not execution.get("legacy"):
+        matches = [
+            pack
+            for pack in (execution.get("packs") or [])
+            if isinstance(pack, dict)
+            and same_package(
+                pack.get("name"),
+                pack.get("version"),
+                node.algorithm_name,
+                node.algorithm_version,
+            )
+        ]
+        if matches:
+            return matches[0] if all(strict_value_equal(matches[0], p) for p in matches) else None
+
+    evidence = node.interface_snapshot or {}
+    raw = evidence.get("declaration_json")
+    if evidence.get("schemaVersion") == 1 and isinstance(raw, str):
+        try:
+            declaration = json.loads(raw)
+            if (
+                hashlib.sha256(raw.encode()).hexdigest() == evidence.get("sha256")
+                and isinstance(declaration, dict)
+                and same_package(
+                    declaration.get("name"),
+                    declaration.get("version"),
+                    node.algorithm_name,
+                    node.algorithm_version,
+                )
+            ):
+                return declaration
+        except ValueError:
+            pass
+
+    # Normalized code manifests deliberately omit release version. Their
+    # captured code identity belongs to this frozen graph node, not a catalog
+    # lookup by name (which could silently select a newer release).
+    identity = node.code_identity or {}
+    record = identity.get("manifest")
+    manifest = record.get("normalized") if isinstance(record, dict) else None
+    if (
+        identity.get("sha256")
+        and isinstance(manifest, dict)
+        and canonical_name(manifest.get("name")) == canonical_name(node.algorithm_name)
+        and ("version" not in manifest or manifest["version"] == node.algorithm_version)
+    ):
+        return {**manifest, "code_sha256": identity["sha256"]}
+    return None
+
+
+def _compatible_specs(current, node, frozen, old) -> dict[str, ParamSpec]:
+    if old is None or not same_package(
+        node.algorithm_name, node.algorithm_version, old.algorithm_name, old.algorithm_version
+    ):
+        return {}
+    left, right = _declaration(current, node), _declaration(frozen, old)
+    if left is None or right is None:
+        return {}
+    for key in ("manifest_hash", "code_sha256"):
+        if left.get(key) and right.get(key) and left[key] != right[key]:
+            return {}
+    a, b = left.get("params"), right.get("params")
+    if not isinstance(a, dict) or not isinstance(b, dict) or a.keys() != b.keys():
+        return {}
+    try:
+        parsed_a = {key: ParamSpec.model_validate(raw) for key, raw in a.items()}
+        parsed_b = {key: ParamSpec.model_validate(raw) for key, raw in b.items()}
+    except (ValueError, TypeError):
+        return {}
+
+    def schema(raw, parsed):
+        # Catalogs expand model defaults; code-identity manifests retain YAML's
+        # sparse declaration. Compare through the existing schema parser, but
+        # keep unknown extension fields conservative rather than discarding them.
+        return {
+            key: {
+                "spec": parsed[key].model_dump(mode="json"),
+                "extensions": {
+                    name: value
+                    for name, value in declaration.items()
+                    if name not in ParamSpec.model_fields
+                }
+                if isinstance(declaration, dict)
+                else {},
+            }
+            for key, declaration in raw.items()
+        }
+
+    return parsed_a if strict_value_equal(schema(a, parsed_a), schema(b, parsed_b)) else {}
+
+
+def _value_equal(left: Any, right: Any, spec: ParamSpec | None) -> bool:
+    if spec is None:
+        return strict_value_equal(left, right)
+    if spec.type in (ParamType.FLOAT, ParamType.INT):
+        try:
+            spec.validate_scalar_value("comparison", left)
+            spec.validate_scalar_value("comparison", right)
+        except (ValueError, OverflowError, TypeError):
+            return False
+        if spec.type is ParamType.FLOAT:
+            # Validation excludes bool/string/nonfinite values. Python compares
+            # int and float exactly, without rounding huge integers via float().
+            return left == right
+    if spec.type is ParamType.ARRAY:
+        try:
+            spec.validate_array_value("comparison", left)
+            spec.validate_array_value("comparison", right)
+        except (ValueError, OverflowError, TypeError):
+            return False
+        if left is None or right is None:
+            return left is right
+        element = spec.model_copy(update={"type": spec.items, "items": None, "optional": False})
+        return len(left) == len(right) and all(
+            _value_equal(a, b, element) for a, b in zip(left, right, strict=True)
+        )
+    return strict_value_equal(left, right)
+
+
+def differing_parameters(current, node, frozen, old, left: dict, right: dict) -> set[str]:
+    """Return changed keys, retaining missing/null and unknown historical fields."""
+    specs = _compatible_specs(current, node, frozen, old)
+    return {
+        key
+        for key in left.keys() | right.keys()
+        if key not in left
+        or key not in right
+        or not _value_equal(left[key], right[key], specs.get(key))
+    }
+
+
+def parameters_equal(current, node, frozen, old, left: dict, right: dict) -> bool:
+    return (
+        old is not None
+        and isinstance(left, dict)
+        and isinstance(right, dict)
+        and same_package(
+            node.algorithm_name, node.algorithm_version, old.algorithm_name, old.algorithm_version
+        )
+        and not differing_parameters(current, node, frozen, old, left, right)
+    )
+
+
+def requests_equal(current, node, frozen, old, left: dict | None, right: dict | None) -> bool:
+    """Only parameters get schema-aware equality; all other request facts stay strict."""
+    return (
+        (
+            isinstance(left, dict)
+            and isinstance(right, dict)
+            and ("params" in left) == ("params" in right)
+        )
+        and strict_value_equal(
+            {key: value for key, value in left.items() if key != "params"},
+            {key: value for key, value in right.items() if key != "params"},
+        )
+        and parameters_equal(
+            current, node, frozen, old, left.get("params", {}), right.get("params", {})
+        )
+    )

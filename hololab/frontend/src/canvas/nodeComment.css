@@ -1,0 +1,123 @@
+/* Node-level plain-text comment rendered directly above a canvas node card. */
+.hl-node-comment {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  box-sizing: border-box;
+  padding: 6px 10px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-raised);
+  color: var(--text-body);
+  box-shadow: var(--rf-node-shadow);
+  font-family: var(--font-sans);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  text-align: left;
+  user-select: none;
+  pointer-events: auto;
+}
+
+.react-flow__node.selected .hl-node-comment {
+  border-color: var(--accent);
+}
+
+/* Inspector comment editor section */
+.hl-inspector-comment {
+  flex-shrink: 0;
+  min-width: 0;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.hl-inspector-comment-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.hl-inspector-comment-title {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-subtle);
+  margin: 0;
+}
+
+.hl-node-comment-clear {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  line-height: 1.2;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.hl-node-comment-clear:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.hl-node-comment-clear:focus-visible {
+  outline: none;
+  border-color: var(--border-focus);
+  box-shadow: var(--focus-ring);
+}
+
+.hl-node-comment-input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 66px;
+  max-height: 200px;
+  box-sizing: border-box;
+  resize: vertical;
+  padding: 6px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--surface-alt);
+  color: var(--text-body);
+  font-family: var(--font-sans);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+:root[data-theme="dark"] .hl-node-comment-input {
+  background: var(--bg);
+}
+
+.hl-node-comment-input:hover {
+  border-color: var(--border);
+}
+
+.hl-node-comment-input:focus-visible {
+  outline: none;
+  border-color: var(--border-focus);
+  box-shadow: var(--focus-ring);
+}
+
+.hl-snapshot-comment-box {
+  font-family: var(--font-sans);
+  font-size: var(--fs-xs);
+  color: var(--text-body);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.5;
+  margin: 0 0 14px;
+}

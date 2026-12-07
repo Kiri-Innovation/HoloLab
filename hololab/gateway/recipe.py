@@ -47,6 +47,7 @@ def split_graph(graph: WorkflowGraph) -> tuple[Recipe, Bindings, ViewState]:
         n.id: {
             "position": n.position.model_dump(),
             "preview_open": n.preview_open,
+            "comment": n.comment,
             "title": n.title,
         }
         for n in recipe.nodes
@@ -55,6 +56,7 @@ def split_graph(graph: WorkflowGraph) -> tuple[Recipe, Bindings, ViewState]:
         node.assigned_node_id = None
         node.position = GraphPosition()
         node.preview_open = None
+        node.comment = None
         node.title = None
     return (
         Recipe(recipe),
@@ -71,6 +73,7 @@ def compose_graph(recipe: Recipe, bindings: Bindings, view: ViewState) -> Workfl
         state = view.nodes.get(node.id, {})
         node.position = GraphPosition(**state.get("position", {}))
         node.preview_open = state.get("preview_open")
+        node.comment = state.get("comment")
         node.title = state.get("title")
     graph.nodes.extend(n.model_copy(deep=True) for n in view.views.nodes)
     graph.edges.extend(e.model_copy(deep=True) for e in view.views.edges)

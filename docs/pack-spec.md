@@ -463,10 +463,13 @@ limit, not a license to truncate runtime `dim_sizes`: runtime observations and
 the recursive IR accept variable-length axes. Dynamic parameter-derived labels
 retain the existing resolver behavior; this update does not add a new pack limit.
 
-`any_of` is intended for whole-value, non-fan-out inputs whose alternatives
-have different collection shapes. Enabling `arrayed_toggle` on a node with an
-`any_of` input is rejected during workflow validation because there is no
-single unambiguous shard depth across the alternatives.
+For a mapped `any_of` input, lift each alternative by one outer axis.
+The connected producer must match exactly one lifted alternative by concrete
+tag, collection rank and the declared axis-label policy. An unnamed producer
+axis can match more than one alternative and is rejected as ambiguous in that
+case. The chosen invocation receives one outer element. Broadcast union
+inputs keep their whole-value behavior. The execution catalog and source
+wiring are frozen with the run, and the parent job records branch indexes.
 
 Labels describe the **single-invocation** collection axes, outer first.
 A node fan-out adds one outer axis, using the driving producer's outer label
@@ -861,6 +864,9 @@ Vite proxy in dev, SPA static mount in prod). No new gateway endpoint
 required — the existing `/proxy/{node}/{sub}` route serves individual
 files inside dir handles. See `ColmapUtil/README.md#嵌入模式` for the
 message-type reference on the receiving side.
+Pack iframes can publish and subscribe through the
+[canvas Viewer message bus](./viewer-message-bus.md), which also carries
+[canvas timeline sync](./viewer-timeline-sync.md).
 
 For the frontend to render the caret without a backend registry entry
 (e.g. a rolling upgrade where the running gateway hasn't ingested a
@@ -1062,3 +1068,16 @@ requires the new device capability and refuses to replace a connected input.
 ### Numeric parameter preparation
 
 Before dispatch, scalar `int`/`float` parameters require numeric JSON values (booleans and numeric strings are rejected); float values must be finite. Explicit null is accepted only for optional parameters. Missing keys receive declared defaults before validation. Declared min/max bounds are then checked. Invalid values appear as parameter errors during preparation, including canvas display preparation, without starting a job.
+
+### Typed worker API 1
+
+Declare `exec: {typed: {api: 1, entry: adapter.py:track}}` for a conda
+pack. The node starts a fresh worker with the algorithm environment's Python.
+The module must be beside the manifest. Define keyword-only arguments named
+after the input ports plus `params` (effective parameter mapping) and `ctx`
+(with a per-job scratch Path). One output can return its HType directly;
+multiple outputs return a mapping with exactly the declared port keys.
+Supported values are Image, one-dimensional Array[Image], VideoSource and
+Colmap4D. Directory-backed values borrow storage through output serialization.
+Algorithm environments need the worker's schema dependencies (PyYAML,
+Pydantic v2, packaging, Jinja2) and Pillow; Colmap4D validation also requires colmap4d.

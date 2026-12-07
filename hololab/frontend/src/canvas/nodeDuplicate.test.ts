@@ -20,7 +20,7 @@ describe("node duplicate", () => {
     const definition = { tags: ["image"], storage: "file" };
     const pack = {
       name: "demo", version: "1", inputs: { in: definition }, outputs: { out: definition },
-    } as CatalogPack;
+    } as unknown as CatalogPack;
     const edge = (id: string, source = "upstream", sourceHandle = "out"): GraphEdge => ({
       id, source, sourceHandle, target: "original", targetHandle: "in",
     });

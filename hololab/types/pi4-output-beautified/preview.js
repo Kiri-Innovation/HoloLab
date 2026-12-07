@@ -5,8 +5,15 @@ const timeline = byId("timeline");
 const play = byId("play");
 const follow = byId("follow-view");
 const reset = byId("reset-view");
+const pointSize = byId("point-size");
+const pointSizeToggle = byId("point-size-toggle");
+const pointSizePanel = byId("point-size-panel");
+const pointSizeDismiss = byId("point-size-dismiss");
 const layers = ["cloud", "frame", "tracks", "cameras"].map((name) => byId("show-" + name));
-const pointSizeMultiplier = 1.5;
+const pointSizeMultiplier = 0.75;
+const verticalProjection = 2.54;
+// Calibrate the world diameter to the old point scale at a reference height of 256 px.
+const pointDiameterUnit = 2.3 / (verticalProjection * 0.5 * 256);
 
 const add = (a, b) => a.map((value, axis) => value + b[axis]);
 const scale = (a, factor) => a.map((value) => value * factor);
@@ -96,15 +103,14 @@ function makeRenderer() {
   gl.attachShader(program, shader(gl.VERTEX_SHADER, `
     attribute vec3 position, color;
     uniform vec3 eye, right, up, forward;
-    uniform float aspect, size, pixelRatio;
+    uniform float aspect, worldDiameter, focalPixels;
     varying vec3 rgb;
     void main() {
       vec3 delta = position - eye;
       float depth = dot(delta, forward);
-      gl_Position = vec4(2.54 * dot(delta, right) / aspect,
-                         2.54 * dot(delta, up), 1.00002 * depth - 0.004, depth);
-      gl_PointSize = clamp(size * pixelRatio * 2.3 / max(depth, 0.05),
-                          pixelRatio, 12.0 * pixelRatio);
+      gl_Position = vec4(${verticalProjection} * dot(delta, right) / aspect,
+                         ${verticalProjection} * dot(delta, up), 1.00002 * depth - 0.004, depth);
+      gl_PointSize = depth > 0.0 ? worldDiameter * focalPixels / depth : 1.0;
       rgb = color;
     }
   `));
@@ -124,11 +130,15 @@ function makeRenderer() {
   gl.depthFunc(gl.LEQUAL);
   gl.clearColor(0.055, 0.082, 0.118, 1);
   const uniform = Object.fromEntries(
-    ["eye", "right", "up", "forward", "aspect", "size", "pixelRatio", "points"]
+    ["eye", "right", "up", "forward", "aspect", "worldDiameter", "focalPixels", "points"]
       .map((name) => [name, gl.getUniformLocation(program, name)]),
   );
   const position = gl.getAttribLocation(program, "position");
   const color = gl.getAttribLocation(program, "color");
+  const viewportLimits = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
+  const maxSide = Math.min(4096, gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
+  const maxPixels = 4 * 1024 * 1024;
+  let pixelRatio, aspect;
   const lineBuffer = gl.createBuffer();
   const sceneBuffers = [];
   function buffer(data) {
@@ -149,26 +159,39 @@ function makeRenderer() {
       scene.cloudBuffers = [buffer(scene.xyz), buffer(scene.rgb)];
       scene.frameBuffers = [buffer(scene.frameXYZ), buffer(scene.frameRGB)];
     },
+    resize(scale) {
+      const cssWidth = Math.max(1, canvas.clientWidth);
+      const cssHeight = Math.max(1, canvas.clientHeight);
+      const requested = (window.devicePixelRatio || 1) * scale;
+      const ratio = Math.min(requested,
+        Math.min(maxSide, viewportLimits[0]) / cssWidth,
+        Math.min(maxSide, viewportLimits[1]) / cssHeight,
+        Math.sqrt(maxPixels / (cssWidth * cssHeight)));
+      const round = ratio < requested ? Math.floor : Math.round;
+      const width = Math.max(1, round(cssWidth * ratio));
+      const height = Math.max(1, round(cssHeight * ratio));
+      const sizeChanged = canvas.width !== width || canvas.height !== height;
+      const changed = sizeChanged || pixelRatio !== ratio || aspect !== cssWidth / cssHeight;
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+      if (sizeChanged) gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+      pixelRatio = ratio;
+      aspect = cssWidth / cssHeight;
+      return changed;
+    },
     begin({ eye, right, up, forward }) {
-      const ratio = window.devicePixelRatio || 1;
-      const width = Math.max(1, Math.round(canvas.clientWidth * ratio));
-      const height = Math.max(1, Math.round(canvas.clientHeight * ratio));
-      if (canvas.width !== width || canvas.height !== height) {
-        canvas.width = width;
-        canvas.height = height;
-      }
-      gl.viewport(0, 0, width, height);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.uniform3fv(uniform.eye, eye);
       gl.uniform3fv(uniform.right, right);
       gl.uniform3fv(uniform.up, up);
       gl.uniform3fv(uniform.forward, forward);
-      gl.uniform1f(uniform.aspect, width / height);
-      gl.uniform1f(uniform.pixelRatio, ratio);
+      gl.uniform1f(uniform.aspect, aspect);
+      // Drawing-buffer height already incorporates DPR and workflow canvas zoom.
+      gl.uniform1f(uniform.focalPixels, 0.5 * verticalProjection * gl.drawingBufferHeight);
     },
-    points(buffers, start, count, size) {
+    points(buffers, start, count, diameter) {
       gl.uniform1i(uniform.points, 1);
-      gl.uniform1f(uniform.size, size);
+      gl.uniform1f(uniform.worldDiameter, diameter);
       attribute(position, buffers[0], gl.FLOAT, false);
       attribute(color, buffers[1], gl.UNSIGNED_BYTE, true);
       gl.drawArrays(gl.POINTS, start, count);
@@ -186,6 +209,8 @@ function makeRenderer() {
 }
 
 let renderer, scene, baseUrl, controller;
+let hostScale;
+let resizeFrame = null;
 let frame = 0;
 let playing = false;
 let animation = 0;
@@ -227,6 +252,17 @@ function capturedCamera(index) {
   return { eye, right, up, forward };
 }
 
+function cameraForTranslation() {
+  if (follow.getAttribute("aria-pressed") === "false") return orbitCamera();
+  const camera = capturedCamera(frame);
+  const { eye, right, up, forward } = camera;
+  orbitBasis = { outward: scale(forward, -1), right, up };
+  yaw = pitch = 0;
+  target = add(eye, scale(forward, distance));
+  follow.setAttribute("aria-pressed", "false");
+  return camera;
+}
+
 function trackLines() {
   const vertices = [];
   const queries = scene.manifest.queries ?? 0;
@@ -259,11 +295,11 @@ function cameraLines() {
 function render() {
   if (!scene) return;
   renderer.begin(follow.getAttribute("aria-pressed") === "true" ? capturedCamera(frame) : orbitCamera());
-  const size = pointSizeMultiplier * (scene.manifest.pointScale ?? 1);
-  if (layers[0].checked) renderer.points(scene.cloudBuffers, 0, scene.manifest.points, size);
+  const diameter = pointDiameterUnit * pointSizeMultiplier * pointSize.valueAsNumber * (scene.manifest.pointScale ?? 1);
+  if (layers[0].checked) renderer.points(scene.cloudBuffers, 0, scene.manifest.points, diameter);
   if (layers[1].checked) {
     const start = scene.offsets[frame];
-    renderer.points(scene.frameBuffers, start, scene.offsets[frame + 1] - start, size * 1.3);
+    renderer.points(scene.frameBuffers, start, scene.offsets[frame + 1] - start, diameter * 1.3);
   }
   if (layers[2].checked) renderer.lines(trackLines(), [0.98, 0.55, 0.25]);
   if (layers[3].checked) renderer.lines(cameraLines(), [0.42, 0.82, 1]);
@@ -312,29 +348,145 @@ function togglePlayback() {
 
 play.addEventListener("click", togglePlayback);
 timeline.addEventListener("input", () => { pause(); setFrame(Number(timeline.value) - 1); });
+function setPointSizeOpen(open, restoreFocus = true) {
+  pointSizePanel.hidden = pointSizeDismiss.hidden = !open;
+  pointSizeToggle.setAttribute("aria-expanded", String(open));
+  if (open) pointSize.focus({ preventScroll: true });
+  else if (restoreFocus) pointSizeToggle.focus({ preventScroll: true });
+}
+pointSizeToggle.addEventListener("click", () => setPointSizeOpen(pointSizePanel.hidden));
+pointSizeDismiss.addEventListener("click", () => setPointSizeOpen(false));
+window.addEventListener("blur", () => {
+  if (!pointSizePanel.hidden) setPointSizeOpen(false, false);
+});
+window.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || pointSizePanel.hidden) return;
+  event.preventDefault();
+  event.stopPropagation();
+  setPointSizeOpen(false);
+}, { capture: true });
+pointSize.addEventListener("input", () => {
+  const value = pointSize.value + "×";
+  byId("point-size-value").value = value;
+  pointSize.setAttribute("aria-valuetext", value);
+  render();
+});
 for (const layer of layers) layer.addEventListener("change", render);
 reset.addEventListener("click", () => { resetOrbit(); render(); });
 follow.addEventListener("click", () => {
   follow.setAttribute("aria-pressed", String(follow.getAttribute("aria-pressed") !== "true"));
   render();
 });
-new ResizeObserver(render).observe(canvas);
+// Type-owned frames in the current host don't receive set-render-scale.
+// For a same-origin sandbox, subscribe only to the containing React Flow
+// viewport. Its inline transform changes on both pan and zoom.
+const iframe = window.frameElement;
+const flowViewport = iframe?.closest(".react-flow__viewport");
+function viewportScale() {
+  const matrix = new DOMMatrixReadOnly(flowViewport.style.transform);
+  return Math.hypot(matrix.a, matrix.b);
+}
 
+function resizeRenderer() {
+  if (!renderer) return false;
+  const visualScale = iframe?.offsetWidth
+    ? iframe.getBoundingClientRect().width / iframe.offsetWidth : 1;
+  const scale = hostScale ?? visualScale;
+  return renderer.resize(scale > 0 ? scale : 1);
+}
+
+function scheduleResize() {
+  if (resizeFrame !== null) return;
+  resizeFrame = requestAnimationFrame(() => {
+    resizeFrame = null;
+    if (scene && resizeRenderer()) render();
+  });
+}
+
+if (flowViewport) {
+  let zoom = viewportScale();
+  const observer = new MutationObserver(() => {
+    const next = viewportScale();
+    if (zoom === next) return;
+    zoom = next;
+    scheduleResize();
+  });
+  const observe = () => observer.observe(flowViewport, { attributes: true, attributeFilter: ["style"] });
+  observe();
+  window.addEventListener("pagehide", () => observer.disconnect());
+  window.addEventListener("pageshow", () => {
+    observe();
+    scheduleResize();
+  });
+}
+new ResizeObserver(scheduleResize).observe(canvas);
+
+function watchDpr() {
+  // The top-level media query also changes when moving the browser window
+  // between displays with different pixel densities.
+  const display = iframe?.ownerDocument.defaultView ?? window;
+  let query;
+  function update() {
+    query?.removeEventListener("change", update);
+    query = display.matchMedia(`(resolution: ${display.devicePixelRatio}dppx)`);
+    query.addEventListener("change", update);
+    scheduleResize();
+  }
+  function start() {
+    display.addEventListener("resize", scheduleResize);
+    update();
+  }
+  start();
+  window.addEventListener("pagehide", () => {
+    display.removeEventListener("resize", scheduleResize);
+    query.removeEventListener("change", update);
+  });
+  window.addEventListener("pageshow", start);
+}
+watchDpr();
+
+function canvasInteractive() {
+  return scene && iframe?.closest("[data-viewer-interaction]")?.dataset.viewerInteraction !== "inactive";
+}
+
+let drag;
 canvas.addEventListener("pointerdown", (event) => {
-  if (scene && event.button === 0) canvas.setPointerCapture(event.pointerId);
+  if (!canvasInteractive() || drag || (event.button !== 0 && event.button !== 2)) return;
+  drag = { id: event.pointerId, button: event.button, x: event.clientX, y: event.clientY };
+  canvas.focus({ preventScroll: true });
+  canvas.setPointerCapture(event.pointerId);
 });
 canvas.addEventListener("pointermove", (event) => {
-  if (!scene || !canvas.hasPointerCapture(event.pointerId)) return;
-  follow.setAttribute("aria-pressed", "false");
-  if (event.shiftKey) {
-    const { right, up } = orbitCamera();
+  if (!drag || drag.id !== event.pointerId || !canvas.hasPointerCapture(event.pointerId)) return;
+  const buttonMask = drag.button === 2 ? 2 : 1;
+  if (!canvasInteractive() || !(event.buttons & buttonMask)) {
+    canvas.releasePointerCapture(event.pointerId);
+    drag = null;
+    return;
+  }
+  const dx = event.clientX - drag.x;
+  const dy = event.clientY - drag.y;
+  drag.x = event.clientX;
+  drag.y = event.clientY;
+  if (!dx && !dy) return;
+  if (drag.button === 2 || event.shiftKey) {
+    const { right, up } = cameraForTranslation();
     const step = distance / Math.max(1, canvas.clientHeight);
-    target = add(target, add(scale(right, -event.movementX * step), scale(up, event.movementY * step)));
+    target = add(target, add(scale(right, -dx * step), scale(up, dy * step)));
   } else {
-    yaw -= event.movementX * 0.01;
-    pitch = Math.max(-1.54, Math.min(1.54, pitch + event.movementY * 0.01));
+    follow.setAttribute("aria-pressed", "false");
+    yaw -= dx * 0.01;
+    pitch = Math.max(-1.54, Math.min(1.54, pitch + dy * 0.01));
   }
   render();
+});
+for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+  canvas.addEventListener(type, (event) => {
+    if (drag?.id === event.pointerId) drag = null;
+  });
+}
+canvas.addEventListener("contextmenu", (event) => {
+  if (canvasInteractive()) event.preventDefault();
 });
 canvas.addEventListener("wheel", (event) => {
   if (!scene) return;
@@ -344,7 +496,70 @@ canvas.addEventListener("wheel", (event) => {
   distance = Math.max(0.015, Math.min(250, distance * Math.exp(delta * 0.001)));
   render();
 }, { passive: false });
+const movementCodes = new Set(["KeyW", "KeyA", "KeyS", "KeyD"]);
+const movementKeys = new Set();
+let movementFrame = null;
+let movementTime = 0;
+
+function canMoveWithKeys() {
+  return canvasInteractive() && document.activeElement === canvas && document.hasFocus() && !document.hidden;
+}
+
+function stopMovement() {
+  movementKeys.clear();
+  cancelAnimationFrame(movementFrame);
+  movementFrame = null;
+}
+
+function scheduleMovement() {
+  const front = Number(movementKeys.has("KeyW")) - Number(movementKeys.has("KeyS"));
+  const side = Number(movementKeys.has("KeyD")) - Number(movementKeys.has("KeyA"));
+  if (!front && !side) {
+    cancelAnimationFrame(movementFrame);
+    movementFrame = null;
+  } else if (movementFrame === null) {
+    movementTime = performance.now();
+    movementFrame = requestAnimationFrame(moveCamera);
+  }
+}
+
+function moveCamera(now) {
+  movementFrame = null;
+  if (!canMoveWithKeys()) return stopMovement();
+  const front = Number(movementKeys.has("KeyW")) - Number(movementKeys.has("KeyS"));
+  const side = Number(movementKeys.has("KeyD")) - Number(movementKeys.has("KeyA"));
+  const elapsed = Math.max(0, Math.min(0.05, (now - movementTime) / 1000));
+  movementTime = now;
+  const { forward, right } = cameraForTranslation();
+  const direction = unit(add(scale(forward, front), scale(right, side)));
+  target = add(target, scale(direction, elapsed * distance * 0.8));
+  render();
+  movementFrame = requestAnimationFrame(moveCamera);
+}
+
+canvas.addEventListener("blur", stopMovement);
+window.addEventListener("blur", stopMovement);
+window.addEventListener("pagehide", stopMovement);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopMovement();
+});
+window.addEventListener("keyup", (event) => {
+  if (movementKeys.delete(event.code)) scheduleMovement();
+});
 canvas.addEventListener("keydown", (event) => {
+  if (event.ctrlKey || event.metaKey || event.altKey) {
+    stopMovement();
+    return;
+  }
+  if (movementCodes.has(event.code)) {
+    if (!canMoveWithKeys()) return;
+    event.preventDefault();
+    if (!event.repeat) {
+      movementKeys.add(event.code);
+      scheduleMovement();
+    }
+    return;
+  }
   if (!scene) return;
   if (event.code === "Space") togglePlayback();
   else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
@@ -356,8 +571,13 @@ canvas.addEventListener("keydown", (event) => {
 
 window.addEventListener("message", async (event) => {
   const message = event.data;
-  if (event.source !== parent || event.origin !== location.origin
-      || message?.type !== "hololab-viewer-state" || message.viewer_id !== "type-viewer") return;
+  if (parent === window || event.source !== parent || event.origin !== location.origin) return;
+  if (message?.type === "set-render-scale" && Number.isFinite(message.scale) && message.scale > 0) {
+    hostScale = message.scale;
+    scheduleResize();
+    return;
+  }
+  if (message?.type !== "hololab-viewer-state" || message.viewer_id !== "type-viewer") return;
   const url = message.history_url ?? message.frames?.at(-1)?.proxy_url;
   if (typeof url !== "string" || url === baseUrl) return;
   baseUrl = url;
@@ -365,6 +585,7 @@ window.addEventListener("message", async (event) => {
   controller = new AbortController();
   const { signal } = controller;
   pause();
+  stopMovement();
   scene = null;
   const controls = [play, timeline, reset, follow];
   for (const control of controls) control.disabled = true;
@@ -376,6 +597,7 @@ window.addEventListener("message", async (event) => {
     renderer ??= makeRenderer();
     renderer.upload(loaded);
     scene = loaded;
+    resizeRenderer();
     timeline.max = scene.manifest.frames;
     resetOrbit();
     setFrame(0);

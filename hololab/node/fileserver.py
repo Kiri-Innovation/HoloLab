@@ -36,16 +36,20 @@ import os
 import shutil
 import stat
 import tarfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 import anyio
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from PIL import Image
 
+from hololab.logging import get_logger
+from hololab.node.file_revalidation import prepare_file_revalidation
 from hololab.package_identity import offered_identity, validate_identity
+
+log = get_logger("node.fileserver")
 
 # Cap in-memory tarball size for the streaming path. Above this we fall back
 # to a spooled temporary file so a huge directory doesn't OOM the node.
@@ -192,6 +196,10 @@ class _OpenedFileResponse(FileResponse):
     an error, never padded or silently reported as a successful transfer.
     """
 
+    def __init__(self, *args, private_revalidation=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.private_revalidation = private_revalidation
+
     async def __call__(self, scope, receive, send):
         file = await anyio.open_file(self.path, mode="rb")
         try:
@@ -201,6 +209,37 @@ class _OpenedFileResponse(FileResponse):
             self.set_stat_headers(self.stat_result)
             self.headers["content-length"] = str(self.stat_result.st_size)
             self._file = file
+            if self.private_revalidation:
+                from starlette.datastructures import Headers
+
+                incoming = Headers(scope=scope)
+                # List-valued conditions may arrive as repeated field lines.
+                conditions = Headers({name: ", ".join(incoming.getlist(name)) for name in incoming})
+                status, range_ok = prepare_file_revalidation(
+                    self.stat_result, conditions, self.headers
+                )
+                if status is not None:
+                    headers = {
+                        name: self.headers[name]
+                        for name in ("etag", "last-modified", "cache-control", "vary")
+                    }
+                    await Response(status_code=status, headers=headers)(scope, receive, send)
+                    return
+                # Range applies to GET only. A weak If-Range must not cause a
+                # partial response, even when its text equals our weak ETag.
+                requested_range = conditions.get("range", "")
+                unknown_unit = (
+                    "=" in requested_range and requested_range.split("=", 1)[0] != "bytes"
+                )
+                if not range_ok or unknown_unit or scope["method"] == "HEAD":
+                    scope = {
+                        **scope,
+                        "headers": [
+                            (k, v)
+                            for k, v in scope["headers"]
+                            if k.lower() not in (b"range", b"if-range")
+                        ],
+                    }
             # Path-based sendfile would reopen the name and lose inode pinning.
             scope = {
                 **scope,
@@ -218,6 +257,67 @@ class _OpenedFileResponse(FileResponse):
     @asynccontextmanager
     async def _open_file(self):
         yield self._file
+
+    async def _send_range(self, send, start, end):
+        await self._file.seek(start)
+        while start < end:
+            chunk = await self._file.read(min(self.chunk_size, end - start))
+            if not chunk:
+                raise RuntimeError(f"File at path {self.path} is shorter than expected.")
+            start += len(chunk)
+            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+
+    async def _handle_single_range(self, send, start, end, file_size, send_header_only):
+        # Some supported Starlette versions reopen self.path in these methods;
+        # override them so validators and ALL bodies use the pinned descriptor.
+        headers = dict(self.headers)
+        headers["content-range"] = f"bytes {start}-{end - 1}/{file_size}"
+        headers["content-length"] = str(end - start)
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 206,
+                "headers": [(k.encode(), v.encode("latin-1")) for k, v in headers.items()],
+            }
+        )
+        if not send_header_only:
+            await self._send_range(send, start, end)
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    async def _handle_multiple_ranges(self, send, ranges, file_size, send_header_only):
+        boundary = os.urandom(13).hex()
+        length, part_header = self.generate_multipart(
+            ranges, boundary, file_size, self.headers["content-type"]
+        )
+        headers = dict(self.headers)
+        headers["content-type"] = f"multipart/byteranges; boundary={boundary}"
+        headers["content-length"] = str(length)
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 206,
+                "headers": [(k.encode(), v.encode("latin-1")) for k, v in headers.items()],
+            }
+        )
+        if not send_header_only:
+            for start, end in ranges:
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": part_header(start, end),
+                        "more_body": True,
+                    }
+                )
+                await self._send_range(send, start, end)
+                await send({"type": "http.response.body", "body": b"\r\n", "more_body": True})
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": f"--{boundary}--".encode(),
+                    "more_body": True,
+                }
+            )
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
 
     async def _handle_simple(self, send, send_header_only, send_pathsend):
         await send(
@@ -262,31 +362,73 @@ def create_fileserver_app(
     resolvable through the preview proxy after a relocation.
     """
 
-    app = FastAPI(title="HoloLab Node FileServer")
+    viewer_pack_dirs = list(pack_dirs or [])
+    candidates = []
+
+    async def refresh_pack_assets():
+        from hololab.node.packs import scan_multi_packs
+
+        nonlocal candidates
+        try:
+            candidates = await asyncio.to_thread(scan_multi_packs, viewer_pack_dirs)
+        except Exception as exc:
+            log.warning("pack asset inventory refresh failed", error=str(exc))
+
+    async def watch_pack_assets(roots):
+        from watchfiles import awatch
+
+        from hololab.pack_install import RECEIPT
+
+        try:
+            # Reconcile once after the watcher has attached, including edits
+            # between the initial scan and watcher startup.
+            initial = True
+            async for changes in awatch(*roots, step=250, rust_timeout=1000, yield_on_timeout=True):
+                if initial or any(
+                    Path(path).suffix in (".yaml", ".yml")
+                    or Path(path).name == RECEIPT
+                    or not Path(path).is_file()
+                    for _, path in changes
+                ):
+                    await refresh_pack_assets()
+                initial = False
+        except Exception as exc:
+            log.warning("pack asset watcher stopped", error=str(exc))
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        if viewer_pack_dirs:
+            await refresh_pack_assets()
+        roots = {
+            source if source.is_dir() else source.parent
+            for source in viewer_pack_dirs
+            if not source.is_symlink() and source.parent.is_dir()
+        }
+        task = asyncio.create_task(watch_pack_assets(sorted(roots))) if roots else None
+        try:
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+    app = FastAPI(title="HoloLab Node FileServer", lifespan=lifespan)
     from hololab.node.library_server import mount_library_reads
 
     mount_library_reads(app, library_root, library_token_provider)
     primary = workspace_root.resolve()
     legacy = [p.resolve() for p in (legacy_workspace_roots or [])]
     all_roots: list[Path] = [primary, *legacy]
-    viewer_pack_dirs = list(pack_dirs or [])
 
     @app.get("/_pack/{name}/{version}/{asset:path}", response_model=None)
     async def _pack_asset(name: str, version: str, asset: str):
-        """Serve one declared pack-owned viewer asset.
-
-        This deliberately resolves the exact installed ``name@version`` pack
-        on every request. Pack watcher updates then become visible without a
-        fileserver restart, while the lexical containment check keeps a pack
-        asset request inside that pack's directory.
-        """
-        from hololab.node.packs import scan_multi_packs
-
-        candidates = scan_multi_packs(viewer_pack_dirs)
+        """Serve a viewer asset using the current pack discovery snapshot."""
+        inventory = candidates
         try:
             validate_identity(name, version)
             wire_name, wire_version = offered_identity(
-                [p.manifest for p in candidates], name, version
+                [p.manifest for p in inventory], name, version
             )
         except ValueError as exc:
             raise HTTPException(
@@ -295,7 +437,7 @@ def create_fileserver_app(
         pack = next(
             (
                 p
-                for p in candidates
+                for p in inventory
                 if (p.manifest.name, p.manifest.version) == (wire_name, wire_version)
             ),
             None,
@@ -498,8 +640,8 @@ def create_fileserver_app(
     # Response type is intentionally omitted from the annotation: FastAPI
     # can't build a schema from a union of Response subclasses (each has its
     # own body model), and we don't need OpenAPI for this internal endpoint.
-    @app.get("/{sub:path}", response_model=None)
-    async def _get(sub: str, archive: str | None = Query(default=None)):
+    @app.api_route("/{sub:path}", methods=["GET", "HEAD"], response_model=None)
+    async def _get(sub: str, request: Request, archive: str | None = Query(default=None)):
         if _forbidden_across_all_roots(sub):
             raise HTTPException(status_code=403, detail="path outside workspace")
 
@@ -508,6 +650,9 @@ def create_fileserver_app(
             raise HTTPException(status_code=404, detail="not found")
 
         if archive is not None:
+            if request.method == "HEAD":
+                # HEAD support is for raw files, not archive generation.
+                raise HTTPException(status_code=405, detail="archive HEAD not supported")
             if archive != "tar":
                 raise HTTPException(status_code=400, detail=f"unsupported archive={archive!r}")
             if not target.is_dir():
@@ -516,7 +661,7 @@ def create_fileserver_app(
 
         if not target.is_file():
             raise HTTPException(status_code=404, detail="not a file")
-        return _OpenedFileResponse(target)
+        return _OpenedFileResponse(target, private_revalidation=True)
 
     return app
 

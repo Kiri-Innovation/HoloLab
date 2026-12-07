@@ -6,7 +6,9 @@ import { declarationType } from '../types/legacyPortType';
 import type { PortDeclaration } from '../types/portTypeIR';
 import { algorithmNodeData } from './nodeMeta';
 import { effectivePortArrayed, effectivePortDimLabels, portsCompatible } from '../tags';
-import { inlineError } from './inlineValues';
+import { validateConnection } from './connectionValidation';
+import { effectiveOutputType, type EdgeTypeCtx } from './edgeLabels';
+import { inlineError, reconcileInlineValues } from './inlineValues';
 
 const stable = (value: unknown): string => JSON.stringify(value, (_key, item) =>
   item && typeof item === 'object' && !Array.isArray(item)
@@ -88,13 +90,12 @@ export function replacementChoices(current: CatalogPack, catalog: CatalogPack[],
   const sameName = new Map<string, {pack: CatalogPack; active: boolean; canReplace: boolean}>();
   const others = candidates.filter(pack => canonicalPackageName(pack.name) !== name)
     .map(pack => ({pack, active: false, canReplace: true}));
-  const approved = new Set(candidates);
-  for (const pack of [...candidates, ...catalog]) {
-    if (pack.name.startsWith('@builtin/') || canonicalPackageName(pack.name) !== name) continue;
+  for (const pack of catalog) {
+    if (!pack.manifest_hash || pack.name.startsWith('@builtin/') || canonicalPackageName(pack.name) !== name) continue;
     const key = packageKey(pack.name, pack.version);
     if (sameName.has(key)) continue;
     const active = samePackage(current.name, current.version, pack.name, pack.version);
-    sameName.set(key, {pack, active, canReplace: !active && approved.has(pack)});
+    sameName.set(key, {pack, active, canReplace: !active});
   }
   return [...Array.from(sameName.values()).sort((a, b) => versionDescending(a.pack.version, b.pack.version)), ...others];
 }
@@ -230,9 +231,62 @@ export function replacementParameterChanges(node: Node<Record<string, unknown>>,
 export function replaceAlgorithm(node: Node<Record<string, unknown>>, target: CatalogPack, connectionInferred = false): Node<Record<string, unknown>> {
   const data = algorithmNodeData(node.data);
   const baseline = data?.replacementBaseline ?? data?.pack;
-  if (!data || !baseline || (!connectionInferred && !samePorts(baseline, target)) || samePackage(data.pack.name, data.pack.version, target.name, target.version)) return node;
+  if (!data || !baseline || data.assembly || data.pack.name.startsWith('@builtin/') || target.name.startsWith('@builtin/')
+      || samePackage(data.pack.name, data.pack.version, target.name, target.version)) return node;
+  const sameId = canonicalPackageName(data.pack.name) === canonicalPackageName(target.name);
+  if (sameId ? !target.manifest_hash : !connectionInferred && !samePorts(baseline, target)) return node;
   const {params, bindings, retained} = replacementParameters(data, target);
-  return {...node, data: {...data, pack: target, replacementBaseline: target, interface_snapshot: capturePersistedInterface(target), replacementBasis: undefined, replacementMode: 'strict', params, param_bindings: bindings,
+  return {...node, data: {...data, pack: target, replacementBaseline: target, interface_snapshot: capturePersistedInterface(target), replacementBasis: undefined, replacementMode: 'strict', code_identity: null, params, param_bindings: bindings,
+    arrayed_toggle: !!(data.arrayed_toggle && target.arrayable),
     local_params: data.local_params?.filter(name => retained.has(name)),
   }};
+}
+
+/** Validate existing handles against the replacement, with the current canvas as context. */
+export function replacementDisconnects(
+  replacement: Node<Record<string, unknown>>, context: EdgeTypeCtx, viewIds: ReadonlySet<string>,
+) {
+  const data = algorithmNodeData(replacement.data)!;
+  const {id} = replacement;
+  const pack = data.pack;
+  const ctx: EdgeTypeCtx = {
+    ...context,
+    nodes: context.nodes.map(node => node.id === id ? {
+      ...node, algorithm_name: pack.name, algorithm_version: pack.version,
+      arrayed_toggle: data.arrayed_toggle, params: data.params ?? {}, resolved_outputs: undefined,
+    } : node),
+    catalogByKey: new Map(context.catalogByKey).set(`${pack.name}@${pack.version}`, pack),
+  };
+  // Check inputs first. Output types can depend on whichever inputs survive.
+  const incident = [...context.edges.filter(edge => edge.target === id),
+    ...context.edges.filter(edge => edge.source === id && edge.target !== id)];
+  const byId = new Map(ctx.nodes.map(node => [node.id, node]));
+  const removed = [];
+  for (const edge of incident) {
+    const withoutEdge = {...ctx, edges: ctx.edges.filter(other => other.id !== edge.id)};
+    const target = byId.get(edge.target);
+    const input = ctx.catalogByKey.get(`${target?.algorithm_name}@${target?.algorithm_version}`)?.inputs[edge.targetHandle];
+    const view = viewIds.has(edge.target);
+    const knownInput = view || target?.kind === 'intrinsic' || !!(input?.tags.length || input?.any_of?.length);
+    // Connection validation accepts a view regardless of type, but even a
+    // view needs a surviving source port. Empty tags on other peers can be
+    // placeholder declarations and cannot prove a match against a wildcard.
+    const knownOutput = view
+      ? !!pack.outputs[edge.sourceHandle]
+      : effectiveOutputType(edge.source, edge.sourceHandle, withoutEdge).tags.length > 0;
+    if (!knownInput || !knownOutput || !validateConnection(edge, withoutEdge, viewIds).ok) {
+      removed.push(edge);
+      ctx.edges = withoutEdge.edges;
+    }
+  }
+  return removed;
+}
+
+export function reconcileReplacementInputs(node: Node<Record<string, unknown>>, wired: string[]) {
+  const data = algorithmNodeData(node.data)!;
+  const fanout = !!(data.arrayed_toggle && data.pack.arrayable);
+  const inputs = data.pack.inputs;
+  const retained = Object.fromEntries(Object.entries(data.port_values ?? {}).filter(([name, value]) =>
+    Object.hasOwn(inputs, name) && !inlineError(inputs[name], value, fanout)));
+  return {...node, data: {...node.data, port_values: reconcileInlineValues(inputs, retained, wired, fanout)}};
 }

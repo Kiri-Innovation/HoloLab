@@ -11,6 +11,7 @@ import type { ComputeNode } from "../wire";
 import { ParameterPinButton } from "./ParameterPinButton";
 import { parameterPinKey } from "./parameterPins";
 import { parameterDifferences, parameterDifferenceText } from "./parameterDifferences";
+import { NodeCommentField } from "./NodeCommentBanner";
 
 // Capture on page load, like NodeViewerFrame: workflow navigation can rewrite the URL.
 const DEBUG_PARAMETERS = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("debug") === "1";
@@ -172,6 +173,10 @@ export function NodeInspector({
         </div>
 
       </section>
+      <NodeCommentField
+        value={selected.comment ?? ""}
+        onChange={(comment) => onChange({ comment })}
+      />
       {!isConstantName(pack.name) && assignment && <section className="hl-inspector-execution" aria-label="Run on">
         <h3 style={SECTION_TITLE}>Run on</h3>
         {assignment}

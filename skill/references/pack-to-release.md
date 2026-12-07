@@ -135,8 +135,11 @@ for archive rules and credentials, and the
 [community publishing guide](../../website/content/en/contributor/introduction.md)
 for the version handoff. Publish the authorized release under a precise
 `scope/name@version` and give the recipient the registry root and expected
-code hash. A published version is immutable. Publish corrections under a new
-version and use yank to retract a formal release.
+code hash. A published version is immutable and cannot be overwritten, even
+after yanking: bump `version` in `manifest.yaml` in the same Pack directory
+for corrections or later iterations (see
+[Pack layout and versioning](algorithm-to-pack.md#establish-where-the-integration-belongs)),
+and use yank to retract a formal release from new installations.
 
 Use a local registry for temporary checks. If verifying the public path
 requires a throwaway release, follow the [repository cleanup agreement](../../AGENTS.md#publishing-and-test-artifacts)

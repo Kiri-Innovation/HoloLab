@@ -24,8 +24,8 @@ export function colmap4dRequestUrl(proxyUrl: string, part: 'metadata' | 'cameras
   if (!match) throw new Error('Expected handle proxy_url with a directory');
   return `/proxy/${match[1]}/_format/colmap4d/${match[2]}?part=${part}`;
 }
-async function request<T>(proxyUrl: string, part: 'metadata' | 'cameras' | 'points', signal: AbortSignal): Promise<T> {
-  const r = await fetch(colmap4dRequestUrl(proxyUrl, part), {signal});
+async function request<T>(proxyUrl: string, part: 'metadata' | 'cameras' | 'points', signal: AbortSignal, cache?: RequestCache): Promise<T> {
+  const r = await fetch(colmap4dRequestUrl(proxyUrl, part), {signal, cache});
   if (!r.ok) {
     const detail = await r.json().then(data => data.detail).catch(() => '');
     throw new Error(`预览接口 HTTP ${r.status}: ${detail || '请确认计算节点已安装 colmap4d>=1.0.5 并更新预览服务'}`);
@@ -34,11 +34,11 @@ async function request<T>(proxyUrl: string, part: 'metadata' | 'cameras' | 'poin
   if (data.format !== 'colmap4d' || data.part !== part) throw new Error('Invalid preview response');
   return data.result;
 }
-export function loadColmap4dMetadata(proxyUrl: string, signal: AbortSignal) {
-  return request<ComponentSizes>(proxyUrl, 'metadata', signal);
+export function loadColmap4dMetadata(proxyUrl: string, signal: AbortSignal, cache?: RequestCache) {
+  return request<ComponentSizes>(proxyUrl, 'metadata', signal, cache);
 }
-export async function loadColmap4dPayload(proxyUrl: string, part: 'cameras' | 'points', signal: AbortSignal) {
-  const p = await request<WirePreview>(proxyUrl, part, signal);
+export async function loadColmap4dPayload(proxyUrl: string, part: 'cameras' | 'points', signal: AbortSignal, cache?: RequestCache) {
+  const p = await request<WirePreview>(proxyUrl, part, signal, cache);
   return {
     files: p.files.map(file => ({name: file.name, blob: new Blob([Uint8Array.from(atob(file.base64), char => char.charCodeAt(0))])})),
     total: p.total, shown: p.shown, imageNames: p.image_names, estimated: p.estimated,

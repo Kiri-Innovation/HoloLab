@@ -624,6 +624,8 @@ class GraphNodeOut(BaseModel):
     # hydrate its preview-drawer state without a separate round-trip.
     # See docs/workflow-schema.md for the cosmetic/structural boundary.
     preview_open: str | None = None
+    # Cosmetic — optional plain-text comment displayed above the node card.
+    comment: str | None = None
     # Backend-resolved output-port types keyed by port name. Present on
     # graph responses (``/api/workflows/{id}``, ``/api/snapshots/{id}``,
     # ``/api/locate``) so agents and the frontend chip get the effective
@@ -856,6 +858,8 @@ class SnapshotJobOut(BaseModel):
 
 
 class SnapshotDetail(BaseModel):
+    result_adoption: dict[str, Any] | None = None
+    historical_input_reference: dict[str, Any] | None = None
     variable_evidence: dict[str, Any] | None = None
     published_as: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     code_evidence: dict[str, Any] = Field(default_factory=dict)
@@ -871,6 +875,7 @@ class SnapshotDetail(BaseModel):
     # so a caller can tell whether the wait succeeded or timed out.
     waited: bool = False
     wait_timed_out: bool = False
+    snapshot_cosmetics_atomic: bool = False
 
 
 class RestoreResult(BaseModel):

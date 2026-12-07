@@ -45,12 +45,6 @@ export function validateConnection(conn: Connection, ctx: EdgeTypeCtx,
   const pack = ctx.catalogByKey.get(`${tgt.algorithm_name}@${tgt.algorithm_version}`);
   const input = pack?.inputs[conn.targetHandle];
   if (!srcPack?.outputs[conn.sourceHandle] || !pack || !input) return reject('端口声明不可用，请检查算法版本。');
-  if (tgt.arrayed_toggle && input.any_of?.length
-    && new Set(input.any_of.map(variant => JSON.stringify([
-      Boolean(variant.arrayed), variant.dim_labels ?? [],
-    ]))).size > 1) {
-    return reject('不同数组形状的联合类型输入不能启用 arrayed fan-out。');
-  }
   const source = effectiveOutputType(conn.source, conn.sourceHandle, ctx);
   if (srcPack.outputs[conn.sourceHandle].tags_from && source.tags.includes('any')) {
     return reject('源端口类型尚未确定，请先连接上游数据。');
@@ -62,11 +56,17 @@ export function validateConnection(conn: Connection, ctx: EdgeTypeCtx,
     dimLabels: effectivePortDimLabels(variant.arrayed, variant.dim_labels, pack.arrayable, tgt.arrayed_toggle, input.scalar),
     strict: input.require_axis_label_match ?? true,
   }));
-  const directlyCompatible = targets.some(target => portsCompatible(source.tags, source.arrayed, target.tags, target.arrayed,
-    input.scalar, source.dimLabels, target.dimLabels, target.strict));
+  const mappedUnion = Boolean(pack.arrayable && tgt.arrayed_toggle && !input.scalar && input.any_of?.length);
+  const matching = targets.filter(target =>
+    (!mappedUnion || (source.tags.length > 0 && !source.tags.includes('any')
+      && source.dimLabels.length === target.dimLabels.length))
+    && portsCompatible(source.tags, source.arrayed, target.tags, target.arrayed,
+      input.scalar, source.dimLabels, target.dimLabels, target.strict));
+  if (mappedUnion && matching.length > 1) return reject('arrayed fan-out 输入匹配多个联合分支，请使用明确的类型和轴名称。');
+  const directlyCompatible = matching.length > 0;
   // Only the connected branch is adapted; the source remains scalar.
   // Do not insert nodes or promise runtime readiness from the browser.
-  const ok = directlyCompatible || hasArrayViewConnection(source, targets, ctx.catalogByKey, tgt.assigned_node_id);
+  const ok = directlyCompatible || (!mappedUnion && hasArrayViewConnection(source, targets, ctx.catalogByKey, tgt.assigned_node_id));
   const tagMatch = targets.some(target => tagsCompatible(source.tags, target.tags));
   const cardinalityMatch = targets.some(target => source.arrayed === target.arrayed);
   const depthMatch = targets.some(target => portsCompatible(source.tags, source.arrayed, target.tags, target.arrayed,

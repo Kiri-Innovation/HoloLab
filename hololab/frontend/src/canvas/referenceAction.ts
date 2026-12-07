@@ -73,9 +73,7 @@ export async function writeToClipboard(text: string): Promise<boolean> {
   }
 }
 
-async function insertOne({ kind, id, comment, referenceDisplay }: ReferenceInput) {
-  const token = formatToken(kind, id, comment);
-  const path = kind === "run" ? `api/snapshots/${id}` : kind === "library-resource" ? `api/library/resources/${id}` : kind === "library-folder" ? `library?folder=${id}` : kind === "workflow" ? `w/${id}` : id ? `${kind}/${id}` : kind;
+async function resolvedSnapshot(kind: RefKind, token: string) {
   // The resolver DTO is the one snapshot source for every UI anchor.
   // If the gateway is temporarily unavailable, retain a useful, clearly
   // limited reference rather than silently claiming a full resource view.
@@ -90,22 +88,39 @@ async function insertOne({ kind, id, comment, referenceDisplay }: ReferenceInput
       related: {},
     });
   }
+  return { text: truncateSnapshot(snapshotText), mediaType: "text/markdown" } as const;
+}
+
+async function insertOne({ kind, id, comment, referenceDisplay }: ReferenceInput) {
+  const origin = window.location.origin;
+  const path = kind === "run" ? `api/snapshots/${id}` : kind === "library-resource" ? `api/library/resources/${id}` : kind === "library-folder" ? `library?folder=${id}` : kind === "workflow" ? `w/${id}` : id ? `${kind}/${id}` : kind;
+  let uri = new URL(`/${path}`, origin).toString();
+  let snapshot: FlopsInsertReferenceParams["snapshot"];
+  if (kind === "graph-node" || kind === "workflow") {
+    const token = formatToken(kind, id);
+    const resolveUrl = new URL("/api/resolve", origin);
+    resolveUrl.searchParams.set("ref", token);
+    if (kind === "graph-node") uri = resolveUrl.toString();
+    snapshot = {
+      text: `HoloLab locator: ${token}\nFor current data, GET on demand: ${resolveUrl}`,
+      mediaType: "text/plain",
+    };
+  } else {
+    snapshot = await resolvedSnapshot(kind, formatToken(kind, id, comment));
+  }
   const payload: FlopsInsertReferenceParams = {
     schemaVersion: 1,
     provider: "hololab",
     type: kind === "graph-node" ? "workflow_node" : kind.replace(/-/g, "_"),
     // This is the actual running instance, never the old marketing host.
-    resource: { uri: new URL(`/${path}`, window.location.origin).toString() },
+    resource: { uri },
     display: {
       title: referenceDisplay?.title ?? `HoloLab ${kind}`,
-      subtitle: referenceDisplay?.subtitle ?? comment ?? token,
+      subtitle: referenceDisplay?.subtitle ?? comment ?? formatToken(kind, id),
       icon: kind === "graph-node" || kind === "workflow" ? "workflow" : "external",
     },
     access: { mode: "link_only" },
-    snapshot: {
-      text: truncateSnapshot(snapshotText),
-      mediaType: "text/markdown",
-    },
+    snapshot,
   };
   return flopsInsertReference(payload);
 }

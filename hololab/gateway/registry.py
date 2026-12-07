@@ -47,6 +47,12 @@ def _matching_environment(
     runtime = pack.runtime or {}
     if (
         report is not None
+        and report.get("environment_inventory_id") is not None
+        and report["environment_inventory_id"] != pack.environment_inventory_id
+    ):
+        return None
+    if (
+        report is not None
         and "prefix" in report
         and runtime.get("mode") == "conda"
         and report["prefix"] != envs.get(runtime.get("env"))
@@ -322,10 +328,7 @@ class NodeRegistry:
                 and pack.runtime == prior.runtime
                 and pack.requires == prior.requires
                 and session.envs == new_envs
-                and (
-                    pack.environment_inventory_id == prior.environment_inventory_id
-                    or pack.code_sha256 is not None
-                )
+                and pack.environment_inventory_id == prior.environment_inventory_id
             ):
                 retained = prior.environment
             pending = None
@@ -1970,24 +1973,28 @@ class SnapshotJobsStore:
         if not rows:
             return
 
-        async def _write(conn: aiosqlite.Connection) -> None:
-            from hololab.gateway.artifact_lifecycle import (
-                validate_job_references,
-                validate_snapshot_writable,
-            )
-
-            await validate_snapshot_writable(conn, snapshot_id)
-            await validate_job_references(conn, [jid for jid, _ in rows])
-            await conn.executemany(
-                """
-                INSERT OR IGNORE INTO snapshot_jobs
-                    (snapshot_id, job_id, graph_node_id)
-                VALUES (?, ?, ?)
-                """,
-                [(snapshot_id, job_id, gnode) for job_id, gnode in rows],
-            )
+        async def _write(conn):
+            await self.attribute_in_transaction(conn, snapshot_id, rows)
 
         await self._db.write(_write)
+
+    @staticmethod
+    async def attribute_in_transaction(conn, snapshot_id, rows):
+        from hololab.gateway.artifact_lifecycle import (
+            validate_job_references,
+            validate_snapshot_writable,
+        )
+
+        await validate_snapshot_writable(conn, snapshot_id)
+        await validate_job_references(conn, [jid for jid, _ in rows])
+        await conn.executemany(
+            """
+            INSERT OR IGNORE INTO snapshot_jobs
+                (snapshot_id, job_id, graph_node_id)
+            VALUES (?, ?, ?)
+            """,
+            [(snapshot_id, job_id, gnode) for job_id, gnode in rows],
+        )
 
     async def get_job_at(self, snapshot_id: str, graph_node_id: str) -> str | None:
         """Return the ``job_id`` attributed to ``graph_node_id`` in this

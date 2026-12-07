@@ -7,8 +7,8 @@ it('normalizes object keys but preserves array order and explicit empties',()=>{
  expect(new Set([null,[],{},'',undefined].map(x=>stable({x}))).size).toBe(5);
  expect(stable([1,2])).not.toBe(stable([2,1]));
 });
-it('ignores view nodes, view edges, positions and previews, not execution fields',()=>{
- const edited=structuredClone(graph);edited.nodes[0].position.x=500;edited.nodes[0].preview_open='out';
+it('ignores view nodes, view edges, positions, previews and comments, not execution fields',()=>{
+ const edited=structuredClone(graph);edited.nodes[0].position.x=500;edited.nodes[0].preview_open='out';edited.nodes[0].comment='备注不应触发分析';
  edited.nodes.push({id:'view',kind:'view'});edited.edges.push({source:'a',target:'view'});
  expect(stable(semanticGraph(edited))).toBe(stable(semanticGraph(graph)));
  for(const field of ['params','port_values','device','assigned_node_id','arrayed_toggle','parallelism']){

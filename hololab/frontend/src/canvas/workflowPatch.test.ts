@@ -52,6 +52,7 @@ describe("workflow element patches", () => {
       parallelism: 3,
       title: "title",
       preview_open: "out",
+      comment: "多行备注\n第二行",
       code_identity: { manifest_hash: "h" },
     });
     after.graph.variables = { v: { type: "int", default: 1 } };

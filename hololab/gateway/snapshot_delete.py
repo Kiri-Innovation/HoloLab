@@ -151,6 +151,9 @@ async def delete_snapshot(app: FastAPI, snapshot_id: str) -> dict[str, Any]:
             impact = await compute_impact(app, snapshot_id)
             if impact is None:
                 return {"snapshot_id": snapshot_id, "state": "gone"}
+            snap = await app.state.workflows.get_snapshot(snapshot_id)
+            if (snap.graph.execution or {}).get("result_adoption") and impact.exclusive_job_ids:
+                raise HTTPException(409, "Removing this adoption would discard a producer")
             if impact.blocked:
                 raise HTTPException(
                     409,

@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from pydantic import TypeAdapter
 
+from hololab.gateway.parameter_comparison import differing_parameters, parameters_equal
 from hololab.gateway.recipe import split_graph
 from hololab.gateway.workflows import WorkflowGraph, freeze_parameter_pins
 from hololab.inline_values import effective_inline
@@ -31,6 +32,22 @@ from hololab.package_identity import (
 from hololab.type_registry import type_read_batch
 
 log = get_logger("gateway.prepare")
+
+# Inventory reports carry probe bookkeeping and envelope metadata that may
+# be absent from a fresh capability reply. Runtime is tracked separately in
+# the catalog, and the inventory ID correlates evidence with a scan.
+_ENVIRONMENT_REPORT_METADATA = frozenset(
+    {
+        "checked_at",
+        "next_recheck_at",
+        "stale",
+        "cache_hit",
+        "hardware_cache_hit",
+        "fresh_fingerprint_validated",
+        "runtime",
+        "environment_inventory_id",
+    }
+)
 
 
 def digest(value: Any) -> str:
@@ -81,10 +98,14 @@ def context_revision(
     for pack in packs:
         entry = {**pack, "name": canonical_name(pack["name"])}
         if "environment_by_node" in entry:
-            # Strict prepare can refresh this timestamp before issuing a token.
-            # Keep the evidence itself in the revision and in the frozen graph.
+            # Compare capability facts across inventory and RPC reports.
+            # The frozen graph still retains the original, complete evidence.
             entry["environment_by_node"] = {
-                node_id: {key: value for key, value in report.items() if key != "checked_at"}
+                node_id: {
+                    key: value
+                    for key, value in report.items()
+                    if key not in _ENVIRONMENT_REPORT_METADATA
+                }
                 for node_id, report in entry["environment_by_node"].items()
             }
         revision_packs.append(entry)
@@ -367,8 +388,11 @@ def changed_nodes(current: WorkflowGraph, frozen: WorkflowGraph) -> set[str]:
             current_value.pop("assigned_node_id", None)
             if old_value is not None:
                 old_value.pop("assigned_node_id", None)
+        current_params = current_value.pop("params")
+        old_params = old_value.pop("params") if old_value is not None else {}
         if (
             old is None
+            or not parameters_equal(current, node, frozen, old, current_params, old_params)
             or digest(current_value) != digest(old_value)
             or inputs(current, nid) != inputs(frozen, nid)
         ):
@@ -736,9 +760,13 @@ def configuration_diff(current: WorkflowGraph, baseline: WorkflowGraph | None) -
                 add(f"节点 {label} {title}: {value(old, key)} → {value(new, key)}")
         for field, title in (("params", "参数"), ("port_values", "内联输入")):
             a, b = old.get(field, {}), new.get(field, {})
-            for key in sorted(a.keys() | b.keys()):
-                if value(a, key) != value(b, key):
-                    add(f"节点 {label} {title} {key}: {value(a, key)} → {value(b, key)}")
+            changed_keys = (
+                differing_parameters(current, after[nid], baseline, before[nid], b, a)
+                if field == "params"
+                else {key for key in a.keys() | b.keys() if value(a, key) != value(b, key)}
+            )
+            for key in sorted(changed_keys):
+                add(f"节点 {label} {title} {key}: {value(a, key)} → {value(b, key)}")
 
     def edges(graph):
         ids = {n.id for n in graph.nodes if n.kind != "view"}

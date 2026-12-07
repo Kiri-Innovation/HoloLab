@@ -4,13 +4,15 @@ import asyncio
 import time
 
 from hololab.constants import is_constant
+from hololab.gateway.adoption_evidence import verified_adoptions
+from hololab.gateway.parameter_comparison import parameters_equal
 from hololab.gateway.preparation import (
     changed_nodes,
     comparison_params,
-    digest,
     historical_execution,
 )
 from hololab.gateway.workflows import downstream_closure, topological_order
+from hololab.package_identity import same_package
 
 
 async def canvas_state(app, workflow_id, row):
@@ -79,7 +81,14 @@ async def canvas_state(app, workflow_id, row):
     return await asyncio.shield(flight[1])
 
 
-def select_canvas_jobs(graph, candidates, sources):
+def select_canvas_jobs(
+    graph,
+    candidates,
+    sources,
+    *,
+    adoptions=None,
+    accepted_adoptions=None,
+):
     """Select one compatible generation per slot, including in-flight attempts.
 
     candidates are newest-first (snapshot, then parent job creation). Absence in
@@ -105,9 +114,27 @@ def select_canvas_jobs(graph, candidates, sources):
         if nid in invalid_by_source[sid]:
             continue
         frozen, source_jobs = sources[sid]
-        if "params" in job:
-            old = next((node for node in frozen.nodes if node.id == nid), None)
-            if digest(job["params"]) != digest(comparison_params(graph, nodes[nid], frozen, old)):
+        old = next((node for node in frozen.nodes if node.id == nid), None)
+        if old is None:
+            continue
+        if "params" in job and not parameters_equal(
+            graph,
+            nodes[nid],
+            frozen,
+            old,
+            comparison_params(graph, nodes[nid], frozen, old),
+            job["params"],
+        ):
+            continue
+        adopted = None
+        if not same_package(
+            job.get("algorithm_name", old.algorithm_name),
+            job.get("algorithm_version", old.algorithm_version),
+            nodes[nid].algorithm_name,
+            nodes[nid].algorithm_version,
+        ):
+            adopted = (adoptions or {}).get((sid, nid))
+            if adopted is None:
                 continue
         source_parents = {
             j["graph_node_id"]: j
@@ -115,16 +142,53 @@ def select_canvas_jobs(graph, candidates, sources):
             if not j.get("parent_job_id")
         }
         valid = True
+        inputs = {}
         for edge in graph.edges:
             if edge.target != nid or is_constant(nodes[edge.source]):
                 continue
             upstream = accepted.get(edge.source)
             recorded = source_parents.get(edge.source)
+            if adopted:
+                # The exact handle on each frozen producer must still be
+                # available through the same selected upstream generation.
+                port = edge.sourceHandle
+                handle = (upstream[1].get("output_handles") or {}).get(port) if upstream else None
+                if (
+                    not upstream
+                    or not recorded
+                    or upstream[1]["state"] != "done"
+                    or upstream[1]["job_id"] != recorded["job_id"]
+                    or not handle
+                    or handle != (recorded.get("output_handles") or {}).get(port)
+                    or (upstream[1].get("output_handle_states") or {}).get(port) == "deleted"
+                    or edge.targetHandle in inputs
+                ):
+                    valid = False
+                    break
+                inputs[edge.targetHandle] = handle
+                continue
+            # Some older runs froze explicit input receipts instead of recording
+            # the parent in membership. Accept only the recorded producer AND handle.
+            if not recorded and upstream:
+                receipt = (frozen.execution or {}).get("historical_input_reference") or {}
+                origin = (receipt.get("origins") or {}).get(edge.targetHandle) or {}
+                handle = (upstream[1].get("output_handles") or {}).get(edge.sourceHandle)
+                if (
+                    receipt.get("consumer") == nid
+                    and origin.get("job_id") == upstream[1]["job_id"]
+                    and origin.get("version") == upstream[1].get("algorithm_version")
+                    and handle
+                    and handle == (receipt.get("handles") or {}).get(edge.targetHandle)
+                    and handle == (job.get("input_handles") or {}).get(edge.targetHandle)
+                ):
+                    continue
             if not upstream or not recorded or upstream[1]["job_id"] != recorded["job_id"]:
                 valid = False
                 break
-        if valid:
+        if valid and (adopted is None or inputs == adopted["inputs"]):
             accepted[nid] = (sid, job)
+            if adopted is not None and accepted_adoptions is not None:
+                accepted_adoptions[nid] = adopted
     result = []
     for sid, parent in accepted.values():
         # Only this parent's shards; older generations cannot contaminate status.
@@ -134,7 +198,7 @@ def select_canvas_jobs(graph, candidates, sources):
     return result
 
 
-async def canvas_jobs(app, workflow_id, graph):
+async def canvas_jobs(app, workflow_id, graph, *, accepted_adoptions=None):
     # Rank all history without a UI-sized window. Only hydrate snapshots that
     # supply a winning parent, not every snapshot's handles.
     async with (
@@ -173,7 +237,10 @@ async def canvas_jobs(app, workflow_id, graph):
         job = next((j for j in sources[sid][1] if j["job_id"] == jid), None)
         if job:
             candidates.append((sid, job))
-    return select_canvas_jobs(graph, candidates, sources)
+    adoptions = await verified_adoptions(app, workflow_id, graph, candidates, sources)
+    return select_canvas_jobs(
+        graph, candidates, sources, adoptions=adoptions, accepted_adoptions=accepted_adoptions
+    )
 
 
 async def materialize_current_results(app, workflow_id, graph, snapshot_id, *, cleared):

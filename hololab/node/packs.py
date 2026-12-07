@@ -1,24 +1,4 @@
-"""Pack scanner — discovers algorithm packs from ``pack_dirs`` entries.
-
-Each ``pack_dirs`` entry is polymorphic — the scanner picks the mode
-from what's on disk:
-
-    1. **A ``.yaml`` / ``.yml`` file** → that file is a pack manifest.
-       Precise-file mode lets one directory host several algorithms whose
-       manifests sit alongside each other.
-    2. **A directory containing ``manifest.yaml``** → the directory itself
-       is a pack (index.html-style default). The recommended layout for
-       colocating a manifest with its algorithm code.
-    3. **A repository containing ``packs/``** → scan that explicit container only.
-       Sibling output/data/code trees are never searched.
-    4. **A directory NOT containing ``manifest.yaml`` or ``packs/``** → each subdirectory
-       is scanned for its own ``manifest.yaml``. Preserves the historical
-       ``packs/<name>@<version>/`` repository layout.
-
-Pack identity (``name`` + ``version``) always comes from manifest content —
-directory names are no longer required to match. Cross-source conflicts on
-``name@version`` still resolve first-wins (see :func:`scan_multi_packs`).
-"""
+"""Load algorithm packs from the shared pack source discovery layer."""
 
 from __future__ import annotations
 
@@ -30,11 +10,10 @@ from pathlib import Path
 
 from hololab.logging import get_logger
 from hololab.manifest import Manifest, load_manifest
+from hololab.pack_discovery import discover
 from hololab.package_identity import package_key
 
 log = get_logger("node.packs")
-
-_MANIFEST_SUFFIXES = (".yaml", ".yml")
 
 
 @dataclass(frozen=True)
@@ -170,99 +149,17 @@ def _load_manifest_safely(manifest_path: Path) -> tuple[Manifest, str] | None:
 
 
 def scan_packs(pack_source: Path) -> list[LoadedPack]:
-    """Discover packs at a single ``pack_dirs`` entry.
-
-    Applies the three-mode resolution described in the module docstring.
-    Invalid entries (nonexistent, wrong suffix, bad YAML) are logged and
-    skipped. Returned packs are stable-sorted by ``manifest_path``.
-    """
-
-    if pack_source.is_file():
-        # Mode 1 — precise file.
-        if pack_source.suffix not in _MANIFEST_SUFFIXES:
-            log.warning(
-                "pack_dirs file entry has unexpected suffix (want .yaml/.yml)",
-                path=str(pack_source),
-            )
-            return []
-        loaded = _load_manifest_safely(pack_source)
-        if loaded is None:
-            return []
-        manifest, sha = loaded
-        return [
-            LoadedPack(
-                manifest=manifest,
-                pack_dir=pack_source.parent,
-                manifest_path=pack_source,
-                manifest_hash=sha,
-                source_dir=pack_source,
-            )
-        ]
-
-    if not pack_source.is_dir():
-        log.warning("pack_dirs entry not found on disk", path=str(pack_source))
-        return []
-
-    # Mode 2 — directory that directly contains manifest.yaml.
-    from hololab.pack_install import installed_manifest
-
-    def manifest_at(directory):
-        return installed_manifest(directory) or directory / "manifest.yaml"
-
-    direct = manifest_at(pack_source)
-    if direct.is_file():
-        loaded = _load_manifest_safely(direct)
-        if loaded is None:
-            return []
-        manifest, sha = loaded
-        return [
-            LoadedPack(
-                manifest=manifest,
-                pack_dir=direct.parent,
-                manifest_path=direct,
-                manifest_hash=sha,
-                source_dir=pack_source,
-            )
-        ]
-
-    # Repository layout: only its explicit packs/ container is searched.
-    # Do not recurse through output/, data/ or arbitrary algorithm trees.
-    container = pack_source / "packs"
-    if container.is_dir():
-        return [replace(pack, source_dir=pack_source) for pack in scan_packs(container)]
-
-    # Mode 3 — directory of pack subdirectories (legacy repo layout).
-    out: list[LoadedPack] = []
-    for entry in sorted(pack_source.iterdir()):
-        if (
-            entry.name in {"output", "outputs", "data", "assets", ".git", "types"}
-            or not entry.is_dir()
-        ):
+    """Parse algorithm candidates using the independent algorithm schema."""
+    out = []
+    for candidate in discover(pack_source):
+        if candidate.kind != "Algorithm":
             continue
-        manifest_path = manifest_at(entry)
-        if not manifest_path.is_file():
-            # One additional level for scope/name@version. Never recurse into code trees.
-            for child in sorted(entry.iterdir()):
-                nested = manifest_at(child) if child.is_dir() else child / "manifest.yaml"
-                if child.is_dir() and nested.is_file():
-                    loaded = _load_manifest_safely(nested)
-                    if loaded:
-                        manifest, sha = loaded
-                        out.append(LoadedPack(manifest, nested.parent, nested, sha, pack_source))
-            continue
-        loaded = _load_manifest_safely(manifest_path)
-        if loaded is None:
-            continue
-        manifest, sha = loaded
-        out.append(
-            LoadedPack(
-                manifest=manifest,
-                pack_dir=manifest_path.parent,
-                manifest_path=manifest_path,
-                manifest_hash=sha,
-                source_dir=pack_source,
+        loaded = _load_manifest_safely(candidate.path)
+        if loaded is not None:
+            manifest, sha = loaded
+            out.append(
+                LoadedPack(manifest, candidate.path.parent, candidate.path, sha, pack_source)
             )
-        )
     return out
 
 

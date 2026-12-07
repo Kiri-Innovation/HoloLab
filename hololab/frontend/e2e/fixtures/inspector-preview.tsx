@@ -38,13 +38,20 @@ const graphNode:any={id:'n',algorithm_name:pack.name,algorithm_version:pack.vers
 const snapshot:any={snapshot_id:'historical',workflow_id:'fixture',created_ts:1,graph:{nodes:[graphNode],edges:[]},jobs:[{input_handles:{},job_id:'historical-job',graph_node_id:'n',state:'done',algorithm_name:pack.name,algorithm_version:pack.version,params:{},output_handles:{result:'snapshot-image'}}]};
 const nodeTypes={algorithm:AlgorithmNode};
 const catalog=[pack];
+const snapshotMode = mode === 'snapshot' || mode === 'snapshot-node-viewer';
+if (mode === 'snapshot-node-viewer') {
+ snapshot.snapshot_cosmetics_atomic = !query.has('legacyGateway');
+ pack.node_viewers = [{id:'splatv_scene',entry:'viewer.html',default:true}];
+ pack.hide_default_output_previews = true;
+ graphNode.preview_open = query.get('previewOpen');
+}
 function Fixture(){
  const [selected,setSelected]=useState<string|null>('n');
  const [preview,setPreview]=useState<{snapshotId:string;nodeId:string;data:AlgorithmNodeData}|null>(null);
  return <CanvasContext.Provider value={{workflow_id:'fixture',workflow_name:'Fixture',computeNodesById:{},hydrating:false}}>
  <div style={{display:'grid',gridTemplateColumns:'minmax(0,1fr) minmax(0,350px)',height:'100vh'}}>
- <ReactFlowProvider>{mode==='snapshot'?<SnapshotCanvas snapshot={snapshot as SnapshotDetail} catalog={catalog} selectedGraphNodeId={selected} onSelectionChange={setSelected} selectedEdgeId={null} onEdgeSelectionChange={()=>{}} onPreviewData={setPreview}/>:<ReactFlow nodes={[{id:'n',type:'algorithm',position:{x:50,y:50},data}]} nodeTypes={nodeTypes}/>}</ReactFlowProvider>
- <ReactFlowProvider><aside className="hl-inspector-sidebar"><div className="hl-sidebar-content">{mode==='snapshot'
+ <ReactFlowProvider>{snapshotMode?<SnapshotCanvas snapshot={snapshot as SnapshotDetail} catalog={catalog} selectedGraphNodeId={selected} onSelectionChange={setSelected} selectedEdgeId={null} onEdgeSelectionChange={()=>{}} onPreviewData={setPreview}/>:<ReactFlow nodes={[{id:'n',type:'algorithm',position:{x:50,y:50},data}]} nodeTypes={nodeTypes}/>}</ReactFlowProvider>
+ <ReactFlowProvider><aside className="hl-inspector-sidebar"><div className="hl-sidebar-content">{snapshotMode
  ? <SnapshotNodeInspector graphNodeId={selected} pack={pack} job={snapshot.jobs[0]} preview={preview&&<InspectorPreview data={preview.data}/>}/>
  : <NodeInspector selected={graphNode} pack={pack} onChange={()=>{}} onParamsChange={()=>{}} preview={<InspectorPreview data={data}/>}/>}</div></aside></ReactFlowProvider>
  </div></CanvasContext.Provider>;

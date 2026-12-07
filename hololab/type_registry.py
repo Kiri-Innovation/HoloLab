@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import types
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -15,8 +16,7 @@ from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any
 
-import yaml
-
+from hololab.pack_discovery import discover, ignored
 from hololab.paths import gateway_sqlite_path
 from hololab.persistent_cache import PersistentCache
 
@@ -50,6 +50,8 @@ class TypeDefinition:
             return None
         module, function = target.split(":", 1)
         path = self.directory / module
+        if not path.resolve().is_relative_to(self.directory.resolve()):
+            raise ValueError(f"type hook escapes its definition directory: {module}")
         return _load_function(str(path), path.read_bytes(), function)(*args, **kwargs)
 
     def summary(self, path: Path, storage: str) -> dict | None:
@@ -96,141 +98,125 @@ def _loadable(entry):
         if value is not None and not isinstance(value, dict):
             return False
     for field in ("dispatch", "preview_rule"):
-        if not isinstance(entry.get(field, {}).get("order", 0), (int, float)):
+        rule = entry.get(field, {})
+        if rule is None or not isinstance(rule.get("order", 0), (int, float)):
             return False
     return True
 
 
+def _resource_files(directory: Path) -> Iterator[Path]:
+    """Visit type resources separately from manifest discovery."""
+    from hololab.pack_install import RECEIPT
+
+    for path in sorted(directory.iterdir()):
+        if ignored(path.name) or path.is_symlink():
+            continue
+        if path.is_file():
+            yield path
+        elif path.is_dir() and not any(
+            (path / marker).exists() for marker in ("manifest.yaml", RECEIPT, ".git")
+        ):
+            yield from _resource_files(path)
+
+
 class TypeRegistry:
     def __init__(self, roots=(), *, bundled=True, persistent_cache=None):
-        self._batch_depth = ContextVar(f"type_registry_batch_{id(self)}", default=0)
+        self._batch = ContextVar(f"type_registry_batch_{id(self)}", default=None)
         self.roots = tuple(Path(p) for p in roots)
         self.bundled = bundled
-        self.definitions: dict[str, TypeDefinition] = {}
-        self.generation = ""
+        self._catalog: tuple[dict[str, TypeDefinition], str] = ({}, "")
         self._lock = threading.RLock()
         self._persistent_cache = persistent_cache
         self.reload()
 
+    @property
+    def definitions(self):
+        return (self._batch.get() or self._catalog)[0]
+
+    @property
+    def generation(self):
+        return (self._batch.get() or self._catalog)[1]
+
     def bind_persistent_cache(self, path: Path) -> None:
         """Attach the gateway SQLite after its migrations have completed."""
-        from hololab.persistent_cache import PersistentCache
-
         self._persistent_cache = PersistentCache(path)
         self.reload()
 
-    def _input_fingerprint(self, roots) -> str:
-        """Strict type input evidence: path, mtime, size and content hash."""
-        h = hashlib.sha256()
-        for root in roots:
-            root = root.parent if root.is_file() else root
-            # Keep this separate from refresh's cheap glob so a refresh does
-            # not invoke its public scan twice.
-            for file in sorted((root / "types").rglob("*")):
-                if file.is_file() and "__pycache__" not in file.parts:
-                    stat = file.stat()
-                    h.update(f"{file}:{stat.st_mtime_ns}:{stat.st_size}:".encode())
-                    h.update(hashlib.sha256(file.read_bytes()).digest())
-        return h.hexdigest()
-
-    def reload(self):
-        definitions = {}
-        digest = hashlib.sha256()
-        roots = (*self.roots, *((BUNDLED_ROOT,) if self.bundled else ()))
-        fingerprint = self._input_fingerprint(roots)
-        cache_key = json.dumps([str(p.resolve()) for p in roots], separators=(",", ":"))
-        cached = (
-            self._persistent_cache.get("type_registry", cache_key, fingerprint)
-            if self._persistent_cache
-            else None
-        )
-        if cached is not None:
-            definitions = {
-                item["name"]: TypeDefinition(
-                    item["name"], Path(item["directory"]), item["declaration"]
-                )
-                for item in cached
-            }
-            with self._lock:
-                self.definitions, self.generation = definitions, fingerprint
-            return self.generation
-        for root in roots:
-            if root.is_file():
-                root = root.parent
-            for manifest in sorted((root / "types").glob("*/manifest.yaml")):
-                try:
-                    # Include implementations/assets, including edits with unchanged size/mtime.
-                    for file in sorted(manifest.parent.rglob("*")):
-                        if file.is_file() and "__pycache__" not in file.parts:
-                            digest.update(str(file).encode())
-                            digest.update(file.read_bytes())
-                    data = yaml.safe_load(manifest.read_text())
-                    if not isinstance(data, dict) or data.get("kind", "Type") not in (
-                        "Type",
-                        "TypeSet",
-                    ):
+    def reload(self, roots=None):
+        """Refresh the catalogue at startup or on the existing pack reload event."""
+        with self._lock:
+            if roots is not None:
+                self.roots = tuple(Path(p) for p in roots)
+            scan_roots = (*self.roots, *((BUNDLED_ROOT / "types",) if self.bundled else ()))
+            definitions = {}
+            digest = hashlib.sha256()
+            resource_dirs = set()
+            for root in scan_roots:
+                for candidate in discover(root):
+                    if candidate.kind == "Algorithm":
                         continue
-                    entries = data.get("types", []) if data.get("kind") == "TypeSet" else [data]
+                    data = candidate.data
+                    entries = data.get("types") if candidate.kind == "TypeSet" else [data]
                     if not isinstance(entries, list):
                         continue
+                    directory = candidate.path.parent
                     for entry in entries:
-                        if _loadable(entry):
-                            definitions.setdefault(
-                                entry["name"], TypeDefinition(entry["name"], manifest.parent, entry)
+                        if _loadable(entry) and entry["name"] not in definitions:
+                            definitions[entry["name"]] = TypeDefinition(
+                                entry["name"], directory, entry
                             )
-                except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError):
+                            resource_dirs.add(directory)
+
+            for name, definition in definitions.items():
+                digest.update(repr((name, definition.directory, definition.declaration)).encode())
+            for directory in sorted(resource_dirs):
+                try:
+                    for file in _resource_files(directory):
+                        try:
+                            digest.update(str(file).encode())
+                            digest.update(hashlib.sha256(file.read_bytes()).digest())
+                        except OSError:
+                            continue
+                except OSError:
                     continue
-        with self._lock:
-            self.definitions = definitions
-            self.generation = digest.hexdigest()
-        if self._persistent_cache:
-            self._persistent_cache.put(
-                "type_registry",
-                cache_key,
-                fingerprint,
-                [
-                    {"name": d.name, "directory": str(d.directory), "declaration": d.declaration}
-                    for d in definitions.values()
-                ],
-            )
-        return self.generation
+
+            generation = digest.hexdigest()
+            if self._persistent_cache:
+                key = json.dumps([str(p.absolute()) for p in scan_roots], separators=(",", ":"))
+                if self._persistent_cache.get("type_registry", key, generation) is None:
+                    self._persistent_cache.put(
+                        "type_registry",
+                        key,
+                        generation,
+                        [
+                            {
+                                "name": d.name,
+                                "directory": str(d.directory),
+                                "declaration": d.declaration,
+                            }
+                            for d in definitions.values()
+                        ],
+                    )
+            self._catalog = definitions, generation
+            return generation
 
     def refresh(self):
-        if self._batch_depth.get():
-            return
-        files = []
-        for root in (*self.roots, *((BUNDLED_ROOT,) if self.bundled else ())):
-            root = root.parent if root.is_file() else root
-            for file in sorted((root / "types").glob("**/*")):
-                if file.is_file() and "__pycache__" not in file.parts:
-                    try:
-                        stat = file.stat()
-                        files.append((str(file), stat.st_mtime_ns, stat.st_size))
-                    except OSError:
-                        pass
-        stamp = tuple(files)
-        if stamp != getattr(self, "_stamp", None):
-            self.reload()
-            self._stamp = stamp
+        """Return the current generation without accessing source directories."""
+        return self.generation
 
     @contextmanager
     def read_batch(self):
-        """Refresh once per synchronous operation, not once per port/array axis.
-
-        The next operation still scans for edits immediately; this is not a
-        time-based cache and does not delay type/asset hot reloads.
-        """
-        depth = self._batch_depth.get()
-        if not depth:
-            self.refresh()
-        token = self._batch_depth.set(depth + 1)
+        """Pin the current catalogue for one synchronous operation."""
+        if self._batch.get() is not None:
+            yield
+            return
+        token = self._batch.set(self._catalog)
         try:
             yield
         finally:
-            self._batch_depth.reset(token)
+            self._batch.reset(token)
 
     def get(self, name):
-        self.refresh()
         return self.definitions.get(name)
 
 
@@ -249,5 +235,4 @@ def type_read_batch(function):
 
 
 def configure(roots):
-    registry.roots = tuple(Path(p) for p in roots)
-    registry.reload()
+    registry.reload(roots)

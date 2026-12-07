@@ -15,7 +15,7 @@ test('rendered camera components connect to the timestamp union in fan-out', asy
   const attach = catalog.find(pack => pack.name === 'col4d/images-add-timestamp');
   expect(attach.inputs.timestamps.any_of.map((variant: { arrayed: boolean; dim_labels: string[] }) =>
     [variant.arrayed, variant.dim_labels])).toEqual([[false, []], [false, []]]);
-  // A control port ensures we still reject genuinely different collection shapes.
+  // The same source selects the first branch of the mixed-shape port.
   attach.inputs.mixed_timestamps = structuredClone(attach.inputs.timestamps);
   attach.inputs.mixed_timestamps.any_of[1].arrayed = true;
   attach.inputs.mixed_timestamps.any_of[1].dim_labels = ['frame'];
@@ -46,15 +46,15 @@ test('rendered camera components connect to the timestamp union in fan-out', asy
   await expect(source).toBeVisible();
   await expect(target('timestamps')).toBeVisible();
   await source.hover(); await page.mouse.down(); await target('mixed_timestamps').hover();
-  await expect(feedback).toHaveAttribute('data-valid', 'false');
-  await expect(feedback).toContainText('不同数组形状的联合类型');
+  await expect(feedback).toHaveAttribute('data-valid', 'true');
+  await expect(feedback).toContainText('可以连接');
   await page.mouse.up();
-  await expect(page.locator('.react-flow__edge')).toHaveCount(0);
+  await expect(page.locator('.react-flow__edge')).toHaveCount(1);
   await source.hover(); await page.mouse.down(); await target('timestamps').hover();
   await expect(feedback).toHaveAttribute('data-valid', 'true');
   await expect(feedback).toContainText('可以连接');
   await page.screenshot({ path: info.outputPath('valid-drag.png') });
   await page.mouse.up();
-  await expect(page.locator('.react-flow__edge')).toHaveCount(1);
+  await expect(page.locator('.react-flow__edge')).toHaveCount(2);
   await page.screenshot({ path: info.outputPath('connected.png') });
 });

@@ -23,6 +23,24 @@ it("inserts successfully without touching the clipboard", async () => {
   expect(result.message).toContain("已插入 Flops 输入框");
   expect(writeText).not.toHaveBeenCalled();
 });
+it.each([
+  { kind: "run", uri: "/api/snapshots/a" },
+  { kind: "handle", uri: "/handle/a" },
+] as const)("resolves $kind before inserting its existing snapshot", async ({ kind, uri }) => {
+  const ref = `hololab://${kind}/a`;
+  let finishFetch!: (response: unknown) => void;
+  fetch.mockReturnValue(new Promise(resolve => { finishFetch = resolve; }));
+  const result = sendReferences([{ kind, id: "a" }]);
+  expect(fetch.mock.calls).toEqual([[`/api/resolve?${new URLSearchParams({ ref })}`]]);
+  expect(insert).not.toHaveBeenCalled();
+  finishFetch({ ok: true, json: async () => ({ kind, ref, resource: {} }) });
+  expect((await result).state).toBe("inserted");
+  expect(insert).toHaveBeenCalledWith(expect.objectContaining({
+    type: kind,
+    resource: { uri: `http://lan-host:8123${uri}` },
+    snapshot: { text: expect.stringContaining("hololab.reference-snapshot/v1"), mediaType: "text/markdown" },
+  }));
+});
 it.each(["false", "throw"])("falls back on insertion %s preserving its reason", async mode => {
   if (mode === "false") insert.mockResolvedValue({ success: false, reason: "forbidden" });
   else insert.mockRejectedValue(new Error("forbidden"));

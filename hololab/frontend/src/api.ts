@@ -582,7 +582,7 @@ export const rerunFromNode = (snapshot_id: string, graph_node_id: string) =>
 export const patchWorkflowGraphNodeCosmetic = (
   workflow_id: string,
   graph_node_id: string,
-  patch: { preview_open?: string | null; position?: { x: number; y: number } },
+  patch: { preview_open?: string | null; position?: { x: number; y: number }; comment?: string | null },
 ) =>
   resilientFetch(
     `/api/workflows/${workflow_id}/graph-nodes/${encodeURIComponent(graph_node_id)}/cosmetic`,
@@ -606,7 +606,7 @@ export const patchWorkflowGraphNodeCosmetic = (
 export const patchSnapshotGraphNodeCosmetic = (
   snapshot_id: string,
   graph_node_id: string,
-  patch: { preview_open?: string | null; position?: { x: number; y: number } },
+  patch: { preview_open?: string | null; position?: { x: number; y: number }; comment?: string | null },
 ) =>
   resilientFetch(
     `/api/snapshots/${snapshot_id}/graph-nodes/${encodeURIComponent(graph_node_id)}/cosmetic`,

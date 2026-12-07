@@ -1,5 +1,52 @@
 import {test,expect} from '@playwright/test';
 import {mkdirSync} from 'node:fs';
+
+test('snapshot viewer restores its card state and saves rapid toggles in order', async ({page}) => {
+ const patches: string[] = [];
+ let finishFirst!: () => void;
+ const firstDelayed = new Promise<void>(resolve => { finishFirst = resolve; });
+ await page.route('**/pack-assets/**', route => route.fulfill({contentType:'text/html',body:'<p>Viewer</p>'}));
+ await page.route('**/api/**', route => route.fulfill({json:{}}));
+ await page.route('**/api/snapshots/historical/graph-nodes/n/cosmetic', async route => {
+  patches.push(route.request().postDataJSON().preview_open);
+  if (patches.length === 1) await firstDelayed;
+  await route.fulfill({json:{}});
+ });
+ const fixture = '/e2e/fixtures/inspector-preview.html?mode=snapshot-node-viewer';
+ await page.goto(fixture);
+ const card = page.locator('.react-flow__node[data-id="n"]');
+ const toggle = card.locator('[data-hl-node-footer] button[aria-expanded]');
+ await expect(toggle).toHaveAttribute('aria-expanded','true');
+ try {
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded','false');
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded','true');
+  await expect.poll(() => patches).toEqual(['@node-viewer/closed']);
+ } finally {
+  finishFirst();
+ }
+ await expect.poll(() => patches).toEqual(['@node-viewer/closed','@node-viewer/open']);
+ await page.goto(fixture + '&previewOpen=' + encodeURIComponent(patches[0]));
+ await expect(toggle).toHaveAttribute('aria-expanded','false');
+ await expect(card.locator('iframe')).toHaveCount(0);
+ await expect(page.locator('.hl-inspector-preview iframe')).toBeVisible();
+});
+
+test('snapshot viewer stays interactive on a gateway without atomic cosmetic writes', async ({page}) => {
+ const writes: string[] = [];
+ await page.route('**/api/**', route => {
+  if (route.request().method() === 'PATCH') writes.push(route.request().url());
+  return route.fulfill({json:{}});
+ });
+ await page.goto('/e2e/fixtures/inspector-preview.html?mode=snapshot-node-viewer&legacyGateway');
+ const toggle = page.locator('.react-flow__node[data-id="n"] [data-hl-node-footer] button[aria-expanded]');
+ await expect(toggle).toHaveAttribute('aria-expanded','true');
+ await toggle.click();
+ await expect(toggle).toHaveAttribute('aria-expanded','false');
+ expect(writes).toEqual([]);
+});
+
 for(const mode of ['default','custom','hidden','legacy','empty','unsupported','snapshot']) test(`shared inspector preview ${mode}`,async({page})=>{
  const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message));
  await page.setViewportSize({width:1200,height:900});

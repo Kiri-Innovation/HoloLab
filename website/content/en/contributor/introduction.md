@@ -21,7 +21,7 @@ There is no account system on the site: no registration, login, or token-issuing
 
 A **package identity** names one release as `scope/name@version`. For example, `example/normalize@1.0.0` identifies version `1.0.0` of `normalize` in the `example` namespace. This is an illustrative name, not a claim that the package exists or that the scope is available to you.
 
-Use an exact three-part version. The registry does not select “latest” or resolve version ranges. A workflow records the identity and expected code hash; local source configuration says where to retrieve it. Configure the site root as the source, not `/simple/`. Moving a source address should not require rewriting the package identity.
+Use an exact three-part version. The registry does not select “latest” or resolve version ranges. A workflow records the identity and expected code hash; local source configuration says where to retrieve it. Configure the site root as the source. Moving a source address should not require rewriting the package identity.
 
 A published version is **immutable through the publication API**: uploading again cannot replace its contents, even after withdrawal. Changes require a new version number. This does not make the downloadable bytes tamper-proof; recipients still need to verify them.
 
@@ -44,10 +44,10 @@ To establish that you received the intended code, keep a trusted expected `code_
 
 Suppose you are sharing `example/normalize@1.0.0`. The smallest complete path is:
 
-1. **Prepare a release.** If you have not made a Pack yet, start with [Write a Pack](/docs/build/writing-a-pack). Set the manifest’s name and exact version, assemble the `.tgz`, and compute both hashes using the rules in the [API reference](registry-api.md). Obtain publishing permission for your actual scope from the service provider.
+1. **Prepare a release.** If you have not made a Pack yet, start with [Write a Pack](/docs/build/writing-a-pack). Keep the source in `packs/<name>/` and set the name and exact version in `manifest.yaml`. Publish any version you need to retain before bumping the version in place. Assemble the `.tgz`, and compute both hashes using the rules in the [API reference](registry-api.md). Obtain publishing permission for your actual scope from the service provider.
 2. **Publish it.** Send the metadata and archive to `POST /publish` with your publishing credential. Include an `Idempotency-Key`, a unique operation identifier that lets an identical request be retried without creating another publication. A timeout is not proof of failure: retry the identical request with the same key, following the API contract.
 3. **Share the reference.** Give the recipient the exact identity, the expected code hash through a trusted channel, and the public source root for their local configuration. They need no token to read the package.
-4. **Retrieve that release.** The recipient queries `GET /simple/example/normalize/`, selects exactly `example/normalize@1.0.0`, checks the expected identity and hash, and rejects a yanked release. They download the path in `Release.archive`, resolved against the source root.
+4. **Retrieve that release.** The recipient queries `GET /packs/example/normalize/`, selects exactly `example/normalize@1.0.0`, checks the expected identity and hash, and rejects a yanked release. They download the path in `Release.archive`, resolved against the source root. HoloLab users can install directly with `hololab pack install example/normalize@1.0.0 --expected-hash <code_sha256>`. Replace the hash placeholder with the trusted digest.
 5. **Verify before use.** The installer checks the archive size and hash, extracts safely, validates the manifest, and recomputes the code hash from actual files. Only after verification does it place the package locally and save the source, release metadata, and verification record. Runtime setup and execution are separate steps.
 
 These are protocol steps for a publisher or installer, not a promise of a one-click site workflow. The next article, [Algorithm package registry API reference](registry-api.md), specifies request fields, retry behavior, and the complete installation verification algorithm.

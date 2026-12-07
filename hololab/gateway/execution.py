@@ -48,6 +48,7 @@ from hololab.array_positions import decode_position, encode_position, enumerate_
 from hololab.gateway.handles import Handle, HandleBook
 from hololab.gateway.hub import FrontendHub
 from hololab.gateway.jobs import Job, JobState, JobStateMachine, event_from_transition
+from hololab.gateway.parameter_comparison import requests_equal
 from hololab.gateway.registry import JobsStore, NodeRegistry, SnapshotJobsStore
 from hololab.gateway.workflows import (
     GraphNode,
@@ -166,6 +167,7 @@ async def run_snapshot(
                 gnode=gnode,
                 pack_entry=pack_entry,
                 input_handles=input_handles,
+                graph=graph,
                 job_timeout_s=job_timeout_s,
             )
             job_ids.append(parent_job_id)
@@ -229,6 +231,64 @@ class _FanoutPlan:
     input_paths_by_port: dict[str, list[str]]
 
 
+def _mapped_union_branch(
+    graph: WorkflowGraph, catalog, node: GraphNode, port: str, handle: Handle
+) -> int:
+    from hololab.gateway.array_assemble import port_view
+    from hololab.gateway.port_type_ir import ArrayType, UnionType, mapped_union_matches
+    from hololab.gateway.workflows import resolved_port_types, tags_compatible
+
+    edges = [e for e in graph.edges if e.target == node.id and e.targetHandle == port]
+    if len(edges) != 1:
+        raise WorkflowRunError(f"mapped union {port!r} requires one typed upstream edge")
+    edge = edges[0]
+    nodes = {n.id: n for n in graph.nodes}
+    upstream = nodes[edge.source]
+    packs = packs_by_key_from_catalog(catalog)
+    source_pack, target_pack = port_view(upstream, packs), port_view(node, packs)
+    if source_pack is None or target_pack is None:
+        raise WorkflowRunError(f"mapped union {port!r} requires frozen port declarations")
+    source_types, _ = resolved_port_types(upstream, source_pack, graph, nodes, packs)
+    target_types, _ = resolved_port_types(node, target_pack, graph, nodes, packs)
+    source = source_types.outputs[edge.sourceHandle].views.aggregate
+    target = target_types.inputs[port].views.aggregate
+    if not isinstance(target, ArrayType) or not isinstance(target.element, UnionType):
+        raise WorkflowRunError(f"mapped union {port!r} has inconsistent frozen port declarations")
+    matches = mapped_union_matches(
+        source,
+        target,
+        tags_compatible,
+        require_axis_label_match=target_pack.inputs[port].require_axis_label_match,
+    )
+    if len(matches) != 1:
+        reason = "ambiguous branches" if matches else "no matching branch"
+        raise WorkflowRunError(f"mapped union {port!r}: {reason}")
+    # Runtime tags can narrow a source declaration, but cannot silently select
+    # a different invocation. The frozen graph remains the authority on axes.
+    leaf = target.element.variants[matches[0]]
+    while isinstance(leaf, ArrayType):
+        leaf = leaf.element
+    if not handle.tags or "any" in handle.tags or not tags_compatible(handle.tags, leaf.tags):
+        raise WorkflowRunError(f"mapped union {port!r}: artifact tags contradict the frozen branch")
+    return matches[0]
+
+
+def _validate_mapped_union_paths(paths: list[str], variant: dict, port: str) -> None:
+    from hololab.manifest.data_contract import ContractError, validate_path
+    from hololab.manifest.schema import PortTypeVariant
+
+    spec = PortTypeVariant.model_validate(variant)
+    if not paths:
+        raise WorkflowRunError(f"mapped union {port!r} has an empty outer array")
+    for index, path in enumerate(paths):
+        try:
+            if spec.arrayed and not enumerate_array_entries(path):
+                raise ContractError(f"input.{port}[{index}]: empty invocation array")
+            validate_path(Path(path), spec, label=f"input.{port}[{index}]")
+        except (ValueError, OSError) as exc:
+            raise WorkflowRunError(str(exc)) from exc
+
+
 async def _prepare_fanout(
     app: FastAPI,
     *,
@@ -237,6 +297,7 @@ async def _prepare_fanout(
     gnode: GraphNode,
     pack_entry: dict[str, Any],
     input_handles: dict[str, str],
+    graph: WorkflowGraph | None = None,
 ) -> _FanoutPlan:
     """Validate + create the parent-job row. Returns as soon as the row
     is written (before any shard dispatch), so a fire-and-forget caller
@@ -278,6 +339,21 @@ async def _prepare_fanout(
 
     # Fan-out removes exactly one outer collection; the manifest describes
     # what remains for one algorithm invocation.
+    selected_branches = {}
+    for port in arrayed_input_ports:
+        variants = pack_inputs[port].get("any_of") or []
+        if not variants:
+            continue
+        if graph is None:
+            raise WorkflowRunError(f"mapped union {port!r} requires a frozen graph")
+        catalog = (
+            (graph.execution or {}).get("packs", []) if graph.execution else registry.catalog_json()
+        )
+        handle = await handles.get(input_handles[port])
+        if handle is None:
+            raise WorkflowRunError(f"mapped union {port!r} has no registered artifact")
+        branch = _mapped_union_branch(graph, catalog, gnode, port, handle)
+        selected_branches[port] = branch
     port_depths = {
         port: _arrayed_port_depth(port, pack_inputs[port], effective_params)
         for port in arrayed_input_ports
@@ -288,6 +364,13 @@ async def _prepare_fanout(
         arrayed_input_ports=arrayed_input_ports,
         port_depths=port_depths,
     )
+    for port, branch in selected_branches.items():
+        await asyncio.to_thread(
+            _validate_mapped_union_paths,
+            input_paths_by_port[port],
+            pack_inputs[port]["any_of"][branch],
+            port,
+        )
     element_ids = [encode_position(i) for i in range(len(next(iter(input_paths_by_port.values()))))]
 
     parent_job = Job(
@@ -307,6 +390,8 @@ async def _prepare_fanout(
         expected_shards=len(element_ids),
     )
     await store.create(parent_job)
+    if selected_branches:
+        await store.record_event(parent_job.job_id, "fanout:input_branches", selected_branches)
     await store.set_code_identity(parent_job.job_id, gnode.code_identity)
     # Attribute at parent-job CREATION, not after the fan-out completes.
     # A downstream ``dispatch_graph_node`` that runs while shards are in
@@ -796,6 +881,7 @@ async def _run_fanout_node(
     pack_entry: dict[str, Any],
     input_handles: dict[str, str],
     job_timeout_s: float,
+    graph: WorkflowGraph | None = None,
 ) -> tuple[str, dict[str, str]]:
     """Blocking fan-out — used by :func:`run_snapshot` where the caller
     waits for every shard to finish before proceeding to the next node.
@@ -811,6 +897,7 @@ async def _run_fanout_node(
         gnode=gnode,
         pack_entry=pack_entry,
         input_handles=input_handles,
+        graph=graph,
     )
     outputs = await _execute_fanout_body(
         app,
@@ -1611,7 +1698,14 @@ async def _dispatch_graph_node(
             if (
                 node.id != graph_node_id
                 and node.id in before_requests
-                and before_requests[node.id] == after_requests.get(node.id)
+                and requests_equal(
+                    prepared,
+                    node,
+                    frozen_base,
+                    old_nodes.get(node.id),
+                    after_requests.get(node.id),
+                    before_requests[node.id],
+                )
             ):
                 # Only the target was path-normalized this submission. Equal
                 # effective requests retain the upstream's recorded paths.
@@ -1667,6 +1761,8 @@ async def _dispatch_graph_node(
             prepared.variable_values != frozen_base.variable_values
         ):
             fork_reason = {"kind": "workflow_variables_changed"}
+    if frozen_base and (frozen_base.execution or {}).get("result_adoption"):
+        fork_reason = {"kind": "preserve_zero_execution_run"}
     can_continue = bool(baseline and fork_reason is None)
     # Whole-graph/rerun orchestrators own their not-yet-dispatched slots too.
     # They run beyond the HTTP lock; never append into their frozen run plan.
@@ -1742,9 +1838,9 @@ async def _dispatch_graph_node(
                 "graph_node_id": graph_node_id,
             }
 
-    if can_continue:
-        from hololab.gateway.canvas_jobs import canvas_jobs
+    from hololab.gateway.canvas_jobs import canvas_jobs
 
+    if can_continue:
         # A canvas input from a sibling branch cannot be appended over an
         # existing run's producer choice. Materialize it into a child instead.
         upstream = {graph_node_id}
@@ -1783,6 +1879,21 @@ async def _dispatch_graph_node(
                 break
             protected |= ancestors
         graph = merge_continuation(frozen_base, prepared, protected)
+        from hololab.gateway.adoption_evidence import adoption_records
+
+        if adoption_records(frozen_base) or "inherited_adoptions" in (frozen_base.execution or {}):
+            accepted_adoptions = {}
+            selected = await canvas_jobs(
+                app, workflow_id, graph, accepted_adoptions=accepted_adoptions
+            )
+            graph.execution["inherited_adoptions"] = {
+                job["graph_node_id"]: accepted_adoptions[job["graph_node_id"]]
+                for job in selected
+                if not job.get("parent_job_id")
+                and job["snapshot_id"] == base_snapshot_id
+                and job["graph_node_id"] in accepted_adoptions
+                and job["graph_node_id"] != graph_node_id
+            }
         input_catalog = registry.catalog_json()
         # Check inputs before changing any evidence on the existing run.
         await _resolve_inputs_from_snapshot(
@@ -1814,6 +1925,13 @@ async def _dispatch_graph_node(
             # field on child snapshots only; a first snapshot is a normal
             # initial Continue, not a Fork to explain.
             graph.execution["fork_reason"] = fork_reason or {"kind": "unknown"}
+        accepted_adoptions = {}
+        await canvas_jobs(app, workflow_id, graph, accepted_adoptions=accepted_adoptions)
+        inherited = {
+            nid: record for nid, record in accepted_adoptions.items() if nid not in cleared
+        }
+        if inherited:
+            graph.execution["inherited_adoptions"] = inherited
         snap = await workflows_store.create_snapshot(
             workflow_id=workflow_id,
             graph=graph,
@@ -1889,6 +2007,7 @@ async def _dispatch_graph_node(
                 gnode=gnode,
                 pack_entry=pack_entry,
                 input_handles=input_handles,
+                graph=graph,
             )
         except WorkflowRunError as exc:
             raise DispatchError(str(exc)) from exc
@@ -2073,6 +2192,50 @@ async def _resolve_inputs_from_snapshot(
             ) as cur:
                 row = await cur.fetchone()
             upstream_job_id = await resolve_job_origin(conn, row[0]) if row and row[0] else None
+            # Recheck cross-version membership using the normal effective-result selector
+            # before handing a frozen producer's output to a current consumer.
+            if upstream_job_id is not None:
+                async with conn.execute(
+                    "SELECT algorithm_version FROM jobs WHERE job_id=?", (upstream_job_id,)
+                ) as identity:
+                    producer_version = await identity.fetchone()
+                if (
+                    producer_version
+                    and producer_version[0] != node_by_id[source_gnode].algorithm_version
+                ):
+                    from hololab.gateway.canvas_jobs import canvas_jobs
+
+                    node = node_by_id[source_gnode]
+                    pack = next(
+                        (
+                            p
+                            for p in app.state.registry.catalog_json()
+                            if (p["name"], p["version"])
+                            == (node.algorithm_name, node.algorithm_version)
+                        ),
+                        {},
+                    )
+                    locations = pack.get("locations_by_node", {}).get(node.assigned_node_id, [])
+                    installed = [
+                        loc.get("code_sha256") for loc in locations if loc.get("effective")
+                    ]
+                    expected = next(
+                        (
+                            p.get("code_sha256")
+                            for p in (graph.execution or {}).get("packs", [])
+                            if (p["name"], p["version"])
+                            == (node.algorithm_name, node.algorithm_version)
+                        ),
+                        None,
+                    )
+                    if not expected or installed != [expected]:
+                        raise DispatchError("Adopted producer target installation changed")
+                    effective = await canvas_jobs(app, workflow_id, graph)
+                    if not any(
+                        j["graph_node_id"] == source_gnode and j["job_id"] == upstream_job_id
+                        for j in effective
+                    ):
+                        raise DispatchError("Adopted source is no longer effective")
             if upstream_job_id is None:
                 # No attribution row at all — the upstream slot has never
                 # been dispatched in this snapshot.

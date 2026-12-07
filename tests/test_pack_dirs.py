@@ -380,6 +380,7 @@ def test_pack_watcher_rescans_and_pushes_manifest_viewer_edits(tmp_path: Path, m
 
     async def fake_awatch(*roots, **kwargs):
         from hololab.type_registry import BUNDLED_ROOT
+
         assert roots == (install_root, root, BUNDLED_ROOT / "types")
         assert kwargs == {"recursive": True, "step": 250}
         yield {("added", str(manifest))}
@@ -466,3 +467,102 @@ def test_coerce_pack_dirs_patch_mixed_dir_and_file(tmp_path: Path) -> None:
 
     out = _coerce_pack_dirs_patch([str(dir_root), str(manifest)])
     assert out == [dir_root, manifest]
+
+
+def test_shared_sources_discover_both_kinds_and_respect_boundaries(tmp_path):
+    import json
+
+    from hololab.type_registry import TypeRegistry
+
+    root = tmp_path / "source"
+    _write_manifest(root / "a/shared-algorithm", "same", "1.0.0")
+    _write_manifest(root / "a/shared-algorithm/inside", "inside", "1.0.0")
+    _write_manifest(root / "b/any/deep-algorithm", "deep", "1.0.0")
+    _write_manifest(root / "b/any/deep-algorithm-copy", "same", "1.0.0")
+    _write_manifest(root / "b/any/too/deep", "too-deep", "1.0.0")
+    _write_manifest(root / "a/output/ignored", "output-copy", "1.0.0")
+    _write_manifest(root / "cache/result", "cache-copy", "1.0.0")
+    _write_manifest(root / "b/fixtures/stub", "fixture-copy", "1.0.0")
+    _write_manifest(tmp_path / "external", "symlink-copy", "1.0.0")
+    (root / "link").symlink_to(tmp_path / "external", target_is_directory=True)
+
+    def write_type(relative, content):
+        directory = root / relative
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "manifest.yaml"
+        path.write_text(content)
+        return path
+
+    type_path = write_type("a/adjacent-type", "kind: Type\nname: adjacent\nsummary: info.py:main\n")
+    hook = type_path.with_name("info.py")
+    hook.write_text("raise AssertionError('discovery must not import hooks')\n")
+    write_type("b/any/deep-type", "kind: TypeSet\ntypes: [{name: deep-type}]\n")
+    write_type("a/adjacent-type/nested", "name: inside-type\n")
+    write_type("a/duplicate", "name: adjacent\n")
+    write_type("a/legacy", "name: legacy\n")
+    write_type("a/multi", "kind: Type\nname: multi\n---\nkind: Algorithm\n")
+    write_type("b/fixtures/fake", "kind: Type\nname: ignored\n")
+
+    _write_manifest(root / "installed/content/nested", "installed", "2.0.0")
+    write_type("installed/content/embedded", "kind: Type\nname: embedded\n")
+    receipt = root / "installed/.hololab-install.json"
+    receipt.write_text(json.dumps({"release": {"manifest": "nested/manifest.yaml"}}))
+
+    packs = scan_multi_packs([root, root / "a"])
+    assert {p.manifest.name for p in packs} == {"same", "deep", "installed"}
+    winner = next(p for p in packs if p.manifest.name == "same")
+    assert winner.pack_dir == root / "a/shared-algorithm"
+    assert len(winner.shadowed) == 1
+    registry = TypeRegistry([root], bundled=False)
+    assert set(registry.definitions) == {"adjacent", "legacy", "deep-type"}
+    assert registry.get("adjacent").directory == type_path.parent
+    generation = registry.generation
+    hook.write_text("raise AssertionError('edited asset')\n")
+    assert registry.generation == generation
+    assert registry.reload() != generation
+    assert set(TypeRegistry([type_path], bundled=False).definitions) == {"adjacent"}
+    assert not TypeRegistry(
+        [root / "installed/content/embedded/manifest.yaml"], bundled=False
+    ).definitions
+
+
+def test_pack_asset_requests_use_inventory_and_watcher(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from fastapi.testclient import TestClient
+
+    import hololab.node.packs as packs
+    from hololab.node.fileserver import create_fileserver_app
+
+    pack_dir = tmp_path / "packs" / "group" / "nested" / "pack"
+    _write_manifest(pack_dir, "viewer", "1.0.0")
+    (pack_dir / "preview.js").write_text("preview resource")
+    root = tmp_path / "packs"
+    scan_count = 0
+    watcher_ready = threading.Event()
+    original_scan = packs.scan_multi_packs
+
+    def scan(sources):
+        nonlocal scan_count
+        result = original_scan(sources)
+        scan_count += 1
+        if scan_count == 2:
+            watcher_ready.set()
+        return result
+
+    monkeypatch.setattr(packs, "scan_multi_packs", scan)
+    with TestClient(create_fileserver_app(workspace_root=tmp_path, pack_dirs=[root])) as client:
+        assert watcher_ready.wait(8)
+        for _ in range(4):
+            assert client.get("/_pack/viewer/1.0.0/preview.js").text == "preview resource"
+        assert scan_count == 2
+        _write_manifest(pack_dir, "viewer", "1.1.0")
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if client.get("/_pack/viewer/1.1.0/preview.js").status_code == 200:
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail("pack asset inventory did not refresh")
+        assert client.get("/_pack/viewer/1.0.0/preview.js").status_code == 404

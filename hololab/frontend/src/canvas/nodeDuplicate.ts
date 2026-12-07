@@ -14,7 +14,7 @@ export function duplicateNode(source: Node<Record<string, unknown>>, id: string)
     return { id, type: "algorithm", position, selected: true, data: structuredClone(copyable) };
   }
   const view = source.data as ViewNodeData;
-  return { id, type: "view", position, selected: true, dragHandle: ".hl-view-drag-handle", data: { kind: "view", title: view.title ?? null } };
+  return { id, type: "view", position, selected: true, dragHandle: ".hl-view-drag-handle", data: { kind: "view", title: view.title ?? null, comment: view.comment ?? null } };
 }
 
 /** Copy each valid input in graph order using the same rules as a drag. */

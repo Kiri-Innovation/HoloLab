@@ -9,11 +9,27 @@
 </head>
 <body>
   <div id="viewer-stage">
-    <canvas id="point-cloud" tabindex="0" aria-label="3D view. Drag to orbit, scroll to zoom, Shift and drag to pan. Space plays or pauses. Arrow keys step through frames."></canvas>
+    <canvas id="point-cloud" tabindex="0" aria-label="3D view. Left-drag to orbit, right-drag or Shift and left-drag to pan, scroll to zoom. With the canvas focused, hold W or S to move forward or back, A or D to move left or right. Space plays or pauses. Arrow keys step through frames."></canvas>
     <div class="camera-controls">
       <button id="follow-view" aria-pressed="false" disabled>Follow camera</button>
       <button id="reset-view" disabled>Reset view</button>
     </div>
+    <div class="point-size-controls">
+      <button id="point-size-toggle" type="button" aria-label="Point size settings" title="Point size settings" aria-expanded="false" aria-controls="point-size-panel">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <circle cx="4" cy="11.5" r="1.5"/>
+          <circle cx="10.5" cy="6" r="3.5"/>
+        </svg>
+      </button>
+      <div id="point-size-panel" hidden>
+        <div class="point-size-label">
+          <label for="point-size">Point size</label>
+          <output id="point-size-value" for="point-size" aria-hidden="true">1×</output>
+        </div>
+        <input id="point-size" type="range" min="0.25" max="3" step="0.05" value="1" aria-valuetext="1×">
+      </div>
+    </div>
+    <div id="point-size-dismiss" hidden></div>
     <p id="viewer-status" role="status">Waiting for a scene…</p>
   </div>
   <div class="controls">

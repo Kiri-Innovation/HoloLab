@@ -23,6 +23,22 @@ gpu 声明要求至少一张可见 GPU 同时满足总显存（GiB）和架构�
 实测环境不进入代码身份；requires 契约本身仍进入 manifest 语义身份。
 环境检查结果只是时点证据，环境未冻结，也未被代码身份覆盖。
 
+## 编写可复现的 setup
+
+在干净环境里验证安装归档。为 conda 包使用 `requires.conda_packages`，
+为 Python 版本和发行包使用 `requires.python` 和 `requires.packages`。
+记录实际验证的版本、外部二进制及所需版本，以及必要的驱动、编译器或 SDK。
+需要构建原生扩展时，使用显式 `setup.script`，在 `setup.needs` 声明
+相关工具链，在 `setup.modules` 中列出安装后需要验证导入的模块。
+模块成功加载后，再用小输入跑实际代码路径，检查产物是否符合端口契约。
+
+用 `hololab pack setup scope/name@MAJOR.MINOR.PATCH --config /path/to/node.yaml --dry-run`
+查看计划。去掉 `--dry-run` 后会准备该配置下已安装包的环境，并按需运行 hook。
+请使用单独的测试配置和环境复现。归档安装本身不运行 hook。
+模型文件使用[权重缓存机制](../hololab/weights/README.md)，归档保留权重规格。
+字段和命令的细节见 [Setup hook](pack-spec.md#setup-hook) 和
+[Conda dependencies](pack-spec.md#conda-dependencies)。
+
 ## 时机、缓存与证据
 
 节点 inventory 携带 requires，扫描时不探测。打开工作流、切换包/执行节点、节点重连、

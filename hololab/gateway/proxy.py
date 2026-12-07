@@ -100,6 +100,21 @@ _PASSTHROUGH_RESPONSE_HEADERS = frozenset(
         "etag",
         "last-modified",
         "cache-control",
+        "vary",
+    }
+)
+
+# User credentials stay at the gateway; forward only protocol conditions.
+_FORWARD_REQUEST_HEADERS = frozenset(
+    {
+        "range",
+        "if-range",
+        "if-none-match",
+        "if-modified-since",
+        "if-match",
+        "if-unmodified-since",
+        "cache-control",
+        "pragma",
     }
 )
 
@@ -158,6 +173,15 @@ async def _cached_response(
     body,
     owner: bool,
 ) -> Response:
+    # The gateway's gzip middleware varies full bodies by Accept-Encoding but
+    # skips bodyless 304/HEAD. Keep the private file's selection key identical
+    # on validation responses, before the middleware makes that decision.
+    if "private" in headers.get("cache-control", "").lower():
+        headers = dict(headers)
+        vary = [part.strip() for part in headers.get("vary", "").split(",") if part.strip()]
+        if "*" not in vary and "accept-encoding" not in {part.lower() for part in vary}:
+            vary.append("Accept-Encoding")
+        headers["vary"] = ", ".join(vary)
     if cache is None or not owner:
         return StreamingResponse(body, status_code=status, headers=headers)
     if status != 200:
@@ -306,9 +330,9 @@ async def proxy_get(node_id: str, path: str, request: Request, registry: NodeReg
                 raise
         else:
             headers = {
-                name: value
-                for name, value in request.headers.items()
-                if name.lower() in ("range", "if-modified-since", "if-none-match")
+                name: ", ".join(request.headers.getlist(name))
+                for name in request.headers
+                if name.lower() in _FORWARD_REQUEST_HEADERS
             }
             started = time.monotonic()
             try:
@@ -370,12 +394,12 @@ async def proxy_get(node_id: str, path: str, request: Request, registry: NodeReg
 
     # Forward Range for large streaming, drop hop-by-hop headers.
     forward_headers = {}
-    for name, value in request.headers.items():
-        if name.lower() in ("range", "if-modified-since", "if-none-match"):
-            forward_headers[name] = value
+    for name in request.headers:
+        if name.lower() in _FORWARD_REQUEST_HEADERS:
+            forward_headers[name] = ", ".join(request.headers.getlist(name))
 
     client = _get_shared_client()
-    req = client.build_request("GET", target, headers=forward_headers)
+    req = client.build_request(request.method, target, headers=forward_headers)
     try:
         upstream = await client.send(req, stream=True)
     except httpx.HTTPError as exc:

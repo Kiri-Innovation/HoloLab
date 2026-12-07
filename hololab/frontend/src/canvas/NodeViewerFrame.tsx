@@ -7,6 +7,7 @@ import { getHandleSummary, tailJobLog } from "../api";
 import { WORKFLOW_FACTORY_VIEW } from "./workflowFactoryView";
 import { versionedViewerUrl } from "./viewerBuild";
 import { useViewerInteraction, ViewerInteractionShield, viewerInteractionBorder } from "./ViewerInteraction";
+import { useViewerBusFrame } from "./ViewerBus";
 import { useCanvasContext } from "./CanvasContext";
 
 export interface LiveViewerFrame {
@@ -151,6 +152,7 @@ export function NodeViewerFrame({
       });
     return () => controller.abort();
   }, [src]);
+  const connectViewerBus = useViewerBusFrame(iframeRef, assetError ? null : src);
 
   useEffect(() => {
     setViewerHeight(DEFAULT_VIEWER_HEIGHT);
@@ -390,7 +392,7 @@ export function NodeViewerFrame({
       src={src}
       title={viewer.title ?? viewer.id}
       sandbox="allow-scripts allow-same-origin"
-      onLoad={() => { setLoaded(true); onFrameLoad(); }}
+      onLoad={() => { setLoaded(true); onFrameLoad(); connectViewerBus(); }}
       style={{ width: "100%", height: squareViewport ? "auto" : viewerHeight, aspectRatio: squareViewport ? "1 / 1" : undefined, boxSizing: "border-box", border: viewerInteractionBorder(activated && (!squareViewport || !dualFocusReady || focusDomain === 'canvas')), borderRadius: "var(--radius-sm)", display: "block", background: "#101216" }}
     />
     {(!activated || (squareViewport && dualFocusReady && !focusDomain)) && <ViewerInteractionShield forwardCanvasDrag={!squareViewport} activate={(event) => {

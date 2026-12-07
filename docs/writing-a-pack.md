@@ -5,102 +5,82 @@ order: 10
 ---
 # Writing a HoloLab pack
 
-You have an algorithm in your own repo — a Python script, a shell one-liner
-that shells out to a CUDA binary, whatever. You want it to appear as a node
-in the HoloLab canvas so users can wire it up and dispatch jobs against your
-compute node. This document is the recipe.
+Keep each algorithm pack in a stable source directory in its algorithm repository.
 
-The contract is intentionally small: **a directory + one YAML file**. No
-plugin registration, no Python-import hooks, no monkey-patching. HoloLab
-never imports your code — the node runs your `exec.shell` in a subprocess
-under the conda env you name.
-
-## The 30-second version
-
-```bash
-# Recommended layout: manifest lives alongside the algorithm code.
-$EDITOR /home/dev/my-algo/manifest.yaml
-# register the source with your compute node:
-#   * open the right-side "Compute nodes" panel → ⚙ → Pack sources
-#     → add "/home/dev/my-algo" → Apply
-# node rescans, the pack appears in the palette.
+```text
+my-algorithm/
+└── packs/
+    └── my-algo/
+        ├── manifest.yaml
+        └── adapter.py
 ```
 
-That's it. The rest of this document explains what goes in `manifest.yaml`
-and why.
+Use `packs/<name>/` with the unscoped name as the directory basename. Put the
+package name (for example `community/my-algo`) and version in `manifest.yaml`.
+Edit the pack in place for each release. Publish any version you need to keep
+to the community registry before moving the source forward. A published release
+is immutable, including its manifest. To reproduce a release, install the exact
+`scope/name@MAJOR.MINOR.PATCH` and use the recorded code hash when available.
+See [community publication](/docs/contributor/introduction).
 
-## Three ways to point at a pack
+Create the stable directory and use the example below as a starting point.
+`hololab pack init NAME@VERSION` still scaffolds a versioned path (and may
+include a scope subdirectory). If using it, move the generated directory to
+`packs/<name>/` before configuring the source. Run
+`hololab pack validate packs/my-algo` from the algorithm repository.
 
-Each entry in the node's `pack_dirs` config is polymorphic — the scanner
-picks the mode by what's on disk:
+## What the node scans
 
-### 1. Directory with `manifest.yaml` (recommended)
+The **Pack sources** setting (`pack_dirs`) accepts absolute paths for both
+algorithm packs and type definitions.
 
-```
-/home/dev/my-algo/
-├── manifest.yaml     ← the pack contract
-└── main.py           ← your algorithm code, side by side
-```
+- An exact `.yaml` or `.yml` file selects that manifest.
+- A directory with `manifest.yaml` selects that manifest. An installation
+  receipt selects the installed algorithm manifest at its recorded location.
+- Otherwise discovery checks for `manifest.yaml` down to three directory
+  levels below the source (the source itself is level zero). When the
+  source has a top-level `packs/` directory, algorithm discovery stays
+  in that container and type discovery also checks its siblings.
+- Directory symlinks, hidden directories, work outputs, caches, test
+  fixtures, and package interiors are skipped. Nested Git checkouts keep
+  the legacy shallow lookup. Configure the checkout itself to scan it fully.
 
-Add `/home/dev/my-algo` to `pack_dirs`. The scanner finds the top-level
-`manifest.yaml` (index.html-style) and treats that directory as the pack.
-`name` and `version` come from the manifest content — the directory name
-is free-form.
+Each manifest holds one YAML document. `kind: Algorithm` uses the algorithm
+schema. `kind: Type`, legacy `kind: TypeSet`, and a type definition with
+no `kind` use the type loader. Earlier sources win for duplicate type
+names, with HoloLab's built-in definitions as fallback. Installed archives
+only supply their receipt-selected algorithm manifest.
 
-**Prefer this**: the manifest lives with the code, so `exec.shell` can
-reference sibling files with short relative paths, and the whole pack is
-one self-contained subtree you can commit / rsync / delete as a unit.
+The node refreshes discovery on Pack Sources changes and pack reload events.
+The gateway refreshes its type catalogue from its local node configuration on
+start and on pack updates. For gateway previews and summaries, the source
+must be accessible and configured on the gateway host. Type hooks and
+preview assets come from these trusted local sources.
 
-### 2. Precise `.yaml` file — multiple algorithms in one folder
+For Colmap4D, use the Colmap4D checkout's `integrations/hololab` directory
+as the source root. It contains `types/<name>/manifest.yaml` and Split
+0.2.0 at `algorithms/colmap4d-split/manifest.yaml`.
 
-```
-/home/dev/my-tools/
-├── convert.manifest.yaml
-├── convert.py
-├── analyse.manifest.yaml
-└── analyse.py
-```
+The effective install directory is scanned before the old default install
+directory (when it contains receipts), then configured `pack_dirs` in order.
+The first copy of the same manifest name and version wins. Different versions
+can coexist. A legacy unscoped name and its `kiri/` alias at the same version
+can make dispatch ambiguous. The `builtin/` namespace is reserved for
+HoloLab's shipped packs.
 
-Add **two entries** to `pack_dirs`:
-
-```yaml
-pack_dirs:
-  - /home/dev/my-tools/convert.manifest.yaml
-  - /home/dev/my-tools/analyse.manifest.yaml
-```
-
-Each file is treated as one pack. Use this when several small algorithms
-share a folder and giving each its own subdirectory would just add
-ceremony.
-
-### 3. Directory of pack subdirectories (legacy repo layout)
-
-```
-/opt/my-hololab-packs/
-├── hello-world@0.1.0/
-│   └── manifest.yaml
-└── another-algo@2.1.0/
-    └── manifest.yaml
-```
-
-Add `/opt/my-hololab-packs` to `pack_dirs`. The scanner iterates every
-subdirectory that contains a `manifest.yaml`. Historical repository
-layout used by the vendored HoloLab packs; supported unchanged.
-
-### Cross-source conflict rule
-
-If the same `name@version` appears in more than one `pack_dirs` entry,
-the earliest listed entry keeps the pack — **first-wins**. Users extend
-the vendored packs by *appending* their own source, not by shadowing.
-Directory / file names never affect identity — `name` + `version` come
-from the manifest content.
+`pack_dirs` controls local source discovery and `installed_packs` controls the
+installation directory. The connected node reports its discovered offerings in
+its inventory. The gateway's `/api/pack-catalog` combines those offerings by
+package identity and can enrich them with central metadata. `pack_sources`
+configures community registry roots for browsing and installation. A registry
+listing alone does not make that version runnable on a node.
 
 ## Minimal `manifest.yaml`
 
 ```yaml
 apiVersion: hololab.dev/v1
 kind: Algorithm
-name: hello-world
+name: community/hello-world
 version: 0.1.0
 
 description: "Prints greetings and writes a file."
@@ -152,10 +132,9 @@ exec:
     mkdir -p "$OUT"
     echo "[ITER 1/1] writing hello"
     echo "{{ params.greeting }} from hololab" > "$OUT/hello.txt"
-    echo "done" > "$OUT/status.txt"
 
-# Skip the exec if this marker already exists AND the input handle set
-# matches — the "already ran with the same inputs" fast path.
+# Optional marker. The node writes it after successful execution and
+# can reuse the outputs of an existing job workspace.
 idempotency:
   marker: "{{ outputs.out_dir }}/.hololab-done"
 
@@ -189,7 +168,7 @@ source_entry: subdir/main.py             # nested relative
 source_entry: /opt/my-tools/main.py      # absolute
 ```
 
-If your manifest is colocated with the code (mode 1 above), `source_entry:
+If your implementation is beside the manifest, `source_entry:
 main.py` is enough — no path juggling.
 
 User-created packs that keep everything inside the pack directory can
@@ -198,9 +177,7 @@ the operator sees all the files at once.
 
 ## Registering a pack source
 
-Two ways to tell the node about a new pack source (see the three modes
-above for the full picture — each entry can be a directory or a specific
-`.yaml` file):
+Use the panel or configure `pack_dirs` on the executing node.
 
 ### From the UI (recommended)
 
@@ -216,14 +193,14 @@ Edit `~/.hololab/node/config.yaml`:
 
 ```yaml
 pack_dirs:
-  - /home/dev/my-packs           # directory of pack subdirectories
-  - /home/dev/my-algo                              # colocated manifest+code
-  - /home/dev/my-tools/convert.manifest.yaml       # precise-file
+  - /home/dev/my-algorithm                          # repository containing packs/
+  - /home/dev/other-algorithm/packs/convert          # one pack directory
+  - /home/dev/my-tools/analyse.manifest.yml           # precise file
 ```
 
-Then restart the node. The legacy `packs_dir:` scalar is still accepted
-on load — the model validator promotes it to a single-entry `pack_dirs`
-so existing configs keep working untouched.
+For a running node, use the UI to apply source changes. A node also reads
+this file at startup. The legacy `packs_dir:` scalar goes first in the
+merged list at load time.
 
 ## What can go wrong
 
@@ -249,35 +226,22 @@ so existing configs keep working untouched.
   manifest.
 - **Two sources declaring the same pack.** The node keeps the first
   and warns about the second (`pack ignored — duplicate of an earlier
-  source`). Reorder `pack_dirs` if you meant the *later* source to
-  take precedence.
+  source`). Reorder duplicate development roots within `pack_dirs`; an
+  installed copy still takes precedence.
 
 ## Migrating an existing algorithm into HoloLab
 
-If you own a repo with a working algorithm and want it to appear as a
-node in HoloLab, this section is the checklist. The 30-second version
-above tells you what to type; this one tells you what to *decide*
-before you type it.
-
 ### 1. Where the manifest lives
 
-Put `manifest.yaml` **inside your algorithm's repo**, next to the code
-it wraps (mode 1 or 2 above). Two reasons:
-
-- The manifest is versioned with the algorithm — a breaking change to
-  a script and its corresponding manifest tweak land in the same
-  commit.
-- `exec.shell` can reference sibling files with short relative paths
-  (explicit paths configured for the deployment).
-
-The HoloLab repo's `community_packs/` directory retains source copies of
-packs published to the community registry. It is not a built-in or default
-pack source; external algorithms should never need to check anything in it.
+Commit `packs/<name>/manifest.yaml` and its adapter in the same algorithm
+repository as the implementation. Keep official algorithm behavior intact.
+Adapt inputs, invocation and outputs at the boundary. The HoloLab repository's
+`community_packs/` retains published examples and is not a default source.
 
 ### 2. How to slice one algorithm into packs
 
-**One algorithm = one pack** is the default. A pack has a single
-`exec.shell` block and produces one snapshot of outputs. If your
+**One algorithm = one pack** is the default. A pack has one
+execution entry and produces one snapshot of outputs. If your
 algorithm has clearly separable phases (SfM → training → export),
 prefer one pack per phase and let users wire them on the canvas.
 
@@ -343,65 +307,79 @@ will run the pack:
   `{{ scratch_dir }}`. Successful jobs schedule scratch and staging cleanup in
   the background. Failed-job data and failed cleanup attempts are left for the
   retention sweeper; do not assume immediate removal after every terminal state.
-- Set `idempotency.marker` to a file *inside* your output. Write it
-  last, from within `exec.shell`. On re-run with the same inputs the
-  node skips the subprocess and re-registers the existing handles.
+- For the optional `idempotency.marker`, use a path inside a directory
+  output. The node writes it on success. If it already exists in the job
+  workspace, the node verifies identity and validates existing outputs before
+  reuse.
 
-### 6. Validate end-to-end
+### 6. Choose an execution mode
 
-```bash
-# Local: manifest parses, required fields present.
-hololab pack validate /path/to/your/pack
+Existing `exec.shell` templates and bundled host packs using `exec.python`
+remain supported. Choose one execution entry. A community conda pack can
+call its Python script from `exec.shell`. The runtime prepares paths and
+collects the declared outputs for these modes.
 
-# On the compute node: add the source and rescan.
-#   UI: Compute nodes → ⚙ → Pack sources → + Add path
-#   or edit ~/.hololab/node/config.yaml → pack_dirs and restart the node.
+Use typed execution only on a framework build that supports Typed worker API 1
+on the target conda node. Check the target build before adopting it. The declarations below describe the prototype interface. See the
+[pack execution reference](pack-spec.md#exec) for the existing modes.
 
-# Optional HTTP inspection (set HOLO to your gateway URL first):
-HOLO=http://127.0.0.1:8828
-curl -s $HOLO/api/pack-catalog | jq '.[] | select(.name=="your-pack") | {name, version, manifest_path, source_dir}'
-
-# Wire a workflow that uses your pack in the UI, dispatch a run, and
-# tail its log if it fails.
-curl -s "$HOLO/api/jobs?algorithm_name=your-pack&state=failed&limit=1" | jq .
-curl -s "$HOLO/api/jobs/$JOB_ID/log?tail=200&stream=both" | jq -r '.lines[].line'
+```yaml
+exec:
+  typed:
+    api: 1
+    entry: adapter.py:track
 ```
 
-If the pack doesn't appear in `/api/pack-catalog`, look at the node
-log for `pack manifest load failed` (your YAML is broken) or `pack
-ignored — duplicate of an earlier source` (an earlier `pack_dirs`
-entry already declared this `name@version` — reorder to change
-precedence). If it appears but jobs fail immediately at assignment,
-your `runtime.env` name isn't in the node's `envs:` map, or
-`runtime.resources` exceeds what the node has free.
+Set `exec.typed.entry` explicitly as `file.py:function` and keep the entry
+file beside `manifest.yaml`. Define keyword-only arguments for input ports
+plus `params` and `ctx`. The worker decodes declared
+ports through HType codecs and serializes returned HType values to output
+artifacts. The supported types are `Image`, one-dimensional `Array[Image]`,
+`VideoSource` and `Colmap4D`, with the corresponding port tags and storage
+declared in the manifest. Return a value for a single output or a mapping
+with exactly the declared output keys.
 
-## Where does a new pack live?
+Treat a decoded `Array` as an ordered sequence. Preserve its positions when
+staging files or relating inputs and outputs. Avoid a second filename sort or
+implicit pairing of separate sequences. When an algorithm accepts alternative
+input forms, branch explicitly on the provided values and validate any
+required correspondence. Build the library's native file layout in the
+framework-created `ctx.scratch`, then wrap the native result for serialization.
+Keep borrowed files available until serialization finishes. The adapter owns
+translation and routing. Keep the upstream algorithm and its behavior intact.
 
-Two homes, chosen by dependency:
+### 7. Verify the pack at three levels
 
-- **HoloLab-owned (`hololab/builtin_packs/<name>@<version>/`)** — generic utility
-  that works with anything downstream and has **zero deps on any specific
-  algorithm repo** (only stdlib + widely-available libs like cv2 / numpy /
-  ffmpeg). Ships with HoloLab, no algorithm checkout required. Examples
-  today: ``builtin/single-video-source``, ``builtin/video-array-source``,
-  ``builtin/frame-extraction``, ``demo-*``.
-- **Algorithm-repo-owned (colocated with the algorithm code)** — pack that
-  invokes algorithm-specific scripts and needs its checkout. Examples
-  today: sharp-4dgs's ``frames-to-camera-track`` /
-  ``track-to-gs-sequence`` / ``gs-seq-to-multiview-colmap`` /
-  ``video-to-colmap`` / ``video-to-camera-track`` (deprecated combo);
-  SpacetimeGaussians's ``stg-train``; STG_to_SplaTV's ``stg-to-splatv``.
+1. **Developer checkout.** Run `hololab pack validate packs/my-algo`, then smoke
+   test the adapter with representative small inputs. Capture dependency
+   versions and expected outputs.
+2. **Installable archive.** Use a temporary `file://` registry and installation
+   directory. Install by exact version, prepare a clean environment, and verify
+   dependencies and native imports from the installed copy. Review the archive
+   contents and upstream license. The repository guide `docs/pack-registry.md` has a
+   local registry exercise. See [environment setup](/docs/contributor/pack-environments).
+3. **Target node execution.** Configure the source or install the release on
+   the intended node. Verify the offered version and run a small workflow that
+   exercises real inputs, the algorithm and declared outputs. Record which node
+   and environment ran it. Schema validation and verified installation cover
+   earlier stages of the check.
 
-Rule of thumb: if you can't `import` your entrypoint from a plain kiri
-env without adding the algorithm repo to `sys.path`, it belongs next to
-the algorithm. Otherwise it can (and probably should) ship with HoloLab.
+```bash
+HOLO=http://127.0.0.1:8828
+curl -fsS --get "$HOLO/api/pack-catalog" \
+  --data-urlencode 'key=community/hello-world@0.1.0' | jq .
+# Set JOB_ID to the smoke run's job ID.
+curl -fsS "$HOLO/api/jobs/$JOB_ID/log?tail=200&stream=both" | jq -r '.lines[].line'
+```
 
-## Keep examples portable
+Use `manifest_path` and `source_dir` to trace an offering. If it is missing,
+check the node log for manifest load errors and duplicate-source warnings.
+The catalog confirms discovery. Use the smoke job and its artifacts for
+execution evidence.
 
-Place the manifest alongside the algorithm it wraps. Configure the actual
-checkout path in the compute node's Pack sources. Use documented template
-bindings and resolve script locations deliberately; do not copy another
-machine's checkout or conda paths into a published manifest.
+HoloLab-owned generic utilities live under `hololab/builtin_packs/` and ship
+with the application. Follow the existing layout there. Algorithm-specific
+packs live with their algorithms.
 
 ## Recommended node defaults
 
@@ -479,12 +457,12 @@ Failure model (parent success requires every shard):
 - Retries and partial-success recovery are follow-ups; if you need
   per-shard retry today, do it inside your shell.
 
-Concrete example — an arrayable frame extractor:
+Example manifest for a pack that supplies its own `extract_frames.py`:
 
 ```yaml
 apiVersion: hololab.dev/v1
 kind: Algorithm
-name: builtin/frame-extraction
+name: community/frame-extraction-example
 version: 0.1.0
 arrayable: true
 
@@ -497,12 +475,13 @@ outputs:
     tags: [image]
     arrayed: true                    # one call produces a frame collection
     storage: dir
-    dim_labels: [frame]              # fan-out adds an outer camera axis
+    dim_labels: [frame]              # fan-out adds an outer axis
 runtime:
-  mode: host
+  env: kiri
 exec:
-  python: extract_frames.py
-  args: ["--input-dir", "{{ inputs.video_dir }}", "--output", "{{ outputs.frame_sequence }}"]
+  shell: |
+    python "{{ manifest_dir }}/extract_frames.py" \
+      --input-dir "{{ inputs.video_dir }}" --output "{{ outputs.frame_sequence }}"
 ```
 
 When the operator turns off the checkbox, the same pack works as a
@@ -519,12 +498,14 @@ plain per-video extractor — no branching required.
 
 ## Keep node resources out of workflow parameters
 
-Model checkpoints, framework checkout locations and shared caches are node-local
-resources. Resolve them inside the pack from the node weights cache (for example
-`HOLOLAB_HOME/node/weights/<model>`, or the framework-injected `HF_HOME`), with
-optional administrator environment overrides. Do not declare `checkpoint` or
-`hololab_root` path parameters merely to locate those resources. Setup owns cache
-population; recipes should not carry machine-specific resource paths.
+Keep checkpoints, framework checkout locations and caches node-local. For
+managed model files, use a versioned weights spec and
+`hololab weights fetch --spec weights.json --only model` during setup, then
+`hololab weights resolve --spec weights.json --only model` for offline lookup.
+Use the pack's actual item ID. Setup hooks and jobs share the configured
+`HOLOLAB_WEIGHTS_HOME`, `TORCH_HOME`, `HF_HOME` and `HF_HUB_CACHE`. The repository reference `hololab/weights/README.md` covers spec fields
+and cache precedence. Keep checkpoint and checkout paths out of workflow
+parameters.
 
 Dataset locations such as `video_dir` remain user-controlled path parameters.
 Required paths still need values and executing-node validation. An unset optional

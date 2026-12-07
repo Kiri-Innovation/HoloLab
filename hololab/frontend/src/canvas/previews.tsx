@@ -1,6 +1,7 @@
 import { useVideoProgress, videoSliderGesture } from "./VideoProgress";
 import { mediaVariant, PreviewQualityVideo, SourceLoading, SourceUnavailable } from "./PreviewMedia";
 import { usePreviewIsFullscreen } from "./PreviewFullscreenContext";
+import { binaryImageNames, fetchColmapModelFile, firstBinaryCameraDims, type ColmapFileStem } from "./colmapModelFiles";
 import { colmap4dUrl } from './colmap4dUrls';
 import { Colmap4DPreview } from "./Colmap4DPreview";
 import { MediaResolution } from "./MediaResolution";
@@ -31,6 +32,7 @@ import { LazyThumb } from "./LazyThumb";
 import "./image-background.css";
 import { OpenInCocoderButton } from "./OpenInCocoderButton";
 import { LagsplatPreview } from "./LagsplatPreview";
+import { useViewerBusFrame } from "./ViewerBus";
 import { NodeViewerFrame } from "./NodeViewerFrame";
 import { useCanvasContext } from "./CanvasContext";
 import { WORKFLOW_FACTORY_VIEW } from "./workflowFactoryView";
@@ -224,7 +226,7 @@ export function Preview({
     if (storage !== "dir") return <Status text="colmap4d preview requires a directory" kind="error" />;
     const camsOnly = Boolean(spec.options?.cams_only);
     const render = (url: string) => <Colmap4DPreview key={url}
-      camsOnly={camsOnly}
+      camsOnly={camsOnly} refreshToken={refreshToken}
       baseUrl={colmap4dUrl(url, spec?.member ?? (camsOnly ? "." : "sparse/0"))}
       imagesUrl={colmap4dUrl(url, "images")} />;
     return arrayed
@@ -232,17 +234,16 @@ export function Preview({
       : render(baseUrl);
   }
   if (spec?.viewer === "splatv" && storage === 'file') {
-    return <SplatvPreview url={baseUrl} />;
+    return <SplatvPreview url={baseUrl} refreshToken={refreshToken} />;
   }
   if (spec?.viewer === "ftgsply" && storage === 'file') {
-    return <GaussianScenePreview url={baseUrl} ftgsPly />;
+    return <GaussianScenePreview url={baseUrl} ftgsPly refreshToken={refreshToken} />;
   }
   if (spec?.viewer === "ply-3dgs" && storage === 'file') {
-    return <GaussianScenePreview url={baseUrl} />;
+    return <GaussianScenePreview url={baseUrl} refreshToken={refreshToken} />;
   }
   if (spec?.viewer === "image" && spec.options?.image_type && storage === "file") {
-    const separator = baseUrl.includes("?") ? "&" : "?";
-    return <ImagePreview url={refreshToken ? `${baseUrl}${separator}refresh=${refreshToken}` : baseUrl} />;
+    return <ImagePreview url={baseUrl} refreshToken={refreshToken} />;
   }
   if (spec?.viewer === "image" && spec.options?.image_type && storage === "dir" && arrayed) {
     if (partial) {
@@ -261,7 +262,7 @@ export function Preview({
     spec?.viewer === "colmap-cams" &&
     storage === "dir"
   ) {
-    return <ColmapCamsPreview baseUrl={baseUrl} />;
+    return <ColmapCamsPreview baseUrl={baseUrl} refreshToken={refreshToken} />;
   }
   if (
     spec?.viewer === "colmap-points" &&
@@ -276,12 +277,12 @@ export function Preview({
           dimLabels={dimLabels}
           prefetchElement={prefetchColmapPoints}
           renderScalar={(elementBaseUrl) => (
-            <ColmapPointsPreview baseUrl={elementBaseUrl} />
+            <ColmapPointsPreview baseUrl={elementBaseUrl} refreshToken={refreshToken} />
           )}
         />
       );
     }
-    return <ColmapPointsPreview baseUrl={baseUrl} />;
+    return <ColmapPointsPreview baseUrl={baseUrl} refreshToken={refreshToken} />;
   }
   if (
     spec?.viewer === "colmap-frame" &&
@@ -295,25 +296,26 @@ export function Preview({
           partial={partial}
           dimLabels={dimLabels}
           prefetchElement={prefetchColmapFrame}
+          listMoreElements={listColmapFrames}
           renderScalar={(elementBaseUrl) => (
-            <ColmapFramePreview baseUrl={elementBaseUrl} />
+            <ColmapFramePreview baseUrl={elementBaseUrl} refreshToken={refreshToken} />
           )}
         />
       );
     }
-    return <ColmapFramePreview baseUrl={baseUrl} />;
+    return <ColmapFramePreview baseUrl={baseUrl} refreshToken={refreshToken} />;
   }
   if (
     spec?.viewer === "rig-extrinsics" &&
     storage === "dir"
   ) {
-    return <RigExtrinsicsPreview baseUrl={baseUrl} />;
+    return <RigExtrinsicsPreview baseUrl={baseUrl} refreshToken={refreshToken} />;
   }
   if (
     spec?.viewer === "rig-points4d" &&
     storage === "dir"
   ) {
-    return <RigPoints4dPreview baseUrl={baseUrl} />;
+    return <RigPoints4dPreview baseUrl={baseUrl} refreshToken={refreshToken} />;
   }
   if (
     spec?.viewer === "rig-timeline" &&
@@ -369,19 +371,19 @@ export function Preview({
 
   switch (spec.viewer) {
     case "ftgsply":
-      return <GaussianScenePreview url={url} ftgsPly />;
+      return <GaussianScenePreview url={url} ftgsPly refreshToken={refreshToken} />;
     case "ply-3dgs":
-      return <GaussianScenePreview url={url} />;
+      return <GaussianScenePreview url={url} refreshToken={refreshToken} />;
     case "splatv":
-      return <SplatvPreview url={url} />;
+      return <SplatvPreview url={url} refreshToken={refreshToken} />;
     case "lagsplat":
       return <LagsplatPreview baseUrl={baseUrl} />;
     case "video":
       return <VideoPreview url={url} />;
     case "image":
-      return <ImagePreview url={url} />;
+      return <ImagePreview url={url} refreshToken={refreshToken} />;
     case "text":
-      return <TextPreview url={url} />;
+      return <TextPreview url={url} refreshToken={refreshToken} />;
     case "video-grid":
       if (!handleId) {
         return (
@@ -751,8 +753,36 @@ function VideoPreview({ url }: { url: string }) {
   );
 }
 
-function ImagePreview({ url }: { url: string }) {
+function ImagePreview({ url, refreshToken = 0 }: { url: string; refreshToken?: number }) {
+  const [reloadResult, setReloadResult] = useState<{ url: string } | { error: string }>();
+  useEffect(() => {
+    if (!refreshToken) return;
+    const controller = new AbortController();
+    let objectUrl: string | undefined;
+    setReloadResult(undefined);
+    void (async () => {
+      try {
+        const response = await fetch(mediaVariant(url, "_thumb", "480x320", "at=0&unpadded=true"), { cache: "reload", signal: controller.signal });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const blob = await response.blob();
+        if (controller.signal.aborted) return;
+        objectUrl = URL.createObjectURL(blob);
+        setReloadResult({ url: objectUrl });
+      } catch (error) {
+        if (!controller.signal.aborted) setReloadResult({ error: String(error) });
+      }
+    })();
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [url, refreshToken]);
+
   const [size, setSize] = useState<{ src: string; width: number; height: number }>();
+  if (refreshToken && !reloadResult) return <Status text="重新获取图像…" kind="loading" />;
+  if (reloadResult && "error" in reloadResult) {
+    return <Status text={`刷新图像失败：${reloadResult.error}`} kind="error" />;
+  }
   return (
     <div style={{ ...PREVIEW_SHELL, position: "relative" }}>
       {/* Back only the image pixels; keep the surrounding shell unchanged. */}
@@ -760,7 +790,7 @@ function ImagePreview({ url }: { url: string }) {
         className="hl-image-background"
         key={url}
         source={url}
-        src={mediaVariant(url, "_thumb", "480x320", "at=0&unpadded=true")}
+        src={reloadResult?.url ?? mediaVariant(url, "_thumb", "480x320", "at=0&unpadded=true")}
         onLoad={(event) => {
           const image = event.currentTarget;
           setSize({ src: url, width: image.naturalWidth, height: image.naturalHeight });
@@ -798,7 +828,7 @@ function decodePreviewText(bytes: Uint8Array): string | null {
   }
 }
 
-function TextPreview({ url }: { url: string }) {
+function TextPreview({ url, refreshToken = 0 }: { url: string; refreshToken?: number }) {
   const [state, setState] = useState<
     | { kind: "loading" }
     | { kind: "ok"; body: string; truncated: boolean }
@@ -815,6 +845,7 @@ function TextPreview({ url }: { url: string }) {
       try {
         // Range request to cap the download volume at TEXT_MAX_BYTES.
         const r = await resilientFetch(url, {
+          cache: refreshToken ? "no-store" : undefined,
           headers: { Range: `bytes=0-${TEXT_MAX_BYTES - 1}` },
         });
         if (!r.ok && r.status !== 206) {
@@ -840,7 +871,7 @@ function TextPreview({ url }: { url: string }) {
     return () => {
       cancelled = true;
     };
-  }, [url, reconnectTick, retry.tick]);
+  }, [url, refreshToken, reconnectTick, retry.tick]);
 
   if (state.kind === "loading") return <div style={PREVIEW_SHELL}><Status text="loading…" kind="loading" /></div>;
   if (state.kind === "err")
@@ -904,12 +935,12 @@ interface SplatvHeader {
   cameraCount: number | null;
 }
 
-async function fetchSplatvHeader(url: string): Promise<SplatvHeader> {
+async function fetchSplatvHeader(url: string, reload: boolean): Promise<SplatvHeader> {
   // Fetch just enough for the JSON header. 128 KiB is comfortably over the
   // ~74 KiB we've observed on real STG models; the fallback re-fetches
   // more if the header claims otherwise.
   const HEAD_PROBE = 128 * 1024;
-  const r1 = await resilientFetch(url, { headers: { Range: `bytes=0-${HEAD_PROBE - 1}` } });
+  const r1 = await resilientFetch(url, { cache: reload ? "no-store" : undefined, headers: { Range: `bytes=0-${HEAD_PROBE - 1}` } });
   if (!r1.ok && r1.status !== 206) throw new Error(`HTTP ${r1.status}`);
   let buf = new Uint8Array(await r1.arrayBuffer());
 
@@ -919,7 +950,7 @@ async function fetchSplatvHeader(url: string): Promise<SplatvHeader> {
 
   if (8 + jsonLen > buf.byteLength) {
     // The header is bigger than our probe — re-fetch the exact range.
-    const r2 = await resilientFetch(url, { headers: { Range: `bytes=0-${8 + jsonLen - 1}` } });
+    const r2 = await resilientFetch(url, { cache: reload ? "no-store" : undefined, headers: { Range: `bytes=0-${8 + jsonLen - 1}` } });
     if (!r2.ok && r2.status !== 206) throw new Error(`HTTP ${r2.status}`);
     buf = new Uint8Array(await r2.arrayBuffer());
   }
@@ -982,18 +1013,18 @@ function humanBytes(n: number | null | undefined): string {
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
-function GaussianScenePreview({ url, staticPly = true, ftgsPly = false }: { url: string; staticPly?: boolean; ftgsPly?: boolean }) {
+function GaussianScenePreview({ url, staticPly = true, ftgsPly = false, refreshToken = 0 }: { url: string; staticPly?: boolean; ftgsPly?: boolean; refreshToken?: number }) {
   const { viewer_view, viewer_view_loaded, viewer_view_managed, setViewerDefault } = useCanvasContext();
   return <NodeViewerFrame key={url}
     viewer={{ id: ftgsPly ? 'ftgsply_scene' : 'splatv_scene', title: ftgsPly ? 'FreeTimeGS PLY 4D viewer' : staticPly ? '3D Gaussian PLY' : 'SplaTV 4D viewer', renderer: 'iframe', entry: '', default: true }}
     packName="" packVersion="" assignedNodeId={null} frames={[]} running={false}
-    sceneUrl={`/colmaputil/index.html?embed=${ftgsPly ? 'ftgsply' : 'splatv'}${!ftgsPly && staticPly ? '&format=ply-3dgs' : ''}&src=${encodeURIComponent(url)}`}
+    sceneUrl={`/colmaputil/index.html?embed=${ftgsPly ? 'ftgsply' : 'splatv'}${!ftgsPly && staticPly ? '&format=ply-3dgs' : ''}&src=${encodeURIComponent(url)}${refreshToken ? `&reloadModel=${refreshToken}` : ''}`}
     workflowView={viewer_view} workflowViewLoaded={viewer_view_loaded}
     workflowViewManaged={viewer_view_managed} onWorkflowDefaultChange={setViewerDefault}
   />;
 }
 
-function SplatvPreview({ url }: { url: string }) {
+function SplatvPreview({ url, refreshToken = 0 }: { url: string; refreshToken?: number }) {
   const [state, setState] = useState<
     | { kind: "loading" }
     | { kind: "ok"; header: SplatvHeader }
@@ -1007,7 +1038,7 @@ function SplatvPreview({ url }: { url: string }) {
     setState({ kind: "loading" });
     (async () => {
       try {
-        const header = await fetchSplatvHeader(url);
+        const header = await fetchSplatvHeader(url, refreshToken > 0);
         if (!cancelled) setState({ kind: "ok", header });
       } catch (e) {
         if (!cancelled) setState({ kind: "err", message: (e as Error).message });
@@ -1016,7 +1047,7 @@ function SplatvPreview({ url }: { url: string }) {
     return () => {
       cancelled = true;
     };
-  }, [url, reconnectTick, retry.tick]);
+  }, [url, refreshToken, reconnectTick, retry.tick]);
 
   if (state.kind === "loading") return <div style={PREVIEW_SHELL}><Status text="decoding splatv header…" kind="loading" /></div>;
   if (state.kind === "err")
@@ -1031,7 +1062,7 @@ function SplatvPreview({ url }: { url: string }) {
 
   return (
     <div style={PREVIEW_SHELL}>
-      <GaussianScenePreview url={url} staticPly={false} />
+      <GaussianScenePreview url={url} staticPly={false} refreshToken={refreshToken} />
     </div>
   );
 }
@@ -3335,8 +3366,8 @@ function NestedGroupDetail({
 // at the vendored ColmapUtil build under ``public/colmaputil/``. Data flow:
 //
 //   1. iframe boots, posts ``{type: 'colmap-ready'}`` to parent.
-//   2. parent fetches whichever of ``cameras.txt`` / ``images.txt`` /
-//      ``points3D.txt`` the ``fetchFiles`` prop names from the proxy
+//   2. parent fetches the cameras, images, or points3D model members
+//      named by ``fetchFiles`` in text or binary format from the proxy
 //      base URL (already same-origin via the /proxy mount).
 //   3. parent posts ``{type: 'colmap-load-files', files: [...]}``
 //      substituting an empty-header scaffold for any of the three that
@@ -3457,6 +3488,7 @@ async function fetchFrustumThumbnails(
   names: readonly string[],
   thumbDims: { width: number; height: number },
   signal: AbortSignal,
+  cache?: RequestCache,
 ): Promise<Array<{ name: string; blob: Blob } | null>> {
   const [nodeRoot, imagesSub] = splitProxyBase(imagesBaseUrl);
   const dims = `${thumbDims.width}x${thumbDims.height}`;
@@ -3476,7 +3508,7 @@ async function fetchFrustumThumbnails(
       // doesn't stall for 30 s per missing camera before rendering.
       const r = await resilientFetch(
         url,
-        { signal },
+        { signal, cache },
         { retries: 2, baseDelayMs: 200, maxDelayMs: 800 },
       );
       if (!r.ok) return null;
@@ -3506,16 +3538,14 @@ const COLMAP_EMPTY_POINTS3D =
   "#   POINT3D_ID, X, Y, Z, R, G, B, ERROR, TRACK[] as (IMAGE_ID, POINT2D_IDX)\n" +
   "# Number of points: 0, mean track length: 0\n";
 
-type ColmapFileName = "cameras.txt" | "images.txt" | "points3D.txt";
-
-const COLMAP_EMPTY: Record<ColmapFileName, string> = {
-  "cameras.txt": COLMAP_EMPTY_CAMERAS,
-  "images.txt": COLMAP_EMPTY_IMAGES,
-  "points3D.txt": COLMAP_EMPTY_POINTS3D,
+const COLMAP_EMPTY: Record<ColmapFileStem, string> = {
+  cameras: COLMAP_EMPTY_CAMERAS,
+  images: COLMAP_EMPTY_IMAGES,
+  points3D: COLMAP_EMPTY_POINTS3D,
 };
 
 // ---------------------------------------------------------------------------
-// Content LRU. Full COLMAP payloads (three .txt blobs + optional per-camera
+// Content LRU. Full COLMAP payloads (three model blobs + optional per-camera
 // thumbnails, ready to postMessage) keyed by request tuple. On paginator
 // flips into a prefetched neighbour, Colmap3DPreview hits the map and posts
 // the payload synchronously — zero network, zero re-parse — so the iframe
@@ -3540,12 +3570,12 @@ interface ColmapPayload {
 
 interface ColmapPayloadReq {
   baseUrl: string;
-  fetchFiles: readonly ColmapFileName[];
+  fetchFiles: readonly ColmapFileStem[];
   imagesBaseUrl?: string;
 }
 
 const COLMAP_PAYLOAD_CACHE_CAP = 10;
-const _colmapPayloadCache = new Map<string, Promise<ColmapPayload>>();
+const _colmapPayloadCache = new Map<string, { promise: Promise<ColmapPayload>; refresh?: number }>();
 
 function _payloadKey(req: ColmapPayloadReq): string {
   return `${req.baseUrl}|${req.fetchFiles.join(",")}|${req.imagesBaseUrl ?? ""}`;
@@ -3553,35 +3583,32 @@ function _payloadKey(req: ColmapPayloadReq): string {
 
 async function _fetchColmapPayloadNetwork(
   req: ColmapPayloadReq,
+  cache?: RequestCache,
 ): Promise<ColmapPayload> {
   const dirBase = req.baseUrl.replace(/\/$/, "");
-  const fetchedBlobs = await Promise.all(
-    req.fetchFiles.map(async (name) => {
-      const r = await resilientFetch(`${dirBase}/${name}`);
-      if (!r.ok) throw new Error(`${name}: HTTP ${r.status}`);
-      return [name, await r.blob()] as const;
-    }),
-  );
-  const fetched = new Map(fetchedBlobs);
+  const fetched = new Map(await Promise.all(req.fetchFiles.map(async (stem) => {
+    const optional = stem === "points3D" && req.fetchFiles.includes("images");
+    return [stem, await fetchColmapModelFile(dirBase, stem, optional, cache)] as const;
+  })));
   const files: Array<{ name: string; blob: Blob }> = (
-    ["cameras.txt", "images.txt", "points3D.txt"] as const
-  ).map((name) => ({
-    name,
-    blob:
-      fetched.get(name) ??
-      new Blob([COLMAP_EMPTY[name]], { type: "text/plain" }),
-  }));
+    ["cameras", "images", "points3D"] as const
+  ).map((stem) => fetched.get(stem) ?? {
+    name: `${stem}.txt`,
+    blob: new Blob([COLMAP_EMPTY[stem]], { type: "text/plain" }),
+  });
 
-  const camerasBlob = fetched.get("cameras.txt");
-  const imagesBlob = fetched.get("images.txt");
-  if (req.imagesBaseUrl && camerasBlob && imagesBlob) {
-    const [camsText, imgsText] = await Promise.all([
-      camerasBlob.text(),
-      imagesBlob.text(),
+  const cameras = fetched.get("cameras");
+  const images = fetched.get("images");
+  if (req.imagesBaseUrl && cameras && images) {
+    const [camDims, names] = await Promise.all([
+      cameras.name.endsWith(".bin")
+        ? cameras.blob.arrayBuffer().then(firstBinaryCameraDims)
+        : cameras.blob.text().then(parseColmapFirstCameraDims),
+      images.name.endsWith(".bin")
+        ? images.blob.arrayBuffer().then(binaryImageNames)
+        : images.blob.text().then(parseColmapImageNames),
     ]);
-    const names = parseColmapImageNames(imgsText);
     if (names.length > 0) {
-      const camDims = parseColmapFirstCameraDims(camsText);
       const long = FRUSTUM_THUMB_LONG_EDGE;
       const thumbDims = camDims
         ? camDims.width >= camDims.height
@@ -3598,6 +3625,7 @@ async function _fetchColmapPayloadNetwork(
         names,
         thumbDims,
         neverAbort,
+        cache,
       );
       for (const t of thumbs) if (t) files.push(t);
     }
@@ -3620,22 +3648,24 @@ async function _fetchColmapPayloadNetwork(
 function loadColmapPayload(
   req: ColmapPayloadReq,
   signal?: AbortSignal,
+  refresh?: number,
 ): Promise<ColmapPayload> {
   const key = _payloadKey(req);
-  let p = _colmapPayloadCache.get(key);
-  if (p) {
+  let entry = _colmapPayloadCache.get(key);
+  if (entry && (!refresh || entry.refresh === refresh)) {
     // LRU refresh: re-inserting moves the key to the Map iteration end so
     // eviction targets genuinely-cold entries.
     _colmapPayloadCache.delete(key);
-    _colmapPayloadCache.set(key, p);
+    _colmapPayloadCache.set(key, entry);
   } else {
-    const created = _fetchColmapPayloadNetwork(req).catch((e) => {
+    const created = _fetchColmapPayloadNetwork(req, refresh ? "reload" : undefined).catch((e) => {
       // Drop a poisoned entry so the next paginate attempt refetches.
-      if (_colmapPayloadCache.get(key) === created) _colmapPayloadCache.delete(key);
+      if (_colmapPayloadCache.get(key)?.promise === created) _colmapPayloadCache.delete(key);
       throw e;
     });
-    p = created;
-    _colmapPayloadCache.set(key, p);
+    entry = { promise: created, refresh };
+    _colmapPayloadCache.delete(key);
+    _colmapPayloadCache.set(key, entry);
     while (_colmapPayloadCache.size > COLMAP_PAYLOAD_CACHE_CAP) {
       const oldest = _colmapPayloadCache.keys().next().value as string | undefined;
       if (oldest === undefined || oldest === key) break;
@@ -3643,24 +3673,25 @@ function loadColmapPayload(
     }
   }
   if (signal) {
-    return p.then((v) => {
+    return entry.promise.then((v) => {
       if (signal.aborted) throw new DOMException("aborted", "AbortError");
       return v;
     });
   }
-  return p;
+  return entry.promise;
 }
 
 interface Colmap3DPreviewProps {
   baseUrl: string;
-  // Subset of {cameras.txt, images.txt, points3D.txt} the caller wants
+  refreshToken?: number;
+  // Subset of {cameras, images, points3D} the caller wants
   // fetched from ``baseUrl``. The remainder is substituted with the
   // empty-header scaffold so ColmapUtil's loader still gets all three.
-  fetchFiles: readonly ColmapFileName[];
+  fetchFiles: readonly ColmapFileStem[];
   title: string;
   // Optional ``/proxy/{node}/…/images`` URL. When set (and cameras+images
   // are among ``fetchFiles``) we side-load JPEG thumbnails of every NAME
-  // in images.txt so ColmapUtil's ``makeFolderImageResolver`` picks them
+  // in the image model so ColmapUtil's ``makeFolderImageResolver`` picks them
   // up and textures the frustum image planes. Without it, frustums render
   // as empty wireframes (the wireframe-only mode used by cams/points
   // previews where no per-image raster is available).
@@ -3672,6 +3703,7 @@ function Colmap3DPreview({
   fetchFiles,
   title,
   imagesBaseUrl,
+  refreshToken,
 }: Colmap3DPreviewProps) {
   const {
     trackpadNavigation,
@@ -3681,6 +3713,7 @@ function Colmap3DPreview({
     setViewerDefault,
   } = useCanvasContext();
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const connectViewerBus = useViewerBusFrame(iframeRef);
   const [error, setError] = useState<string | null>(null);
   const reconnectTick = useReconnectTick();
   const retry = useRetryTick();
@@ -3775,6 +3808,7 @@ function Colmap3DPreview({
         const payload = await loadColmapPayload(
           { baseUrl, fetchFiles, imagesBaseUrl },
           ctl.signal,
+          refreshToken,
         );
         if (ctl.signal.aborted) return;
         const target = iframeRef.current?.contentWindow;
@@ -3795,7 +3829,7 @@ function Colmap3DPreview({
       ctl.abort();
       window.clearTimeout(showT);
     };
-  }, [baseUrl, fetchKey, imagesBaseUrl, handshaken, reconnectTick, retry.tick]);
+  }, [baseUrl, fetchKey, imagesBaseUrl, handshaken, refreshToken, reconnectTick, retry.tick]);
 
   // If the iframe's own boot fetch (``/colmaputil/index.html`` +
   // chunks) died during a gateway restart it never posts
@@ -3825,6 +3859,7 @@ function Colmap3DPreview({
     <div ref={interactionRef} className={activated && trackpadNavigation ? "nowheel" : undefined} data-viewer-interaction={activated ? "active" : "inactive"} data-wheel-owner={activated ? "local" : undefined} style={{ position: "relative" }}>
       <iframe
         ref={iframeRef}
+        onLoad={connectViewerBus}
         // ``?embed=1`` hides ColmapUtil's InitiationPage / sidebar /
         // footer, leaving only the 3D visualizer. It also arms the
         // EmbedDataListener which broadcasts ``colmap-ready`` on
@@ -3906,31 +3941,33 @@ function Colmap3DPreview({
   );
 }
 
-const COLMAP_CAMS_FETCH = ["cameras.txt", "images.txt"] as const;
-const COLMAP_POINTS_FETCH = ["points3D.txt"] as const;
-const COLMAP_FRAME_FETCH = ["cameras.txt", "images.txt", "points3D.txt"] as const;
+const COLMAP_CAMS_FETCH = ["cameras", "images"] as const;
+const COLMAP_POINTS_FETCH = ["points3D"] as const;
+const COLMAP_FRAME_FETCH = ["cameras", "images", "points3D"] as const;
 
-function ColmapCamsPreview({ baseUrl }: { baseUrl: string }) {
+function ColmapCamsPreview({ baseUrl, refreshToken }: { baseUrl: string; refreshToken?: number }) {
   return (
     <Colmap3DPreview
       baseUrl={baseUrl}
+      refreshToken={refreshToken}
       fetchFiles={COLMAP_CAMS_FETCH}
       title="colmap-cams viewer"
     />
   );
 }
 
-function ColmapPointsPreview({ baseUrl }: { baseUrl: string }) {
+function ColmapPointsPreview({ baseUrl, refreshToken }: { baseUrl: string; refreshToken?: number }) {
   return (
     <Colmap3DPreview
       baseUrl={baseUrl}
+      refreshToken={refreshToken}
       fetchFiles={COLMAP_POINTS_FETCH}
       title="colmap-points viewer"
     />
   );
 }
 
-function ColmapFramePreview({ baseUrl }: { baseUrl: string }) {
+function ColmapFramePreview({ baseUrl, refreshToken }: { baseUrl: string; refreshToken?: number }) {
   // triangulate @0.3.0 / @0.4.0 store the COLMAP model under sparse/0/
   // inside each frame element directory — adjust the base before the
   // standard triple-fetch. Naming kept as ``ColmapFramePreview`` for
@@ -3945,6 +3982,7 @@ function ColmapFramePreview({ baseUrl }: { baseUrl: string }) {
   return (
     <Colmap3DPreview
       baseUrl={sparseBase}
+      refreshToken={refreshToken}
       fetchFiles={COLMAP_FRAME_FETCH}
       title="colmap frame viewer"
       imagesBaseUrl={imagesBase}
@@ -3960,11 +3998,12 @@ function ColmapFramePreview({ baseUrl }: { baseUrl: string }) {
 // rig-calibration puts its COLMAP model at ``sparse_phase2_txt/`` after
 // the phase-2 bundle_adjuster + model_converter. Adjust the base URL
 // once and hand the standard triple-fetch to Colmap3DPreview.
-function RigExtrinsicsPreview({ baseUrl }: { baseUrl: string }) {
+function RigExtrinsicsPreview({ baseUrl, refreshToken }: { baseUrl: string; refreshToken?: number }) {
   const sparseBase = `${baseUrl.replace(/\/$/, "")}/sparse_phase2_txt`;
   return (
     <Colmap3DPreview
       baseUrl={sparseBase}
+      refreshToken={refreshToken}
       fetchFiles={COLMAP_FRAME_FETCH}
       title="rig-calibration viewer"
     />
@@ -3987,7 +4026,7 @@ interface RigGroupsManifest {
   failed?: number[];
 }
 
-function RigPoints4dPreview({ baseUrl }: { baseUrl: string }) {
+function RigPoints4dPreview({ baseUrl, refreshToken }: { baseUrl: string; refreshToken?: number }) {
   const [state, setState] = useState<
     | { kind: "loading" }
     | { kind: "ok"; groups: RigGroupMeta[] }
@@ -4008,6 +4047,7 @@ function RigPoints4dPreview({ baseUrl }: { baseUrl: string }) {
         const dirBase = baseUrl.replace(/\/$/, "");
         const r = await resilientFetch(`${dirBase}/groups_manifest.json`, {
           signal: ctl.signal,
+          cache: refreshToken ? "reload" : undefined,
         });
         if (!r.ok) throw new Error(`groups_manifest.json: HTTP ${r.status}`);
         const parsed = (await r.json()) as RigGroupsManifest;
@@ -4022,7 +4062,7 @@ function RigPoints4dPreview({ baseUrl }: { baseUrl: string }) {
       }
     })();
     return () => ctl.abort();
-  }, [baseUrl, reconnectTick, retry.tick]);
+  }, [baseUrl, refreshToken, reconnectTick, retry.tick]);
 
   const total = state.kind === "ok" ? state.groups.length : 0;
   const move = useCallback(
@@ -4140,6 +4180,7 @@ function RigPoints4dPreview({ baseUrl }: { baseUrl: string }) {
       </div>
       <Colmap3DPreview
         baseUrl={groupBase}
+        refreshToken={refreshToken}
         fetchFiles={COLMAP_FRAME_FETCH}
         title="rig-points4d viewer"
       />
@@ -4209,12 +4250,26 @@ function RigTimelinePreview({ baseUrl }: { baseUrl: string }) {
 
 // Prefetchers are content-level — they populate the in-memory
 // ``_colmapPayloadCache`` with a full postMessage-ready payload
-// (parsed .txt blobs + thumbnails) so a paginator flip into a
+// (model blobs + thumbnails) so a paginator flip into a
 // prefetched neighbour resolves synchronously without any network or
 // re-parse round-trip. Composed URLs must match exactly what the
 // wrapper components (``ColmapFramePreview`` / ``ColmapPointsPreview``)
 // hand to ``Colmap3DPreview`` — otherwise cache keys diverge and the
 // flip pays a cold-fetch penalty.
+// The handle summary caps directory entries. Discover the rest through
+// the file proxy when a flat COLMAP frame array exceeds that limit.
+async function listColmapFrames(baseUrl: string): Promise<string[]> {
+  const [nodeRoot, base] = splitProxyBase(baseUrl);
+  const query = new URLSearchParams({ base, pattern: "*/sparse/0/cameras.*" });
+  const response = await resilientFetch(`${nodeRoot}/_glob?${query}`);
+  if (!response.ok) return [];
+  const { files } = (await response.json()) as { files: string[] };
+  return files.flatMap((file) => {
+    const match = /^([^/.][^/]*)\/sparse\/0\/cameras\.(?:txt|bin)$/.exec(file);
+    return match ? [match[1]] : [];
+  });
+}
+
 function prefetchColmapFrame(elementUrl: string): void {
   const trimmed = elementUrl.replace(/\/$/, "");
   void loadColmapPayload({
@@ -4293,6 +4348,7 @@ interface ArrayedPaginatorProps {
   // for viewers whose data can't be trivially pre-fetched.  Not called
   // in partial mode (shard URLs may not be stable yet).
   prefetchElement?: (elementUrl: string) => void;
+  listMoreElements?: (baseUrl: string) => Promise<string[]>;
   // Per-dimension labels (outer→inner). Length ≥ 2 promotes the
   // paginator into nested mode: an inner ArrayedPaginator wraps the
   // caller's scalar viewer and pages through the selected outer
@@ -4322,6 +4378,7 @@ function ArrayedPaginator({
   breadcrumb,
   elementsOverride,
   prefetchElement,
+  listMoreElements,
 }: ArrayedPaginatorProps) {
   // Track children *by outer element name* so nested-mode inner
   // paginator receives the correct list per selection. Populated only
@@ -4386,7 +4443,12 @@ function ArrayedPaginator({
         const elementDirs = entries
           .filter((e) => e.is_dir && !e.name.startsWith("."))
           .sort((a, b) => compareNameNumeric(a.name, b.name));
-        const names = elementDirs.map((e) => e.name);
+        let names = elementDirs.map((e) => e.name);
+        if (!nested && listMoreElements && summary.fields.truncated) {
+          const more = await listMoreElements(baseUrl).catch(() => []);
+          if (cancelled) return;
+          names = [...new Set([...names, ...more])].sort(compareNameNumeric);
+        }
         // Depth ≥ 2: precompute inner element lists from the summary's
         // enriched ``children`` (server already drilled one level).
         // Depth 1 leaves innerByElement undefined so nothing changes
@@ -4410,7 +4472,7 @@ function ArrayedPaginator({
     return () => {
       cancelled = true;
     };
-  }, [handleId, partial, elementsOverride, nested, reconnectTick, retry.tick]);
+  }, [handleId, partial, elementsOverride, nested, reconnectTick, retry.tick, listMoreElements, baseUrl]);
 
   const total = state.kind === "ok" ? state.elements.length : 0;
   const move = useCallback(

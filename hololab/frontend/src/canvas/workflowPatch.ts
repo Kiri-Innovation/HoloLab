@@ -28,6 +28,7 @@ const nodeFields = [
   "arrayed_toggle",
   "parallelism",
   "preview_open",
+  "comment",
   "view_type",
   "title",
 ];

@@ -653,6 +653,9 @@ export interface GraphNode {
   // Never affects dispatch — see the cosmetic/structural table in
   // docs/workflow-schema.md.
   preview_open?: string | null;
+  // Cosmetic (observer-only) field. Optional plain-text comment displayed
+  // above the node card; null/empty does not render.
+  comment?: string | null;
   // Server-computed resolved output types keyed by port name. Populated
   // by every graph GET (workflows / snapshots / locate). Read-only —
   // clients that POST a graph back can leave this field on the payload;
@@ -777,6 +780,7 @@ export interface PublicationNote {
 }
 
 export interface SnapshotDetail {
+  snapshot_cosmetics_atomic?: boolean;
   variable_evidence?: {status: string; local_values?: Record<string, unknown>; resolved_values?: Record<string, unknown>; parameter_bindings?: Record<string, Record<string, string>>} | null;
   published_as?: Record<string, PublicationNote[]>;
   code_evidence?: Record<string, {

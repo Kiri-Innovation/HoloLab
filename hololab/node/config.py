@@ -144,7 +144,7 @@ class NodeConfig(BaseModel):
             return None
         return f"http://{_url_host(host)}:{self.file_server_port}"
 
-    # Where packs live. ``pack_dirs`` is the modern list-of-paths form —
+    # Local algorithm and type sources. ``pack_dirs`` is the list-of-paths form —
     # a node scans every entry so a developer can drop custom packs in
     # a separate directory outside the HoloLab repo (ComfyUI custom_nodes
     # style) and register just the path in this list, no vendoring
@@ -160,8 +160,8 @@ class NodeConfig(BaseModel):
     pack_dirs: list[Path] = Field(
         default_factory=list,
         description=(
-            "List of directories the node scans for packs; conflicts "
-            "on ``name@version`` resolve first-wins (later dirs' "
+            "Local paths the node scans for algorithm and type manifests; conflicts "
+            "on algorithm ``name@version`` or type name resolve first-wins (later sources' "
             "duplicates are skipped with a warning). See "
             "docs/writing-a-pack.md. Defaulted from the legacy "
             "``packs_dir`` scalar or from ``node_data_dir()/packs`` "

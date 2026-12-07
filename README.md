@@ -164,13 +164,13 @@ Full details in [`docs/architecture.md`](docs/architecture.md). Pack authoring s
 
 ## Writing an algorithm pack
 
-```bash
-hololab pack init my-algo@0.1.0 --packs-dir ./my-packs
-# edit my-packs/my-algo@0.1.0/manifest.yaml
-hololab pack validate my-packs/my-algo@0.1.0
-```
-
-Every pack is a directory with a `manifest.yaml` declaring inputs, outputs, params, runtime env, and a shell command template. The node never imports your code — it runs your command as a subprocess in the conda env you declare.
+Keep the source in `packs/<name>/` in the algorithm repository. Declare the
+version in `manifest.yaml` and validate from the repository root with
+`hololab pack validate packs/my-algo`. The
+[pack authoring guide](docs/writing-a-pack.md) covers runtime options,
+node discovery and smoke testing. See the
+[pack registry guide](docs/pack-registry.md) for immutable releases and
+exact-version installation.
 
 ## License
 

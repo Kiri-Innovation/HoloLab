@@ -38,6 +38,12 @@ export interface ExpandablePort {
   kind: ExpandKind;
 }
 
+// Reserve values outside the output-port namespace for node-owned viewers.
+// Legacy null keeps the pack's default, while explicit choices round-trip
+// through the same string field as an output drawer selection.
+export const NODE_VIEWER_OPEN = "@node-viewer/open";
+export const NODE_VIEWER_CLOSED = "@node-viewer/closed";
+
 function expandableOutputs(
   pack: CatalogPack,
   previews: Record<string, PreviewTarget> | undefined,
@@ -101,6 +107,9 @@ export function useNodePreviewSelection(data: AlgorithmNodeData, defaultOpen = f
   const hideDefaultOutputPreviews = pack.hide_default_output_previews === true
     || compatHideDefaultOutputPreviews;
   const expandables = hideDefaultOutputPreviews ? [] : expandableOutputs(pack, previews);
+  const collapsibleNodeViewer = hideDefaultOutputPreviews && defaultNodeViewer?.id === "splatv_scene";
+  const nodeViewerVisible = Boolean(defaultNodeViewer)
+    && (defaultOpen || !collapsibleNodeViewer || previewOpen !== NODE_VIEWER_CLOSED);
   const defaultNodeViewerFrames = defaultNodeViewer
     ? nodeViewerFrames?.[defaultNodeViewer.id] ?? []
     : [];
@@ -130,14 +139,14 @@ export function useNodePreviewSelection(data: AlgorithmNodeData, defaultOpen = f
     && (currentPreview.target
       ? !currentPreview.target.deleted
       : Boolean(data.previewShards?.[currentPreview.name]?.length));
-  const packFullscreen = Boolean(defaultNodeViewer) && Boolean(
+  const packFullscreen = nodeViewerVisible && Boolean(
     defaultNodeViewerFrames[defaultNodeViewerFrames.length - 1]?.node_id
       ?? (defaultNodeViewer?.history_output
         ? data.runtime?.node_id ?? previews?.[defaultNodeViewer.history_output]?.node_id
         : null)
       ?? assigned_node_id,
   );
-  return { defaultNodeViewer, defaultNodeViewerFrames, expandables, currentPreview, outputFullscreen, packFullscreen };
+  return { defaultNodeViewer, defaultNodeViewerFrames, expandables, currentPreview, collapsibleNodeViewer, nodeViewerVisible, outputFullscreen, packFullscreen };
 }
 
 export function NodePreviews({ data, selection, fullscreen, fullscreenAvailable = selection.outputFullscreen || selection.packFullscreen, onRun, inspector = false }: {
@@ -435,7 +444,7 @@ export function NodePreviews({ data, selection, fullscreen, fullscreenAvailable 
           })()}
         </div>
       )}
-      {defaultNodeViewer && (
+      {defaultNodeViewer && selection.nodeViewerVisible && (
         <div
           className="nodrag"
           data-preview-information={selection.packFullscreen ? undefined : ""}

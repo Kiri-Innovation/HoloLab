@@ -54,7 +54,8 @@ const detached = { read: () => empty, subscribe: () => () => {} };
 
 export function useParallelPreview(surface: RefObject<HTMLDivElement>) {
   const [selection, setSelection] = useState<Selection>();
-  const state = useSyncExternalStore(selection?.subscribe ?? detached.subscribe, selection?.read ?? detached.read);
+  const read = selection?.read ?? detached.read;
+  const state = useSyncExternalStore(selection?.subscribe ?? detached.subscribe, read, read);
   return { selection, setSelection, state, index: surface.current ? state.selected.indexOf(surface.current) : -1 };
 }
 

@@ -233,6 +233,35 @@ def compatible(
     return False
 
 
+def mapped_union_matches(
+    source: TypeExpr, aggregate: ArrayType, tag_match: Callable, *, require_axis_label_match: bool
+) -> list[int]:
+    """Match exactly one lifted invocation against a concrete aggregate."""
+    assert isinstance(aggregate.element, UnionType)
+
+    def depth_and_leaf(value: TypeExpr):
+        depth = 0
+        while isinstance(value, ArrayType):
+            depth += 1
+            value = value.element
+        return depth, value
+
+    rank, leaf = depth_and_leaf(source)
+    if not isinstance(leaf, ObjectType) or not leaf.tags or "any" in leaf.tags:
+        return []
+    return [
+        i
+        for i, invocation in enumerate(aggregate.element.variants)
+        if rank == 1 + depth_and_leaf(invocation)[0]
+        and compatible(
+            source,
+            wrap_array(invocation, aggregate.axis.label),
+            tag_match,
+            require_axis_label_match=require_axis_label_match,
+        )
+    ]
+
+
 def render_type(type_: TypeExpr) -> str:
     if isinstance(type_, UnknownType):
         return "?"

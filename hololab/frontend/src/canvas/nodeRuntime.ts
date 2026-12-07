@@ -213,10 +213,15 @@ export function aggregateJobsToRuntime(
     // *something* rather than sinking the min to Infinity. ``updated_ts``
     // = latest update; running=>tick-from-now, terminal=>last completion.
     let earliestStart = Infinity;
+    let executionStart = Infinity;
     let latestUpdate = 0;
     for (const j of scoped) {
       const s = j.started_ts ?? j.created_ts;
       if (s < earliestStart) earliestStart = s;
+      if ((parent.expected_shards == null || j.parent_job_id === parent.job_id)
+          && j.started_ts != null && Number.isFinite(j.started_ts) && j.started_ts > 0) {
+        executionStart = Math.min(executionStart, j.started_ts);
+      }
       if (j.updated_ts > latestUpdate) latestUpdate = j.updated_ts;
     }
     out[gnid] = {
@@ -235,6 +240,7 @@ export function aggregateJobsToRuntime(
       snapshot_id: (parent as SnapshotJob & { snapshot_id?: string }).snapshot_id ?? null,
       historical_only: (parent as SnapshotJob & { historical_only?: boolean }).historical_only,
       started_ts: isFinite(earliestStart) ? earliestStart : null,
+      execution_started_ts: Number.isFinite(executionStart) ? executionStart : null,
       updated_ts: latestUpdate > 0 ? latestUpdate : null,
     };
   }

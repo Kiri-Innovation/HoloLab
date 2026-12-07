@@ -74,7 +74,7 @@ def test_display_resolution_reports_legacy_invalid_parameter_without_relaxing_su
         {
             "node_id": "a",
             "kind": "invalid_parameters",
-            "message": "参数不合法：parameter 'count': must be >= 1, got 0",
+            "message": "参数不合法：parameter 'count': must be >= 1, got 0",  # noqa: RUF001
         }
     ]
 
@@ -96,6 +96,26 @@ def test_context_revision_accepts_json_capable_manifest_values():
     }
 
     assert context_revision(g, packs) == context_revision(g, deepcopy(packs))
+
+
+@pytest.mark.parametrize(
+    ("field", "before", "after"),
+    [
+        ("status", "satisfied", "missing"),
+        ("issues", [], [{"item": "numpy"}]),
+        ("environment_fingerprint", "old", "new"),
+        ("packages", {"numpy": "1.26.4"}, {"numpy": "2.3.0"}),
+        ("prefix", "/env/old", "/env/new"),
+        ("hardware", {"driver_cuda": "13.2"}, {"driver_cuda": "12.8"}),
+    ],
+)
+def test_preparation_revision_tracks_environment_facts(field, before, after):
+    graph, catalog = fixture()
+    report = {field: before}
+    catalog[0]["environment_by_node"] = {"node": report}
+    revision = context_revision(graph, catalog)
+    report[field] = after
+    assert context_revision(graph, catalog) != revision
 
 
 def test_manifest_requirements_export_url_fields_as_json_primitives():
@@ -147,13 +167,14 @@ def test_numeric_parameter_omission_uses_default():
     assert resolve_recipe(g, packs).nodes[0].params["frames_fps"] == 30
 
 
-
 def test_preparation_revision_ignores_file_and_api_node_order():
     from hololab.gateway.workflows import GraphEdge
 
     graph, catalog = fixture()
     graph.nodes.append(graph.nodes[0].model_copy(update={"id": "b"}))
-    graph.edges = [GraphEdge(id="edge", source="a", sourceHandle="out", target="b", targetHandle="in")]
+    graph.edges = [
+        GraphEdge(id="edge", source="a", sourceHandle="out", target="b", targetHandle="in")
+    ]
     before = context_revision(graph, catalog)
     graph.nodes.reverse()
     assert context_revision(graph, catalog) == before

@@ -78,7 +78,6 @@ import {
   getHandle,
   invalidateTypeMetadata,
   getHandleFacts,
-  invalidateHandleCache,
   getMetricsHistory,
   getPackCatalog,
   getRecentJobs,
@@ -112,6 +111,8 @@ import {
 } from "./canvas/AlgorithmNode";
 import type { LiveViewerFrame } from "./canvas/NodeViewerFrame";
 import { ViewNode, type ViewNodeData } from "./canvas/ViewNode";
+import { NodeCommentField, normalizeNodeComment } from "./canvas/NodeCommentBanner";
+import { canvasDocumentTitle, DEFAULT_DOCUMENT_TITLE } from "./documentTitle";
 import {
   algorithmDataForNode,
   algorithmNodeData,
@@ -121,6 +122,7 @@ import { Artifacts } from "./Artifacts";
 import Library from "./library/Library";
 import { Gallery } from "./Gallery";
 import { netBus, useReconnectTick } from "./net";
+import { ViewerBusScope } from "./canvas/ViewerBus";
 import { CanvasContext } from "./canvas/CanvasContext";
 import { packDisplayNames } from "./packs/packDisplayName";
 import { aggregateJobsToRuntime } from "./canvas/nodeRuntime";
@@ -129,7 +131,7 @@ import { NodeCreationMenu } from "./canvas/NodeCreationMenu";
 import { NodeContextMenu, type NodeMenuPosition } from "./canvas/NodeContextMenu";
 import { requestStopNode } from "./canvas/NodeRunControl";
 import { AlgorithmReplacementDialog } from "./canvas/AlgorithmReplacementDialog";
-import { samePorts, replacementBaselineFromGraph, replacementCandidates, replacementCandidatesFromConnections, replaceAlgorithm } from "./canvas/algorithmReplacement";
+import { samePorts, replacementBaselineFromGraph, replacementCandidates, replacementCandidatesFromConnections, replacementDisconnects, reconcileReplacementInputs, replaceAlgorithm } from "./canvas/algorithmReplacement";
 import { duplicateInputs, duplicateNode, hydrateDraftEdge, serializeDraftEdge } from "./canvas/nodeDuplicate";
 import { newId } from "./newId";
 import "./canvas/nodeContextMenu.css";
@@ -362,6 +364,12 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (route.kind !== "canvas") {
+      document.title = DEFAULT_DOCUMENT_TITLE;
+    }
+  }, [route.kind]);
+
   if (route.kind === "gallery") {
     return (
       <Gallery onOpen={navigateToCanvas} onOpenArtifacts={navigateToArtifacts} onOpenLibrary={() => pushPath("/library")} onOpenPacks={() => pushPath("/packs")} />
@@ -466,6 +474,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   const previewGenerationByNodeRef = useRef<Record<string, string>>({});
   const previewWorkByKeyRef = useRef<Record<string, string>>({});
   // Incrementing one entry remounts only that node's output preview(s).
+  const previewRefreshSequence = useRef(0);
   const [previewRefreshByGraphNode, setPreviewRefreshByGraphNode] = useState<Record<string, number>>({});
   const [nodeViewerFramesByGraphNode, setNodeViewerFramesByGraphNode] = useState<
     Record<string, Record<string, LiveViewerFrame[]>>
@@ -952,6 +961,12 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   const [conflictSummary, setConflictSummary] = useState<string>();
   const [workflowFileError, setWorkflowFileError] = useState<string>("");
   const [workflowName, setWorkflowName] = useState<string>("untitled");
+  useEffect(() => {
+    document.title = canvasDocumentTitle(workflowName, workflowId !== null);
+  }, [workflowName, workflowId]);
+  useEffect(() => () => {
+    document.title = DEFAULT_DOCUMENT_TITLE;
+  }, []);
   // The past run (if any) the user has opened on the canvas via the
   // Runs panel. When non-null the middle column swaps from the editable
   // draft ReactFlow to a read-only SnapshotCanvas and a "read-only" banner
@@ -2031,6 +2046,24 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     ? {...rawReplacementData,replacementBaseline:activeEvidence.pack,replacementMode:'strict' as const}
     : rawReplacementData;
 
+  const replacementRestricted = replacementData?.assembly || replacementData?.pack.name.startsWith("@builtin/");
+  const connectionInferred = replacementData?.replacementMode === 'connections';
+  const approvedReplacements = replacementNode && replacementData?.replacementBaseline && !replacementRestricted
+    ? connectionInferred && lastHydratedWireRef.current
+      ? replacementCandidatesFromConnections(replacementNode.id, lastHydratedWireRef.current, catalog)
+      : replacementCandidates(replacementData.replacementBaseline, catalog)
+    : [];
+  const planReplacement = (pack: CatalogPack) => {
+    if (!replacementNode || !replacementData || replacementRestricted || !catalog.includes(pack)) return null;
+    const sameId = canonicalPackageName(pack.name) === canonicalPackageName(replacementData.pack.name);
+    if (!(sameId && pack.manifest_hash) && !approvedReplacements.includes(pack)) return null;
+    const source = {...replacementNode, data: replacementData};
+    const candidate = replaceAlgorithm(source, pack, connectionInferred);
+    if (candidate === source) return null;
+    const disconnects = sameId ? replacementDisconnects(candidate, connectionContext, viewIds) : [];
+    return {candidate, disconnects};
+  };
+
   const duplicateNodeAtOffset = useCallback((source: Node<Record<string, unknown>>) => {
     setFitInitialGraph(false);
     const copied = duplicateNode(source, newId());
@@ -2051,24 +2084,26 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     // Include handles from the current resolved preview map and the selected
     // generation. The latter matters while a running job has announced an
     // output before normal hydration has populated the map.
-    const handles = new Map<string, { portName: string; snapshotId: string | null }>();
-    for (const [portName, target] of Object.entries(previewsByGraphNode[graphNodeId] ?? {})) {
-      handles.set(target.handle_id, { portName, snapshotId: target.snapshot_id ?? null });
+    const displayed = previewsByGraphNode[graphNodeId] ?? {};
+    const handles = new Map(Object.entries(displayed).map(([port, target]) =>
+      [port, { id: target.handle_id, snapshot: target.snapshot_id ?? null }]));
+    const currentJob = canvasJobs.find(job => job.graph_node_id === graphNodeId && !job.parent_job_id);
+    for (const [port, id] of Object.entries(currentJob?.output_handles ?? {})) {
+      handles.set(port, { id, snapshot: currentJob?.snapshot_id ?? null });
     }
-    for (const job of canvasJobs) {
-      if (job.graph_node_id !== graphNodeId) continue;
-      for (const [portName, handleId] of Object.entries(job.output_handles ?? {})) {
-        handles.set(handleId, { portName, snapshotId: job.snapshot_id ?? null });
-      }
-    }
-    await Promise.all([...handles].map(async ([handleId, source]) => {
-      invalidateHandleCache(handleId);
-      const info = await getHandle(handleId, true);
-      setPreviewsByGraphNode((previous) => {
-        const ports = { ...(previous[graphNodeId] ?? {}) };
-        ports[source.portName] = {
-          snapshot_id: source.snapshotId,
-          port_name: source.portName,
+    const refreshed = await Promise.all([...handles].map(async ([port, source]) => ({
+      port,
+      snapshot: source.snapshot,
+      info: await getHandle(source.id, true),
+    })));
+    setPreviewsByGraphNode(previous => {
+      const ports = { ...(previous[graphNodeId] ?? {}) };
+      for (const { port, snapshot, info } of refreshed) {
+        // A running job can publish a newer output while the refresh is fetching metadata.
+        if (ports[port] && ports[port].handle_id !== displayed[port]?.handle_id && ports[port].handle_id !== info.handle_id) continue;
+        ports[port] = {
+          snapshot_id: snapshot,
+          port_name: port,
           handle_id: info.handle_id,
           node_id: info.node_id,
           proxy_url: info.proxy_url,
@@ -2080,15 +2115,13 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
           dim_labels: info.dim_labels ?? null,
           dim_sizes: info.dim_sizes ?? null,
         };
-        return { ...previous, [graphNodeId]: ports };
-      });
-    }));
+      }
+      return { ...previous, [graphNodeId]: ports };
+    });
     // NodeViewerFrame reacts to this by immediately fetching index.json and
     // doing one extra live_globs scan; its regular one-second poll remains.
-    setPreviewRefreshByGraphNode((previous) => ({
-      ...previous,
-      [graphNodeId]: (previous[graphNodeId] ?? 0) + 1,
-    }));
+    const refresh = ++previewRefreshSequence.current;
+    setPreviewRefreshByGraphNode(previous => ({ ...previous, [graphNodeId]: refresh }));
   }, [canvasJobs, previewsByGraphNode]);
 
   // --- selection → NodeInspector ---------------------------------------
@@ -2376,30 +2409,42 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     (patch: Partial<GraphNodeModel>) => {
       if (!selectedNode) return;
       setNodes((ns) =>
-        ns.map((n) =>
-          n.id === selectedNode.id
-            ? {
-                ...n,
-                data: {
-                  ...n.data,
-                  ...(patch.device !== undefined ? {device: patch.device} : {}),
-                  assigned_node_id:
-                    patch.device !== undefined ? null : patch.assigned_node_id !== undefined
-                      ? patch.assigned_node_id
-                      : n.data.assigned_node_id,
-                  ...(patch.param_bindings ? {param_bindings: patch.param_bindings} : {}),
-                  ...(patch.port_values ? {port_values: patch.port_values} : {}),
-                  ...(patch.params ? { params: mergeParameterPatch((n.data as AlgorithmNodeData).pack, (n.data as AlgorithmNodeData).params ?? {}, patch.params) } : {}),
-                  ...(patch.arrayed_toggle !== undefined
-                    ? { arrayed_toggle: patch.arrayed_toggle }
-                    : {}),
-                  ...(patch.parallelism !== undefined
-                    ? { parallelism: patch.parallelism }
-                    : {}),
-                },
-              }
-            : n,
-        ),
+        ns.map((n) => {
+          if (n.id !== selectedNode.id) return n;
+          if ((n.data as ViewNodeData).kind === "view") {
+            return {
+              ...n,
+              data: {
+                ...n.data,
+                ...(patch.title !== undefined ? { title: patch.title } : {}),
+                ...(patch.comment !== undefined ? { comment: patch.comment } : {}),
+              },
+            };
+          }
+          return {
+            ...n,
+            data: {
+              ...n.data,
+              ...(patch.device !== undefined ? {device: patch.device} : {}),
+              assigned_node_id:
+                patch.device !== undefined ? null : patch.assigned_node_id !== undefined
+                  ? patch.assigned_node_id
+                  : n.data.assigned_node_id,
+              ...(patch.param_bindings ? {param_bindings: patch.param_bindings} : {}),
+              ...(patch.port_values ? {port_values: patch.port_values} : {}),
+              ...(patch.params ? { params: mergeParameterPatch((n.data as AlgorithmNodeData).pack, (n.data as AlgorithmNodeData).params ?? {}, patch.params) } : {}),
+              ...(patch.arrayed_toggle !== undefined
+                ? { arrayed_toggle: patch.arrayed_toggle }
+                : {}),
+              ...(patch.parallelism !== undefined
+                ? { parallelism: patch.parallelism }
+                : {}),
+              ...(patch.comment !== undefined
+                ? { comment: patch.comment }
+                : {}),
+            },
+          };
+        }),
       );
     },
     [selectedNode, setNodes],
@@ -2430,6 +2475,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             kind: "view" as const,
             view_type: "artifact-preview" as const,
             title: d.title ?? "视图",
+            comment: normalizeNodeComment(d.comment),
             position: { x: n.position.x, y: n.position.y },
           };
         }
@@ -2444,6 +2490,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
           algorithm_name: d.pack.name,
           algorithm_version: d.pack.version,
           ...(d.interface_snapshot ? {interface_snapshot:d.interface_snapshot} : {}),
+          ...(d.code_identity === null ? {code_identity:null} : {}),
           position: { x: n.position.x, y: n.position.y },
           local_params: d.local_params ?? [],
           param_bindings: d.param_bindings ?? {},
@@ -2458,6 +2505,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
           // refresh + cross-device browsing (the whole point of the
           // "not localStorage" decision).
           preview_open: previewOpenByGraphNode[n.id] ?? null,
+          comment: normalizeNodeComment(d.comment),
         };
       }),
       edges: edges.map(serializeDraftEdge),
@@ -2515,7 +2563,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
               type: "view",
               position: gn.position,
               dragHandle: ".hl-view-drag-handle",
-              data: { kind: "view", title: gn.title ?? "视图" },
+              data: { kind: "view", title: gn.title ?? "视图", comment: gn.comment ?? null },
             } as Node<any>;
           }
           const found = latestCatalogByKey.current.get(`${gn.algorithm_name}@${gn.algorithm_version}`);
@@ -2554,6 +2602,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
               previews: previewsByGraphNode[gn.id],
               nodeViewerFrames: nodeViewerFramesByGraphNode[gn.id],
               previewOpen: previewOpenByGraphNode[gn.id] ?? null,
+              comment: gn.comment ?? null,
             },
           };
           return node;
@@ -3106,7 +3155,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       {workflowFileError && <div role="alert">{workflowFileError}</div>}
       {autosave.error && <div role="alert">{autosave.error}</div>}
       {workflowMissing && <WorkflowFileRecovery id={workflowId ?? initialWorkflowId} mismatch={(workflowFileError + autosave.error).includes("id does not match")} onOpen={id => { setWorkflowMissing(false); void onLoad(id); }} onClose={() => setWorkflowMissing(false)} />}
-      <AnalysisProfiler><CanvasContext.Provider value={resolvedCanvasContext}>
+      <AnalysisProfiler><CanvasContext.Provider value={resolvedCanvasContext}><ViewerBusScope key={viewingSnapshot?.snapshot_id ?? workflowId ?? "unsaved"}>
         {viewingSnapshot ? (
           <>
             <SnapshotBanner
@@ -3178,7 +3227,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
           </ReactFlow>
           </CapabilityContext.Provider>
         )}
-      </CanvasContext.Provider></AnalysisProfiler>
+      </ViewerBusScope></CanvasContext.Provider></AnalysisProfiler>
       {creationAnchor && !viewingSnapshot && (
         <NodeCreationMenu key={`${creationAnchor.x},${creationAnchor.y}`} catalog={catalog} anchor={creationAnchor}
           onClose={closeCreationMenu} onCreate={choice => {
@@ -3203,26 +3252,39 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
               showToast({ tone: "error", message: error instanceof Error ? error.message : String(error) });
             });
           } : undefined}
-          onRefreshVisualizations={contextMenuAlgorithm ? () => refreshNodeVisualizations(contextMenuNode.id) : undefined}
+          onRefreshVisualizations={contextMenuAlgorithm ? async () => {
+            try {
+              await refreshNodeVisualizations(contextMenuNode.id);
+            } catch (error) {
+              showToast({ tone: "error", message: `刷新结果可视化失败：${error instanceof Error ? error.message : String(error)}` });
+            }
+          } : undefined}
           canRefreshVisualizations={contextMenuHasResultVisualization}
           packHref={contextMenuAlgorithm ? `/packs?view=local&section=category&pack=${encodeURIComponent(`${contextMenuAlgorithm.pack.name}@${contextMenuAlgorithm.pack.version}`)}` : undefined}
         />
       )}
       {replacementNode && replacementData && !viewingSnapshot && <AlgorithmReplacementDialog
         current={replacementData.pack}
-        catalog={replacementData.assembly || replacementData.pack.name.startsWith("@builtin/") ? [] : catalog}
-        basis={activeEvidence?.pack ? "依据此节点已核对的完整接口声明；未修改画布。" : replacementData.replacementBasis}
+        catalog={replacementRestricted ? [] : catalog}
+        basis={activeEvidence?.pack ? "依据此节点已核对的完整接口声明；未修改画布。" : replacementData.replacementBaseline ? replacementData.replacementBasis : undefined}
         notice={replacementData.pack.name === 'k4d/ftgspp-init' && replacementData.pack.version === '0.1.7' ? '0.1.8 的空 eval_cameras 表示不留评估相机；接口兼容不代表参数语义完全相同。' : undefined}
-        candidates={replacementData.replacementBaseline && !replacementData.assembly && !replacementData.pack.name.startsWith("@builtin/") ? replacementData.replacementMode === 'connections' && lastHydratedWireRef.current ? replacementCandidatesFromConnections(replacementNode.id, lastHydratedWireRef.current, catalog) : replacementCandidates(replacementData.replacementBaseline, catalog) : []}
-        unavailableReason={!replacementData.replacementBaseline
-          ? activeEvidence?.pending ? "正在核对本节点已运行历史的完整接口声明…" : activeEvidence?.reason ?? "图中未保存足以验证完整输入输出声明，不能安全替换。"
-          : replacementData.assembly
-            ? "组合节点不能替换为算法。"
-            : replacementData.pack.name.startsWith("@builtin/")
-              ? "内置节点不能替换为算法。"
-              : undefined}
+        candidates={approvedReplacements}
+        unavailableReason={replacementData.assembly ? "组合节点不能替换为算法。"
+          : replacementRestricted ? "内置节点不能替换为算法。"
+          : !replacementData.replacementBaseline
+            ? activeEvidence?.pending ? "正在核对历史接口声明…" : activeEvidence?.reason ?? "缺少可验证的历史接口声明。"
+            : undefined}
+        getDisconnects={pack => planReplacement(pack)?.disconnects ?? null}
         onClose={() => setReplacementNodeId(null)} onSelect={pack => {
-          setNodes(current => current.map(node => node.id === replacementNodeId ? replaceAlgorithm(activeEvidence?.pack ? {...node,data:{...node.data,replacementBaseline:activeEvidence.pack}} : node, pack, replacementData.replacementMode === 'connections') : node));
+          const plan = planReplacement(pack);
+          if (!plan) return;
+          const removed = new Set(plan.disconnects.map(edge => edge.id));
+          const wired = connectionContext.edges.filter(edge => edge.target === plan.candidate.id && !removed.has(edge.id))
+            .map(edge => edge.targetHandle);
+          const candidate = reconcileReplacementInputs(plan.candidate, wired);
+          // React batches these updates in this event, so autosave sees one graph edit.
+          setNodes(current => current.map(node => node.id === candidate.id ? candidate : node));
+          if (removed.size) setEdges(current => current.filter(edge => !removed.has(edge.id)));
           setReplacementNodeId(null);
         }} />}
       {snapshotError && (
@@ -3373,12 +3435,70 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       job={snapshotSelectedJob}
       frozenParams={viewingSnapshot.graph.nodes.find(n => n.id === snapshotSelectedGraphNodeId)?.params}
       frozenPortValues={viewingSnapshot.graph.nodes.find(n => n.id === snapshotSelectedGraphNodeId)?.port_values}
+      frozenComment={viewingSnapshot.graph.nodes.find(n => n.id === snapshotSelectedGraphNodeId)?.comment ?? null}
       onRerunFromHere={onRerunFromHere}
       preview={snapshotPreviewData?.snapshotId === viewingSnapshot.snapshot_id && snapshotPreviewData.nodeId === snapshotSelectedGraphNodeId ?
         <CanvasContext.Provider value={resolvedCanvasContext}>
           <InspectorPreview key={`${snapshotPreviewData.snapshotId}:${snapshotPreviewData.nodeId}`} data={snapshotPreviewData.data} onShowRun={showPreviewRun} />
         </CanvasContext.Provider> : null}
     />
+  ) : selectedNode && (selectedNode.data as ViewNodeData).kind === "view" ? (
+    <div
+      className="hl-node-inspector"
+      style={{
+        padding: "14px",
+        height: "auto",
+        fontSize: "var(--fs-sm)",
+        color: "var(--text-body)",
+        display: "flex",
+        flexDirection: "column",
+        boxSizing: "border-box",
+        overflow: "visible",
+        minHeight: "100%",
+      }}
+    >
+      <section className="hl-inspector-summary" aria-label="Node overview">
+        <div
+          className="hl-inspector-heading"
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            marginBottom: 12,
+            gap: 12,
+          }}
+        >
+          <div style={{ minWidth: 0, display: "flex", alignItems: "baseline", gap: 8 }}>
+            <div
+              style={{
+                fontSize: "var(--fs-lg)",
+                fontWeight: 600,
+                lineHeight: 1.2,
+                color: "var(--text)",
+              }}
+            >
+              {(() => {
+                const t = ((selectedNode.data as ViewNodeData).title ?? "").trim();
+                return !t || t === "视图" || t === "视图贴纸" ? "visualize" : t;
+              })()}
+            </div>
+            <div
+              style={{
+                fontFamily: "var(--font-mono)",
+                fontSize: "var(--fs-xs)",
+                color: "var(--text-muted)",
+              }}
+            >
+              view
+            </div>
+          </div>
+        </div>
+      </section>
+      <NodeCommentField
+        value={(selectedNode.data as ViewNodeData).comment ?? ""}
+        onChange={(comment) => onInspectorChange({ comment })}
+      />
+    </div>
   ) : !selectedNode || !selectedAlgorithmData ? (
     <p className="hl-dock-empty">Select a node or connection to inspect it.</p>
   ) : (
@@ -3433,6 +3553,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
                   ).parallelism ?? 1,
                 ),
               ),
+              comment: selectedAlgorithmData.comment ?? null,
             }
           : null
       }

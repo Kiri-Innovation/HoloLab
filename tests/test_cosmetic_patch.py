@@ -17,9 +17,13 @@ without having to bake the allowlist into the schema layer.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 
 from hololab.gateway.app import create_app
 from hololab.gateway.workflows import GraphEdge, GraphNode, WorkflowGraph
@@ -59,9 +63,7 @@ def _seed_workflow(client: TestClient, workflow_id: str) -> None:
     client.portal.call(_seed)
 
 
-def _seed_workflow_with_snapshot(
-    client: TestClient, workflow_id: str
-) -> str:
+def _seed_workflow_with_snapshot(client: TestClient, workflow_id: str) -> str:
     async def _seed() -> str:
         await client.app.state.workflows.save_draft(
             workflow_id=workflow_id,
@@ -182,9 +184,7 @@ def test_workflow_cosmetic_patch_null_preview_open_clears_it(
         assert r.status_code == 200
 
         r = client.get(f"/api/workflows/{wid}")
-        n1 = next(
-            n for n in r.json()["graph"]["nodes"] if n["id"] == "n1"
-        )
+        n1 = next(n for n in r.json()["graph"]["nodes"] if n["id"] == "n1")
         assert n1["preview_open"] is None
 
 
@@ -194,8 +194,7 @@ def test_workflow_cosmetic_patch_404_unknown_workflow(
     app = create_app(db_path=tmp_path / "w404.sqlite")
     with TestClient(app) as client:
         r = client.patch(
-            "/api/workflows/99999999-9999-9999-9999-999999999999"
-            "/graph-nodes/n1/cosmetic",
+            "/api/workflows/99999999-9999-9999-9999-999999999999/graph-nodes/n1/cosmetic",
             json={"preview_open": "out"},
         )
         assert r.status_code == 404
@@ -238,17 +237,53 @@ def test_snapshot_cosmetic_patch_updates_frozen_graph(tmp_path: Path) -> None:
         assert r.json()["applied"] == {"preview_open": "out"}
 
         r = client.get(f"/api/snapshots/{snap_id}")
-        n1 = next(
-            n for n in r.json()["graph"]["nodes"] if n["id"] == "n1"
-        )
+        n1 = next(n for n in r.json()["graph"]["nodes"] if n["id"] == "n1")
         assert n1["preview_open"] == "out"
 
         # Draft did NOT change — snapshot edits do not back-propagate.
         r = client.get(f"/api/workflows/{wid}")
-        n1_draft = next(
-            n for n in r.json()["graph"]["nodes"] if n["id"] == "n1"
-        )
+        n1_draft = next(n for n in r.json()["graph"]["nodes"] if n["id"] == "n1")
         assert n1_draft.get("preview_open") is None
+
+
+def test_concurrent_snapshot_cosmetics_preserve_other_nodes_and_continue(tmp_path: Path) -> None:
+    async def check() -> None:
+        app = create_app(db_path=tmp_path / "snap-cosmetics.sqlite")
+        async with app.router.lifespan_context(app):
+            store = app.state.workflows
+            graph = _sample_graph()
+            draft = await store.save_draft(workflow_id=None, name="cosmetics", graph=graph)
+            snap = await store.create_snapshot(workflow_id=draft.workflow_id, graph=graph)
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                route = f"/api/snapshots/{snap.snapshot_id}"
+                expected = {"n1": "@node-viewer/closed", "n2": "@node-viewer/open"}
+                responses = await asyncio.gather(
+                    *(
+                        client.patch(
+                            f"{route}/graph-nodes/{nid}/cosmetic", json={"preview_open": value}
+                        )
+                        for nid, value in expected.items()
+                    )
+                )
+                assert all(response.is_success for response in responses)
+                document = (await client.get(route)).json()
+                assert document["snapshot_cosmetics_atomic"] is True
+                assert {
+                    node["id"]: node["preview_open"] for node in document["graph"]["nodes"]
+                } == expected
+
+            current = await store.get_snapshot(snap.snapshot_id)
+            assert current is not None
+            assert current.graph.nodes[0].params == graph.nodes[0].params
+            assert current.graph.edges == graph.edges
+            with pytest.raises(HTTPException) as stale:
+                await store.extend_snapshot(snap, snap.graph, protected=set())
+            assert stale.value.status_code == 409
+            await store.extend_snapshot(current, current.graph, protected=set())
+
+    asyncio.run(check())
 
 
 def test_snapshot_cosmetic_patch_rejects_structural(tmp_path: Path) -> None:
@@ -271,8 +306,7 @@ def test_snapshot_cosmetic_patch_404_unknown_snapshot(tmp_path: Path) -> None:
     app = create_app(db_path=tmp_path / "s404.sqlite")
     with TestClient(app) as client:
         r = client.patch(
-            "/api/snapshots/99999999-9999-9999-9999-999999999999"
-            "/graph-nodes/n1/cosmetic",
+            "/api/snapshots/99999999-9999-9999-9999-999999999999/graph-nodes/n1/cosmetic",
             json={"preview_open": "out"},
         )
         assert r.status_code == 404
@@ -315,3 +349,87 @@ def test_workflow_cosmetic_patch_rejects_flops_executor_id(
         )
         assert r.status_code == 400
         assert "cosmetic" in r.json()["detail"]
+
+
+def test_workflow_cosmetic_patch_comment_set_mirror_and_clear(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "wccomment.sqlite")
+    with TestClient(app) as client:
+        wid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        snap_id = _seed_workflow_with_snapshot(client, wid)
+
+        # Set multi-line plain-text comment; mirrors to latest snapshot.
+        r = client.patch(
+            f"/api/workflows/{wid}/graph-nodes/n1/cosmetic",
+            json={"comment": "第一行说明\n第二行补充"},
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["applied"] == {"comment": "第一行说明\n第二行补充"}
+        assert body["mirrored_to"] == snap_id
+
+        draft_node = next(
+            n
+            for n in client.get(f"/api/workflows/{wid}").json()["graph"]["nodes"]
+            if n["id"] == "n1"
+        )
+        snap_node = next(
+            n
+            for n in client.get(f"/api/snapshots/{snap_id}").json()["graph"]["nodes"]
+            if n["id"] == "n1"
+        )
+        assert draft_node["comment"] == "第一行说明\n第二行补充"
+        assert snap_node["comment"] == "第一行说明\n第二行补充"
+
+        # Clear via whitespace-only string normalizes to null and removes key.
+        r = client.patch(
+            f"/api/workflows/{wid}/graph-nodes/n1/cosmetic",
+            json={"comment": "   \n  "},
+        )
+        assert r.status_code == 200, r.text
+        assert r.json()["applied"] == {"comment": None}
+
+        draft_node = next(
+            n
+            for n in client.get(f"/api/workflows/{wid}").json()["graph"]["nodes"]
+            if n["id"] == "n1"
+        )
+        snap_node = next(
+            n
+            for n in client.get(f"/api/snapshots/{snap_id}").json()["graph"]["nodes"]
+            if n["id"] == "n1"
+        )
+        assert draft_node.get("comment") is None
+        assert snap_node.get("comment") is None
+
+        # Non-string comment rejected.
+        bad = client.patch(
+            f"/api/workflows/{wid}/graph-nodes/n1/cosmetic",
+            json={"comment": 123},
+        )
+        assert bad.status_code == 400
+
+
+def test_snapshot_cosmetic_patch_comment_is_isolated(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "sccomment.sqlite")
+    with TestClient(app) as client:
+        wid = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+        snap_id = _seed_workflow_with_snapshot(client, wid)
+
+        r = client.patch(
+            f"/api/snapshots/{snap_id}/graph-nodes/n1/cosmetic",
+            json={"comment": "仅快照备注"},
+        )
+        assert r.status_code == 200, r.text
+
+        snap_node = next(
+            n
+            for n in client.get(f"/api/snapshots/{snap_id}").json()["graph"]["nodes"]
+            if n["id"] == "n1"
+        )
+        draft_node = next(
+            n
+            for n in client.get(f"/api/workflows/{wid}").json()["graph"]["nodes"]
+            if n["id"] == "n1"
+        )
+        assert snap_node["comment"] == "仅快照备注"
+        assert draft_node.get("comment") is None

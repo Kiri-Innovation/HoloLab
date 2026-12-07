@@ -32,7 +32,8 @@ import { CanvasControls } from "./CanvasControls";
 // drawer — each viewer component renders its own load-failed state.
 
 import { CanvasToastAnchor } from "../ui/Toast";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { NODE_VIEWER_CLOSED, NODE_VIEWER_OPEN } from "./NodePreviews";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
   MiniMap,
@@ -100,7 +101,7 @@ export function SnapshotCanvas({
   // currently-open draft's labels.
   const snapshotCanvasContext = useMemo(() => ({
     ...canvasContext,
-    packDisplayName: packDisplayNames(snapshot.graph.nodes.map(node => node.algorithm_name)),
+    packDisplayName: packDisplayNames(snapshot.graph.nodes.flatMap(node => node.algorithm_name ? [node.algorithm_name] : [])),
   }), [canvasContext, snapshot.graph.nodes]);
   // Index the catalog by (name, version) so pack lookup for each snapshot
   // node is O(1). If the pack has been uninstalled since the run we still
@@ -144,22 +145,26 @@ export function SnapshotCanvas({
   const [previewOpenByGraphNode, setPreviewOpenByGraphNode] = useState<
     Record<string, string | null>
   >({});
+  const previewSave = useRef(Promise.resolve());
 
   useEffect(() => {
-    // Reset & re-resolve whenever the user opens a different snapshot.
     // Preview-drawer state comes from each snapshot's own frozen
     // ``graph.nodes[i].preview_open`` — historical snapshots keep the
     // drawer state that was set when they were taken (or updated
     // later via ``PATCH /api/snapshots/{sid}/graph-nodes/{gnid}/
     // cosmetic``), which matches the cosmetic-is-per-snapshot half of
     // the field classification (see docs/workflow-schema.md).
-    setPreviewsByGraphNode({});
     const initialOpen: Record<string, string | null> = {};
     for (const gn of snapshot.graph.nodes) {
       const raw = (gn as { preview_open?: string | null }).preview_open;
       if (raw) initialOpen[gn.id] = raw;
     }
     setPreviewOpenByGraphNode(initialOpen);
+  }, [snapshot.snapshot_id, snapshot.graph.nodes]);
+
+  useEffect(() => {
+    // Job and catalog refreshes only change the available preview targets.
+    setPreviewsByGraphNode({});
     // Seed the edge-chip summary cache from the backend's inline
     // ``latest_run.output_handles`` payload so the first paint of
     // every chip carries the right ``image[cam:21]`` counts without a
@@ -256,11 +261,23 @@ export function SnapshotCanvas({
   const togglePreview = useCallback(
     (graphNodeId: string, portName: string | null) => {
       setPreviewOpenByGraphNode((prev) => ({ ...prev, [graphNodeId]: portName }));
-      void patchSnapshotGraphNodeCosmetic(snapshot.snapshot_id, graphNodeId, {
-        preview_open: portName,
-      }).catch((err) => console.warn("snapshot preview_open patch failed", err));
+      // Older gateways replace a stale copy of the entire snapshot graph
+      // when cosmetic writes overlap. Keep the node viewer interactive there.
+      if (!snapshot.snapshot_cosmetics_atomic &&
+          (portName === NODE_VIEWER_CLOSED || portName === NODE_VIEWER_OPEN)) {
+        return;
+      }
+      // Send in click order so a slower request cannot restore an older
+      // choice. The endpoint reads and writes the snapshot's entire graph.
+      previewSave.current = previewSave.current
+        .then(async () => {
+          await patchSnapshotGraphNodeCosmetic(snapshot.snapshot_id, graphNodeId, {
+            preview_open: portName,
+          });
+        })
+        .catch((err) => console.warn("snapshot preview_open patch failed", err));
     },
-    [snapshot.snapshot_id],
+    [snapshot.snapshot_id, snapshot.snapshot_cosmetics_atomic],
   );
 
   // Build the xyflow nodes/edges from the frozen graph. Runtime badge
@@ -277,7 +294,7 @@ export function SnapshotCanvas({
           position: gn.position,
           dragHandle: ".hl-view-drag-handle",
           selected: gn.id === selectedGraphNodeId,
-          data: { kind: "view", title: gn.title ?? "视图", target } as ViewNodeData,
+          data: { kind: "view", title: gn.title ?? "视图", comment: gn.comment ?? null, target } as ViewNodeData,
         };
       }
       const declaration =
@@ -304,6 +321,7 @@ export function SnapshotCanvas({
           runtime,
           previews: previewsByGraphNode[gn.id],
           previewOpen: previewOpenByGraphNode[gn.id] ?? null,
+          comment: gn.comment ?? null,
           onPreviewToggle: (portName: string | null) =>
             togglePreview(gn.id, portName),
           // Snapshot view is read-only — "run this node" from a frozen

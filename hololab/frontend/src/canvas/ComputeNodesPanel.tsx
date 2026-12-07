@@ -272,13 +272,10 @@ function NodeSettingsDrawer({
             <LegacyRootsEditor value={packDirs} onChange={setPackDirs} />
             <PackDirCounts pack_dirs={packDirs} packs={node.packs} />
             <Hint>
-              Each entry is either a <b>directory</b> (scanned for{" "}
-              <code>manifest.yaml</code> — either at the top level or one
-              level down, index.html-style) or a specific{" "}
-              <b><code>.yaml</code> file</b> when you want multiple
-              algorithm manifests in the same folder. First entry is the
-              primary; duplicate <code>name@version</code> across sources
-              is first-wins. See <code>docs/writing-a-pack.md</code>.
+              Directories are scanned for algorithm and type manifests up to three
+              directory levels deep. You can also point to a specific YAML manifest.
+              Earlier sources win for duplicate algorithm versions and type names.
+              See <code>docs/writing-a-pack.md</code>.
             </Hint>
 
             <FieldLabel>Install dir</FieldLabel>

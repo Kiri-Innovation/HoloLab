@@ -110,6 +110,17 @@ type is needed, `packs/types/<type>/manifest.yaml` with its codec. The existing
 `packs/<name>/` layout remains suitable for a single Pack and for current
 projects. Keep the repository's established layout when it already works.
 
+Keep each Pack directory name free of version numbers—declare `name` and
+`version` in `manifest.yaml` instead. Iterate by editing that original Pack
+directory in place rather than copying it into a new folder, and never keep
+old-version backup folders in source. Old versions are not retained by default;
+when a version plays an important role on a canvas and needs to stay
+recoverable, publish it to the community registry before advancing the source.
+Because a published version is immutable and cannot be overwritten, bump
+`version` in `manifest.yaml` in place for subsequent iterations (see
+[publishing](pack-to-release.md#finalize-and-publish-a-community-version) and
+[writing a Pack](../../docs/writing-a-pack.md#writing-a-hololab-pack)).
+
 On the current scanner, register the actual checkout as an absolute Pack source
 in the compute node's **Pack sources** setting (`pack_dirs`). The nested
 layout fits the three-level scan from that root. A manifest stops descent,
