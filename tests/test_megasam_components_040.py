@@ -34,10 +34,15 @@ class MegaComponents(unittest.TestCase):
     def test_video_selection_exposure_and_native_boundary(self):
         """Real ffmpeg decode, controlled CPU tracker fixture (not inference evidence)."""
         import hashlib
+        import shlex
         import subprocess
         import sys
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); video=root/'input.mp4'
+            tracker = root / "tracker-python"
+            # The pack resolves executable symlinks, so preserve the active venv via a launcher.
+            tracker.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+            tracker.chmod(0o755)
             subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i',
                 'testsrc2=size=8x8:rate=4:duration=1','-c:v','libx264','-pix_fmt','yuv420p',str(video)],check=True,timeout=30)
             repo=root/'mega'; repo.mkdir(); (repo/'sentinel').write_text('original')
@@ -60,7 +65,7 @@ np.savez(w/'megasam_run/original_resolution.npz',depths=np.ones((len(frames),hei
                 dict(decoded_index=0,mid_exposure_ns=101),dict(decoded_index=2,mid_exposure_ns=908)])))
             outputs={k:str(root/k) for k in ('cams','points','images')}
             mega.main(dict(inputs={'frames':str(video)},outputs={'4d_'+k:v for k,v in outputs.items()},scratch=str(root/'scratch'),params=dict(
-                megasam_repo=str(repo),sharp_repo=str(sharp),tracker_python=sys.executable,skip=2,max_frames=2,
+                megasam_repo=str(repo),sharp_repo=str(sharp),tracker_python=str(tracker),skip=2,max_frames=2,
                 exposure_metadata_path=str(exposure))))
             self.assertEqual(read_times_bin(Path(outputs['cams'])/'times.bin'),{1:101,2:908})
             self.assertFalse((repo/'native-marker').exists())
@@ -72,7 +77,7 @@ np.savez(w/'megasam_run/original_resolution.npz',depths=np.ones((len(frames),hei
             frame_outputs={k:str(root/('array-'+k)) for k in outputs}
             mega.main(dict(inputs={'frames':str(frames)},outputs={'4d_'+k:v for k,v in frame_outputs.items()},
                 scratch=str(root/'array-scratch'),params=dict(megasam_repo=str(repo),sharp_repo=str(sharp),
-                tracker_python=sys.executable,skip=2,max_frames=2,frames_fps=25)))
+                tracker_python=str(tracker),skip=2,max_frames=2,frames_fps=25)))
             self.assertEqual(read_times_bin(Path(frame_outputs['cams'])/'times.bin'),{1:0,2:80000000})
             # Both full adapter branches must compose into a strict complete model.
             from .test_colmap4d_components_020 import merge
