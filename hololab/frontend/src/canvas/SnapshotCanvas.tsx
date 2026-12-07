@@ -33,6 +33,12 @@ import { CanvasControls } from "./CanvasControls";
 
 import { CanvasToastAnchor } from "../ui/Toast";
 import { NODE_VIEWER_CLOSED, NODE_VIEWER_OPEN } from "./NodePreviews";
+import {
+  computePreviewNodeOrder,
+  previewWorkPriority,
+  setActiveHandlePriorities,
+  sortPreviewWork,
+} from "./previewLoadOrder";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
@@ -97,12 +103,34 @@ export function SnapshotCanvas({
   onEdgeSelectionChange,
 }: SnapshotCanvasProps) {
   const canvasContext = useCanvasContext();
+  const [previewOpenByGraphNode, setPreviewOpenByGraphNode] = useState<
+    Record<string, string | null>
+  >({});
+  const previewNodeOrder = useMemo(
+    () =>
+      computePreviewNodeOrder(
+        snapshot.graph.nodes.map((gn) => ({
+          id: gn.id,
+          kind: isViewGraphNode(gn) ? "view" : "algorithm",
+          position: gn.position,
+          previewOpen: Boolean(
+            previewOpenByGraphNode[gn.id] ??
+              (gn as { preview_open?: string | null }).preview_open,
+          ),
+        })),
+        snapshot.graph.edges,
+      ),
+    [snapshot.graph.nodes, snapshot.graph.edges, previewOpenByGraphNode],
+  );
+  const previewNodeOrderRef = useRef(previewNodeOrder);
+  previewNodeOrderRef.current = previewNodeOrder;
   // A snapshot has its own graph, so its collision set must not inherit the
   // currently-open draft's labels.
   const snapshotCanvasContext = useMemo(() => ({
     ...canvasContext,
     packDisplayName: packDisplayNames(snapshot.graph.nodes.flatMap(node => node.algorithm_name ? [node.algorithm_name] : [])),
-  }), [canvasContext, snapshot.graph.nodes]);
+    previewLoadRankByNodeId: previewNodeOrder.rankByNodeId,
+  }), [canvasContext, snapshot.graph.nodes, previewNodeOrder]);
   // Index the catalog by (name, version) so pack lookup for each snapshot
   // node is O(1). If the pack has been uninstalled since the run we still
   // render the node — just with a stub pack (empty ports) and the real
@@ -142,9 +170,6 @@ export function SnapshotCanvas({
     Record<string, Record<string, PreviewTarget>>
   >({});
   const [minimapOpen, setMinimapOpen] = useState(false);
-  const [previewOpenByGraphNode, setPreviewOpenByGraphNode] = useState<
-    Record<string, string | null>
-  >({});
   const previewSave = useRef(Promise.resolve());
 
   useEffect(() => {
@@ -204,28 +229,42 @@ export function SnapshotCanvas({
 
     if (work.length === 0) return;
 
-    void Promise.all(
-      work.map(async (w) => {
+    const order = previewNodeOrderRef.current;
+    const orderedWork = sortPreviewWork(work, order);
+    setActiveHandlePriorities(
+      orderedWork.map((w) => [w.handleId, previewWorkPriority(w, order)]),
+    );
+
+    void Promise.allSettled(
+      orderedWork.map(async (w) => {
         try {
-          const info = await getHandle(w.handleId);
-          return {
-            ok: true as const,
-            w,
-            target: {
-              snapshot_id: snapshot.snapshot_id,
-              port_name: w.portName,
-              handle_id: info.handle_id,
-              node_id: info.node_id,
-              proxy_url: info.proxy_url,
-              storage: info.storage as "dir" | "file",
-              absolute_path: info.absolute_path,
-              deleted: info.deleted_ts !== null,
-              tags: info.tags,
-              preview: info.preview ?? null,
-              dim_labels: info.dim_labels ?? null,
-              dim_sizes: info.dim_sizes ?? null,
-            },
+          const info = await getHandle(
+            w.handleId,
+            false,
+            previewWorkPriority(w, order),
+          );
+          if (cancelled) return;
+          const target: PreviewTarget = {
+            snapshot_id: snapshot.snapshot_id,
+            port_name: w.portName,
+            handle_id: info.handle_id,
+            node_id: info.node_id,
+            proxy_url: info.proxy_url,
+            storage: info.storage as "dir" | "file",
+            absolute_path: info.absolute_path,
+            deleted: info.deleted_ts !== null,
+            tags: info.tags,
+            preview: info.preview ?? null,
+            dim_labels: info.dim_labels ?? null,
+            dim_sizes: info.dim_sizes ?? null,
           };
+          setPreviewsByGraphNode((prev) => ({
+            ...prev,
+            [w.graphNodeId]: {
+              ...(prev[w.graphNodeId] ?? {}),
+              [w.portName]: target,
+            },
+          }));
         } catch (err) {
           // Handle GC'd, node offline, permissions — either way the port
           // just won't get an expand caret. Log for diagnostics and move
@@ -235,18 +274,9 @@ export function SnapshotCanvas({
             { handleId: w.handleId, graphNodeId: w.graphNodeId, port: w.portName },
             err,
           );
-          return { ok: false as const, w };
         }
       }),
-    ).then((results) => {
-      if (cancelled) return;
-      const next: Record<string, Record<string, PreviewTarget>> = {};
-      for (const r of results) {
-        if (!r.ok) continue;
-        (next[r.w.graphNodeId] ??= {})[r.w.portName] = r.target;
-      }
-      setPreviewsByGraphNode(next);
-    });
+    );
 
     return () => {
       cancelled = true;

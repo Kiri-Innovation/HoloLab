@@ -9,6 +9,7 @@ import { InlinePortCard, activeInlineValue } from "./CanvasInlineValues";
 import { inputValueProblems } from "./inlineValues";
 import { PinnedParameters } from "./PinnedParameters";
 import { NODE_VIEWER_CLOSED, NODE_VIEWER_OPEN, NodePreviews, useNodePreviewSelection } from "./NodePreviews";
+import { PreviewLoadPriorityContext } from "./previewLoadOrder";
 import { PortHandle } from "./PortHandle";
 // Custom xyflow node for one algorithm-pack instance.
 //
@@ -434,7 +435,9 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
     packDisplayName,
     hydrating,
     upstreamBlockerByNode,
+    previewLoadRankByNodeId,
   } = useCanvasContext();
+  const previewLoadPriority = previewLoadRankByNodeId?.get(id);
   const arrayedOn = Boolean(arrayed_toggle && pack.arrayable);
   const inputEntries = Object.entries(pack.inputs);
   const outputEntries = Object.entries(pack.outputs);
@@ -809,17 +812,19 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
       {inputProblem && firstArtifactTarget && <div data-hl-historical-preview="" style={{padding: "6px 12px", fontSize: "var(--fs-xs)", color: "var(--text-muted)", overflowWrap: "anywhere"}}>
         历史运行产物 · 不代表当前配置可运行
       </div>}
-      {isComposition && expanded ? <>
-        <ComposeVideoEditor id={id} readOnly={readOnly} />
-        <details className="nodrag" onToggle={e=>setShowCompositionOutput(e.currentTarget.open)} style={{padding:8,fontSize:"var(--fs-xs)"}}><summary>上次运行产物</summary>
-          {showCompositionOutput && <NodePreviews data={data as AlgorithmNodeData} selection={previewSelection} fullscreen={fullscreen} onRun={runBlockReason ? undefined : () => dispatchRunNode(id)} />}
-        </details>
-      </> : isCrop && expanded ? <>
-        <ImageCropEditor id={id} readOnly={readOnly} />
-        <details className="nodrag" onToggle={e=>setShowCropOutput(e.currentTarget.open)} style={{padding:8,fontSize:"var(--fs-xs)"}}><summary>上次运行产物</summary>
-          <NodePreviews data={data as AlgorithmNodeData} selection={previewSelection} fullscreen={fullscreen} fullscreenAvailable={showFullscreen} onRun={runBlockReason ? undefined : () => dispatchRunNode(id)} />
-        </details>
-      </> : <NodePreviews data={data as AlgorithmNodeData} selection={previewSelection} fullscreen={fullscreen} onRun={runBlockReason ? undefined : () => dispatchRunNode(id)} />}
+      <PreviewLoadPriorityContext.Provider value={previewLoadPriority}>
+        {isComposition && expanded ? <>
+          <ComposeVideoEditor id={id} readOnly={readOnly} />
+          <details className="nodrag" onToggle={e=>setShowCompositionOutput(e.currentTarget.open)} style={{padding:8,fontSize:"var(--fs-xs)"}}><summary>上次运行产物</summary>
+            {showCompositionOutput && <NodePreviews data={data as AlgorithmNodeData} selection={previewSelection} fullscreen={fullscreen} onRun={runBlockReason ? undefined : () => dispatchRunNode(id)} />}
+          </details>
+        </> : isCrop && expanded ? <>
+          <ImageCropEditor id={id} readOnly={readOnly} />
+          <details className="nodrag" onToggle={e=>setShowCropOutput(e.currentTarget.open)} style={{padding:8,fontSize:"var(--fs-xs)"}}><summary>上次运行产物</summary>
+            <NodePreviews data={data as AlgorithmNodeData} selection={previewSelection} fullscreen={fullscreen} fullscreenAvailable={showFullscreen} onRun={runBlockReason ? undefined : () => dispatchRunNode(id)} />
+          </details>
+        </> : <NodePreviews data={data as AlgorithmNodeData} selection={previewSelection} fullscreen={fullscreen} onRun={runBlockReason ? undefined : () => dispatchRunNode(id)} />}
+      </PreviewLoadPriorityContext.Provider>
     </div>
   );
 

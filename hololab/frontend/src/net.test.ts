@@ -15,6 +15,7 @@ import {
   computeBackoffMs,
   netBus,
   pLimit,
+  pLimitPriority,
   resilientFetch,
 } from "./net";
 
@@ -240,5 +241,60 @@ describe("pLimit — bounded concurrency", () => {
     expect(settled[1].status).toBe("rejected");
     expect(settled[2].status).toBe("fulfilled");
     expect(settled[3].status).toBe("fulfilled");
+  });
+});
+
+describe("pLimitPriority — priority-ordered bounded concurrency", () => {
+  it("dequeues lower priority numbers first with FIFO tie-breaking", async () => {
+    const started: string[] = [];
+    const gates: Array<() => void> = [];
+    const limiter = pLimitPriority(1, (label: string) => {
+      started.push(label);
+      return new Promise<string>((resolve) => {
+        gates.push(() => resolve(label));
+      });
+    });
+
+    const p0 = limiter.withPriority(10, "in-flight");
+    const p1 = limiter.withPriority(5, "mid-1");
+    const p2 = limiter.withPriority(1, "leaf-a");
+    const p3 = limiter.withPriority(1, "leaf-b");
+    const p4 = limiter.withPriority(9, "root");
+
+    expect(started).toEqual(["in-flight"]);
+    while (gates.length > 0) {
+      gates.shift()!();
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    await Promise.all([p0, p1, p2, p3, p4]);
+    expect(started).toEqual(["in-flight", "leaf-a", "leaf-b", "mid-1", "root"]);
+  });
+
+  it("reprioritizes queued tasks dynamically without cancelling in-flight tasks", async () => {
+    const started: string[] = [];
+    const gates: Array<() => void> = [];
+    const limiter = pLimitPriority(1, (id: string) => {
+      started.push(id);
+      return new Promise<string>((resolve) => {
+        gates.push(() => resolve(id));
+      });
+    });
+
+    const p0 = limiter.withPriority(1, "running");
+    const p1 = limiter.withPriority(2, "a");
+    const p2 = limiter.withPriority(10, "b");
+    const p3 = limiter.withPriority(20, "c");
+
+    // Promote "c" ahead of "a" and "b" while "running" is still in flight.
+    limiter.reprioritize((id) => (id === "c" ? 0 : id === "b" ? 5 : 15));
+
+    while (gates.length > 0) {
+      gates.shift()!();
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    await Promise.all([p0, p1, p2, p3]);
+    expect(started).toEqual(["running", "c", "b", "a"]);
   });
 });

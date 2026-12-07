@@ -264,36 +264,96 @@ export function pLimit<Args extends unknown[], R>(
   concurrency: number,
   fn: (...args: Args) => Promise<R>,
 ): (...args: Args) => Promise<R> {
+  const limited = pLimitPriority(concurrency, fn);
+  return (...args: Args) => limited(...args);
+}
+
+export interface PriorityLimiter<Args extends unknown[], R> {
+  (...args: Args): Promise<R>;
+  /** Enqueue with an explicit numeric priority (lower runs first; FIFO ties). */
+  withPriority(priority: number, ...args: Args): Promise<R>;
+  /** Re-score queued (not yet started) tasks after a dynamic priority change. */
+  reprioritize(getPriority: (...args: Args) => number): void;
+}
+
+/** Priority-aware bounded-concurrency wrapper. Tasks with smaller numeric
+ *  ``priority`` dequeue before larger values; equal priorities preserve FIFO
+ *  submission order. Already in-flight tasks are never cancelled or duplicated. */
+export function pLimitPriority<Args extends unknown[], R>(
+  concurrency: number,
+  fn: (...args: Args) => Promise<R>,
+): PriorityLimiter<Args, R> {
   let inFlight = 0;
-  const queue: Array<() => void> = [];
+  let seqCounter = 0;
+  const queue: Array<{
+    seq: number;
+    priority: number;
+    args: Args;
+    run: () => void;
+  }> = [];
+
+  const popBest = () => {
+    if (queue.length === 0) return undefined;
+    let bestIdx = 0;
+    for (let i = 1; i < queue.length; i += 1) {
+      const cand = queue[i];
+      const best = queue[bestIdx];
+      if (
+        cand.priority < best.priority ||
+        (cand.priority === best.priority && cand.seq < best.seq)
+      ) {
+        bestIdx = i;
+      }
+    }
+    return queue.splice(bestIdx, 1)[0];
+  };
 
   const drain = () => {
     while (inFlight < concurrency && queue.length > 0) {
-      const run = queue.shift();
-      run?.();
+      const next = popBest();
+      next?.run();
     }
   };
 
-  return (...args: Args) =>
+  const enqueue = (priority: number, args: Args): Promise<R> =>
     new Promise<R>((resolve, reject) => {
-      const run = () => {
-        inFlight += 1;
-        fn(...args).then(
-          (v) => {
-            inFlight -= 1;
-            drain();
-            resolve(v);
-          },
-          (e) => {
-            inFlight -= 1;
-            drain();
-            reject(e);
-          },
-        );
+      const entry = {
+        seq: seqCounter++,
+        priority: Number.isFinite(priority) ? priority : Number.MAX_SAFE_INTEGER,
+        args,
+        run: () => {
+          inFlight += 1;
+          fn(...args).then(
+            (v) => {
+              inFlight -= 1;
+              drain();
+              resolve(v);
+            },
+            (e) => {
+              inFlight -= 1;
+              drain();
+              reject(e);
+            },
+          );
+        },
       };
-      queue.push(run);
+      queue.push(entry);
       drain();
     });
+
+  const callable = ((...args: Args) => enqueue(0, args)) as PriorityLimiter<
+    Args,
+    R
+  >;
+  callable.withPriority = (priority: number, ...args: Args) =>
+    enqueue(priority, args);
+  callable.reprioritize = (getPriority: (...args: Args) => number) => {
+    for (const entry of queue) {
+      const next = getPriority(...entry.args);
+      entry.priority = Number.isFinite(next) ? next : Number.MAX_SAFE_INTEGER;
+    }
+  };
+  return callable;
 }
 
 // ---------------------------------------------------------------------------

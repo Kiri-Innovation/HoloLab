@@ -124,6 +124,12 @@ import { Gallery } from "./Gallery";
 import { netBus, useReconnectTick } from "./net";
 import { ViewerBusScope } from "./canvas/ViewerBus";
 import { CanvasContext } from "./canvas/CanvasContext";
+import {
+  computePreviewNodeOrder,
+  previewWorkPriority,
+  setActiveHandlePriorities,
+  sortPreviewWork,
+} from "./canvas/previewLoadOrder";
 import { packDisplayNames } from "./packs/packDisplayName";
 import { aggregateJobsToRuntime } from "./canvas/nodeRuntime";
 import { MobileShell, useIsMobilePortrait } from "./canvas/MobileShell";
@@ -1403,6 +1409,50 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     catch { /* Keep the mode usable for this visit when storage is disabled. */ }
   }, [trackpadNavigation]);
 
+  // Downstream-to-upstream preview load order derived from the current
+  // workflow DAG. Consumed via ref during handle hydration so cosmetic node
+  // drags never re-fetch already-loaded handles, while live graph edits still
+  // reprioritize any still-queued handle/summary fetches dynamically.
+  const previewNodeOrder = useMemo(() => {
+    const sourceNodes = nodes.length > 0
+      ? nodes.map((n) => ({
+        id: n.id,
+        kind: (n.data as ViewNodeData).kind === "view" ? "view" : "algorithm",
+        position: n.position,
+        previewOpen: Boolean(previewOpenByGraphNode[n.id]),
+      }))
+      : (lastHydratedWireRef.current?.nodes ?? []).map((gn) => ({
+        id: gn.id,
+        kind: isViewGraphNode(gn) ? "view" : "algorithm",
+        position: gn.position,
+        previewOpen: Boolean(previewOpenByGraphNode[gn.id] ?? gn.preview_open),
+      }));
+    const sourceEdges = nodes.length > 0
+      ? edges
+      : (lastHydratedWireRef.current?.edges ?? []);
+    return computePreviewNodeOrder(sourceNodes, sourceEdges);
+  }, [nodes, edges, previewOpenByGraphNode]);
+  const previewNodeOrderRef = useRef(previewNodeOrder);
+  previewNodeOrderRef.current = previewNodeOrder;
+
+  useEffect(() => {
+    if (viewingSnapshot) return;
+    const entries: Array<[string, number]> = [];
+    for (const job of canvasJobs) {
+      const gnid = job.graph_node_id;
+      if (!gnid) continue;
+      const isShard = job.parent_job_id != null && job.shard_element_id != null;
+      const priority = previewWorkPriority(
+        { graphNodeId: gnid, elementId: isShard ? (job.shard_element_id ?? undefined) : undefined },
+        previewNodeOrder,
+      );
+      for (const handleId of Object.values(job.output_handles ?? {})) {
+        entries.push([handleId, priority]);
+      }
+    }
+    setActiveHandlePriorities(entries);
+  }, [viewingSnapshot, canvasJobs, previewNodeOrder]);
+
   const canvasContextValue = useMemo(
     () => ({
       workflow_id: workflowId,
@@ -1423,8 +1473,9 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       viewer_view_loaded: viewerViewLoaded,
       viewer_view_managed: viewerViewManaged,
       setViewerDefault: setWorkflowViewerDefault,
+      previewLoadRankByNodeId: previewNodeOrder.rankByNodeId,
     }),
-    [workflowId, workflowName, computeNodesById, workflowDevices.state?.bindings, packDisplayName, hydrating, trackpadNavigation, viewingSnapshot?.snapshot_id, latestSnapshotId, upstreamBlockerByNode, pinnedParams, variables, updateParameterBinding, updateNodeParams, updateInlineValue, inspectInput, viewerView, viewerViewLoaded, viewerViewManaged, setWorkflowViewerDefault],
+    [workflowId, workflowName, computeNodesById, workflowDevices.state?.bindings, packDisplayName, hydrating, trackpadNavigation, viewingSnapshot?.snapshot_id, latestSnapshotId, upstreamBlockerByNode, pinnedParams, variables, updateParameterBinding, updateNodeParams, updateInlineValue, inspectInput, viewerView, viewerViewLoaded, viewerViewManaged, setWorkflowViewerDefault, previewNodeOrder],
   );
 
   // Push job runtime + resolved previews + previewOpen into each node's
@@ -2812,12 +2863,22 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             });
           }
         }
-        const allPreviewWork = [...perGraphPreviewWork, ...perShardPreviewWork];
+        const order = previewNodeOrderRef.current;
+        const allPreviewWork = sortPreviewWork(
+          [...perGraphPreviewWork, ...perShardPreviewWork],
+          order,
+        );
         if (allPreviewWork.length === 0) {
           previewWorkByKeyRef.current = {};
           setHydrating(false);
           return;
         }
+        setActiveHandlePriorities(
+          allPreviewWork.map((item) => [
+            item.handleId,
+            previewWorkPriority(item, order),
+          ]),
+        );
         const nextWorkByKey: Record<string, string> = {};
         const newWork = allPreviewWork.filter(item => {
           const key = `${item.graphNodeId}\u0000${item.portName}\u0000${"elementId" in item ? item.elementId : ""}`;
@@ -2898,7 +2959,11 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         }
         await Promise.allSettled(allPreviewWork.map(async (item) => {
           try {
-            const info = await getHandle(item.handleId);
+            const info = await getHandle(
+              item.handleId,
+              false,
+              previewWorkPriority(item, order),
+            );
             if (cancelled) return;
             if ("elementId" in item) {
               setPreviewShardsByGraphNode(prev => {

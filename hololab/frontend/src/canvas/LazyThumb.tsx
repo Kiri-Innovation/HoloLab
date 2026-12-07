@@ -32,7 +32,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, ImgHTMLAttributes } from "react";
-import { pLimit } from "../net";
+import { pLimitPriority } from "../net";
+import { usePreviewLoadPriority } from "./previewLoadOrder";
 
 /**
  * Global default: how strict the "actually visible" heuristic is.
@@ -65,7 +66,7 @@ const RETRY_ICON = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'
 // and separate from the browser's HTTP/1.1 connection ceiling. Raising this
 // would make an already saturated tunnel worse; retries below are jittered by
 // their independent visibility timing instead.
-const loadThumbnail = pLimit(THUMBNAIL_CONCURRENCY, (src: string) => new Promise<boolean>((resolve) => {
+const loadThumbnail = pLimitPriority(THUMBNAIL_CONCURRENCY, (src: string) => new Promise<boolean>((resolve) => {
   const image = new Image();
   image.onload = () => resolve(true);
   image.onerror = () => resolve(false);
@@ -124,6 +125,7 @@ export function LazyThumb({
   // ``loaded`` is sticky: once we set ``src``, we leave it set even if
   // the tile scrolls out of view. Reloading on every scroll-back would
   // defeat the browser cache and produce visible flicker.
+  const loadPriority = usePreviewLoadPriority();
   const [loaded, setLoaded] = useState(false);
   const [visible, setVisible] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -187,7 +189,7 @@ export function LazyThumb({
     let active = true;
     let retryTimer: number | null = null;
     const retryUrl = attempt === 0 ? src : `${src}${src.includes("?") ? "&" : "?"}retry=${attempt}`;
-    void loadThumbnail(retryUrl).then((ok) => {
+    void loadThumbnail.withPriority(loadPriority, retryUrl).then((ok) => {
       if (!active) return;
       if (ok) {
         setLoaded(true);

@@ -68,6 +68,8 @@ export interface CanvasContextValue {
   viewer_view_managed: boolean;
   /** Called only by an explicit “set/reset default view” action. */
   setViewerDefault?: (view: WorkflowViewerView | null) => void;
+  /** Downstream-to-upstream preview load rank per graph node (0 = highest priority). */
+  previewLoadRankByNodeId?: ReadonlyMap<string, number>;
 }
 
 const DEFAULT: CanvasContextValue = {

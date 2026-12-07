@@ -19,7 +19,8 @@ import { MediaResolution } from "./MediaResolution";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "@xyflow/react";
 import { getHandleSummary } from "../api";
-import { pLimit, resilientFetch, useReconnectTick, useRetryTick } from "../net";
+import { pLimitPriority, resilientFetch, useReconnectTick, useRetryTick } from "../net";
+import { usePreviewLoadPriority } from "./previewLoadOrder";
 import { RetryLink } from "../RetryLink";
 import type {
   ComputeNode,
@@ -57,7 +58,7 @@ const PREVIEW_SHELL: React.CSSProperties = {
 // local to full-size preview payloads.
 const PROXY_IMAGE_RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
 const PROXY_RETRY_ICON = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23b8c2d0' d='M25 8V3l-2 2a11 11 0 1 0 3 12h-3a8 8 0 1 1-2-6l-3 3h7V8Z'/%3E%3C/svg%3E";
-const loadProxyPreview = pLimit(2, (src: string) => new Promise<boolean>((resolve) => {
+const loadProxyPreview = pLimitPriority(2, (src: string) => new Promise<boolean>((resolve) => {
   const image = new Image();
   image.onload = () => resolve(true);
   image.onerror = () => resolve(false);
@@ -66,6 +67,7 @@ const loadProxyPreview = pLimit(2, (src: string) => new Promise<boolean>((resolv
 
 function DeferredProxyImage(props: React.ImgHTMLAttributes<HTMLImageElement> & { src: string }) {
   const { src, onError, onClick, onKeyDown, title, ...rest } = props;
+  const loadPriority = usePreviewLoadPriority();
   const [readySrc, setReadySrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const [retryToken, setRetryToken] = useState(0);
@@ -78,7 +80,7 @@ function DeferredProxyImage(props: React.ImgHTMLAttributes<HTMLImageElement> & {
         const candidate = attempt === 0 && retryToken === 0
           ? src
           : `${src}${src.includes("?") ? "&" : "?"}retry=${retryToken}-${attempt}`;
-        if (await loadProxyPreview(candidate)) {
+        if (await loadProxyPreview.withPriority(loadPriority, candidate)) {
           if (active) setReadySrc(candidate);
           return;
         }

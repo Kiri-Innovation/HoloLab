@@ -8,7 +8,12 @@ import type { EnvironmentReport } from "./canvas/EnvironmentChecks";
 // restart no longer leaves cards in a permanent error state. ``json<T>``
 // still turns 4xx business errors into ``ApiError`` unchanged. See ``net.ts``.
 
-import { pLimit, resilientFetch } from "./net";
+import { pLimitPriority, resilientFetch } from "./net";
+import {
+  getActiveHandlePriority,
+  PREVIEW_USER_PRIORITY,
+  subscribeHandlePriorityChanges,
+} from "./canvas/previewLoadOrder";
 import { newId } from "./newId";
 import {editWorkflowFile} from './canvas/editWorkflowFile';
 import {diffDocument} from './canvas/workflowPatch';
@@ -194,14 +199,23 @@ const HANDLE_FETCH_TIMEOUT_MS = 15_000;
 const _handleInfoCache = new Map<string, Promise<HandleInfo>>();
 const _handleSummaryCache = new Map<string, Promise<HandleSummary>>();
 
-const _fetchHandleLimited = pLimit(PREVIEW_METADATA_CONCURRENCY, (handle_id: string) =>
+const _fetchHandleLimited = pLimitPriority(PREVIEW_METADATA_CONCURRENCY, (handle_id: string) =>
   resilientFetch(`/api/handles/${handle_id}`, { cache: "no-store", signal: AbortSignal.timeout(HANDLE_FETCH_TIMEOUT_MS) }).then(json<HandleInfo>),
 );
-const _fetchHandleSummaryLimited = pLimit(
+const _fetchHandleSummaryLimited = pLimitPriority(
   PREVIEW_SUMMARY_CONCURRENCY,
   (handle_id: string) =>
     resilientFetch(`/api/handles/${handle_id}/summary`, { cache: "no-store" }).then(json<HandleSummary>),
 );
+
+subscribeHandlePriorityChanges(() => {
+  _fetchHandleLimited.reprioritize((handle_id) =>
+    getActiveHandlePriority(handle_id, PREVIEW_USER_PRIORITY),
+  );
+  _fetchHandleSummaryLimited.reprioritize((handle_id) =>
+    getActiveHandlePriority(handle_id, PREVIEW_USER_PRIORITY),
+  );
+});
 
 export function invalidateTypeMetadata(): void {
   _handleInfoCache.clear();
@@ -214,11 +228,17 @@ export const invalidateHandleCache = (handle_id: string) => {
   _handleSummaryCache.delete(handle_id);
 };
 
-export const getHandle = (handle_id: string, force = false): Promise<HandleInfo> => {
+export const getHandle = (
+  handle_id: string,
+  force = false,
+  priority?: number,
+): Promise<HandleInfo> => {
   if (force) invalidateHandleCache(handle_id);
   const hit = _handleInfoCache.get(handle_id);
   if (hit) return hit;
-  const p = _fetchHandleLimited(handle_id).catch((err) => {
+  const effectivePriority =
+    priority ?? (force ? PREVIEW_USER_PRIORITY : getActiveHandlePriority(handle_id, PREVIEW_USER_PRIORITY));
+  const p = _fetchHandleLimited.withPriority(effectivePriority, handle_id).catch((err) => {
     _handleInfoCache.delete(handle_id);
     throw err;
   });
@@ -226,11 +246,17 @@ export const getHandle = (handle_id: string, force = false): Promise<HandleInfo>
   return p;
 };
 
-export const getHandleSummary = (handle_id: string, force = false): Promise<HandleSummary> => {
+export const getHandleSummary = (
+  handle_id: string,
+  force = false,
+  priority?: number,
+): Promise<HandleSummary> => {
   if (force) _handleSummaryCache.delete(handle_id);
   const hit = _handleSummaryCache.get(handle_id);
   if (hit) return hit;
-  const p = _fetchHandleSummaryLimited(handle_id).catch((err) => {
+  const effectivePriority =
+    priority ?? (force ? PREVIEW_USER_PRIORITY : getActiveHandlePriority(handle_id, PREVIEW_USER_PRIORITY));
+  const p = _fetchHandleSummaryLimited.withPriority(effectivePriority, handle_id).catch((err) => {
     _handleSummaryCache.delete(handle_id);
     throw err;
   });

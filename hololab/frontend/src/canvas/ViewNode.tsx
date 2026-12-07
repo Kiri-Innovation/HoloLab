@@ -3,6 +3,8 @@ import { NodeCommentBanner } from "./NodeCommentBanner";
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import { Preview } from "./previews";
 import type { PreviewTarget } from "./AlgorithmNode";
+import { useCanvasContext } from "./CanvasContext";
+import { PreviewLoadPriorityContext } from "./previewLoadOrder";
 
 export interface ViewNodeData extends Record<string, unknown> {
   kind: "view";
@@ -14,6 +16,8 @@ export interface ViewNodeData extends Record<string, unknown> {
 /** A non-executing canvas sticker for observing exactly one upstream handle. */
 export function ViewNode({ id, data, selected }: NodeProps) {
   const d = data as ViewNodeData;
+  const { previewLoadRankByNodeId } = useCanvasContext();
+  const previewLoadPriority = previewLoadRankByNodeId?.get(id) ?? 0;
   const target = d.target ?? null;
   const title = d.title?.trim();
   const displayTitle = !title || title === "视图" || title === "视图贴纸" ? "visualize" : title;
@@ -58,16 +62,18 @@ export function ViewNode({ id, data, selected }: NodeProps) {
         ) : target.deleted ? (
           <span style={{ color: "var(--error)" }}>产物已被清理</span>
         ) : (
-          <Preview
-            spec={target.preview ?? undefined}
-            baseUrl={target.proxy_url}
-            storage={target.storage}
-            handleId={target.handle_id}
-            absolutePath={target.absolute_path}
-            tags={target.tags}
-            arrayed={Boolean(target.dim_labels?.length)}
-            dimLabels={target.dim_labels ?? undefined}
-          />
+          <PreviewLoadPriorityContext.Provider value={previewLoadPriority}>
+            <Preview
+              spec={target.preview ?? undefined}
+              baseUrl={target.proxy_url}
+              storage={target.storage}
+              handleId={target.handle_id}
+              absolutePath={target.absolute_path}
+              tags={target.tags}
+              arrayed={Boolean(target.dim_labels?.length)}
+              dimLabels={target.dim_labels ?? undefined}
+            />
+          </PreviewLoadPriorityContext.Provider>
         )}
       </div>
       </div>
