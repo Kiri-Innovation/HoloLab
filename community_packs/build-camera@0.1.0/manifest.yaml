@@ -1,0 +1,67 @@
+apiVersion: hololab.dev/v1
+kind: Algorithm
+name: k4d/build-camera
+version: 0.1.0
+description: Build one COLMAP PINHOLE camera from explicit intrinsics and pose.
+category: reconstruction/colmap
+source_entry: build_camera.py
+inputs: {}
+outputs:
+  camera:
+    tags: [colmap-single-cam]
+    storage: file
+    arrayed: false
+    description: One timeless PINHOLE camera with intrinsics and COLMAP world-to-camera pose.
+params:
+  width:
+    type: int
+    default: 1920
+    min: 1
+    description: Image width in pixels.
+  height:
+    type: int
+    default: 1080
+    min: 1
+    description: Image height in pixels.
+  fx:
+    type: float
+    default: 1000.0
+    description: Positive horizontal focal length in pixels.
+  fy:
+    type: float
+    default: 1000.0
+    description: Positive vertical focal length in pixels.
+  cx:
+    type: float
+    optional: true
+    description: Principal point x from the left image edge, in pixels. Omit for width/2.
+  cy:
+    type: float
+    optional: true
+    description: Principal point y from the top image edge, in pixels. Omit for height/2.
+  center_world:
+    type: array
+    items: float
+    default: [0.0, 0.0, 0.0]
+    description: Optical center C in scene world coordinates [x, y, z].
+  qvec_wxyz:
+    type: array
+    items: float
+    default: [1.0, 0.0, 0.0, 0.0]
+    description: World-to-camera rotation quaternion [w, x, y, z]. Camera axes are right, down, forward.
+docs: >-
+  Undistorted PINHOLE with independent fx and fy. Pixel coordinates start
+  at the upper-left image edge. Camera pose uses X right, Y down, Z forward.
+  The node normalizes a nonzero quaternion and writes tvec=-R*C.
+  Connect camera to repeat-into-4d with a reference timestamp_cameras input
+  to use it with a renderer that accepts colmap4d-cams.
+requires:
+  python: '>=3.10'
+runtime:
+  env: kiri
+  gpu: {required: false}
+exec:
+  shell: |
+    python "{{ manifest_dir }}/build_camera.py" <<'PACK_CONFIG'
+    {{ {'outputs': outputs, 'params': params} | tojson }}
+    PACK_CONFIG
