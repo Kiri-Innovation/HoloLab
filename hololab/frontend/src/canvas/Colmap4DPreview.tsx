@@ -1,131 +1,480 @@
 import { useEffect, useRef, useState } from 'react';
 import { useViewerInteraction, ViewerInteractionShield } from './ViewerInteraction';
-import { useViewerBusFrame } from "./ViewerBus";
+import { useViewerBusFrame } from './ViewerBus';
 import { versionedViewerUrl } from './viewerBuild';
-import { loadColmap4dMetadata, loadColmap4dPayload } from './colmap4dPayload';
-import { imagePath, LOAD_CONFIRM_BYTES } from './colmap4dResources';
+import { loadColmap4dPayload, streamColmap4dPoints } from './colmap4dPayload';
+import {
+  colmap4dThumbUrl,
+  extractTimedImages,
+  selectThumbnailTargets,
+  type TimedImageItem,
+  type TimeWindowState,
+} from './colmap4dThumbs';
 
-type Payload = Awaited<ReturnType<typeof loadColmap4dPayload>>;
-type Part = 'images' | 'points';
-type Resource = {bytes?: number; state: 'checking' | 'ask' | 'skipped' | 'loading' | 'loaded' | 'error'; detail?: string};
-const formatSize = (n?: number) => n == null ? '体积未知' : n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : `${(n / 1e6).toFixed(1)} MB`;
+type StageState = 'idle' | 'loading' | 'loaded' | 'error';
+
+interface PointsStatus {
+  state: StageState;
+  shown: number;
+  total: number;
+  error?: string;
+}
+
+interface ThumbsStatus {
+  state: StageState;
+  loaded: number;
+  windowTotal: number;
+  windowDone: number;
+  totalImages: number;
+  error?: string;
+}
+
+const THUMB_CONCURRENCY = 4;
+const THUMB_FLUSH_BATCH = 8;
+const THUMB_FLUSH_MS = 200;
+const CONSECUTIVE_404_CUTOFF = 8;
 
 export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshToken = 0}: {
   baseUrl: string; imagesUrl: string; camsOnly?: boolean; refreshToken?: number;
 }) {
   const {wrapperRef, activated, activate} = useViewerInteraction();
   const frame = useRef<HTMLIFrameElement>(null);
-  const [ready, setReady] = useState(false);
-  const [revision, setRevision] = useState(0);
-  const connectViewerBus = useViewerBusFrame(frame, revision);
-  const [status, setStatus] = useState('读取相机 / 位姿 / 时间轴…');
-  const [error, setError] = useState(false);
+  const [handshaken, setHandshaken] = useState(false);
+  const connectViewerBus = useViewerBusFrame(frame, 0);
+  const [camerasReady, setCamerasReady] = useState(false);
+  const [fatalError, setFatalError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
-  const [parts, setParts] = useState<Record<Part, Resource>>({images: {state: 'checking'}, points: {state: 'checking'}});
-  const payload = useRef<Payload['files']>([]);
-  const sent = useRef(false);
+  const [points, setPoints] = useState<PointsStatus>({state: 'idle', shown: 0, total: 0});
+  const [thumbs, setThumbs] = useState<ThumbsStatus>({
+    state: 'idle', loaded: 0, windowTotal: 0, windowDone: 0, totalImages: 0,
+  });
+
   const cameraView = useRef<{v: number; mode: string; yaw: number; pitch: number; fov: number; orbitTarget: number[]; orbitRadius: number}>();
-  const actions = useRef<(part: Part) => void>(() => {});
+  const pendingMessages = useRef<Array<Record<string, unknown>>>([]);
+  const handshakenRef = useRef(false);
+  const onTimeWindowRef = useRef<(win: TimeWindowState) => void>(() => {});
+  const retryPointsRef = useRef<() => void>(() => {});
+  const retryThumbsRef = useRef<() => void>(() => {});
+
+  const postToViewer = (message: Record<string, unknown>) => {
+    const target = frame.current?.contentWindow;
+    if (handshakenRef.current && target) {
+      target.postMessage(message, location.origin);
+    } else {
+      pendingMessages.current.push(message);
+    }
+  };
+
   useEffect(() => {
     const receive = (event: MessageEvent) => {
       if (event.source !== frame.current?.contentWindow || event.origin !== location.origin) return;
-      if (event.data?.type === 'hololab-viewer-ready' && cameraView.current) {
-        frame.current?.contentWindow?.postMessage({type: 'hololab-viewer-camera', managed: true, has_default: true, view: cameraView.current}, location.origin);
+      const data = event.data as Record<string, unknown> | null;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'hololab-viewer-ready' && cameraView.current) {
+        frame.current?.contentWindow?.postMessage(
+          {type: 'hololab-viewer-camera', managed: true, has_default: true, view: cameraView.current},
+          location.origin,
+        );
+        return;
       }
-      if (event.data?.type !== 'colmap-ready') return;
-      setReady(true);
-      if (sent.current || !payload.current.length) return;
-      sent.current = true;
-      frame.current?.contentWindow?.postMessage({type: 'colmap-load-files', files: payload.current, name: 'colmap4d preview'}, location.origin);
+      if (data.type === 'colmap-time-window') {
+        const hasTime = Boolean(data.hasTime);
+        const minNs = Number(data.minNs);
+        const maxNs = Number(data.maxNs);
+        const currentNs = Number(data.currentNs);
+        const sigmaNs = Number(data.sigmaNs);
+        if (Number.isFinite(minNs) && Number.isFinite(maxNs) && Number.isFinite(currentNs) && Number.isFinite(sigmaNs)) {
+          onTimeWindowRef.current({hasTime, minNs, maxNs, currentNs, sigmaNs});
+        }
+        return;
+      }
+      if (data.type === 'colmap-ready') {
+        handshakenRef.current = true;
+        setHandshaken(true);
+        const target = frame.current?.contentWindow;
+        if (target && pendingMessages.current.length > 0) {
+          const queued = pendingMessages.current;
+          pendingMessages.current = [];
+          for (const msg of queued) target.postMessage(msg, location.origin);
+        }
+      }
     };
     window.addEventListener('message', receive);
     return () => window.removeEventListener('message', receive);
   }, []);
+
   useEffect(() => {
-    const abort = new AbortController(); let alive = true;
-    const cache = refreshToken ? "reload" : undefined;
-    const files = new Map<string, Blob>(); const busy = new Set<Part>(); let names: string[] = [];
-    setError(false); setStatus('读取相机 / 位姿 / 时间轴…');
-    setParts({images: {state: 'checking'}, points: {state: 'checking'}});
-    const update = (part: Part, patch: Partial<Resource>) => { if (alive) setParts(old => ({...old, [part]: {...old[part], ...patch}})); };
-    // Rebuild only the bounded in-memory fileset. A new frame prevents overlapping
-    // asynchronous processFiles calls; no cameras or previously loaded bytes refetch.
-    const publish = (added: Payload['files']) => {
-      if (!alive) return;
-      for (const file of added) files.set(file.name, file.blob);
-      payload.current = [...files].map(([name, blob]) => ({name, blob}));
-      sent.current = false; setReady(false); setRevision(n => n + 1);
+    const abort = new AbortController();
+    let alive = true;
+    const cache = refreshToken ? 'reload' : undefined;
+
+    pendingMessages.current = [];
+    setCamerasReady(false);
+    setFatalError(null);
+    setPoints({state: camsOnly ? 'loaded' : 'idle', shown: 0, total: 0});
+    setThumbs({state: camsOnly ? 'loaded' : 'idle', loaded: 0, windowTotal: 0, windowDone: 0, totalImages: 0});
+
+    // Thumbnail progressive scheduler state (scoped to this baseUrl/imagesUrl lifecycle).
+    let timedItems: TimedImageItem[] = [];
+    let currentWindow: TimeWindowState | null = null;
+    const loadedThumbs = new Set<string>();
+    const skippedThumbs = new Set<string>();
+    const inFlightThumbs = new Set<string>();
+    let activeThumbWorkers = 0;
+    let consecutive404 = 0;
+    let thumbsHaltedForMissingDir = false;
+    let thumbError: string | undefined;
+    let pendingThumbBatch: Array<{name: string; blob: Blob}> = [];
+    let flushTimer: number | null = null;
+    let pointsAbort: AbortController | null = null;
+
+    const flushThumbs = () => {
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (!alive || pendingThumbBatch.length === 0) return;
+      const batch = pendingThumbBatch;
+      pendingThumbBatch = [];
+      postToViewer({type: 'colmap-append-images', files: batch});
     };
-    const load = (part: 'cameras' | 'points') => loadColmap4dPayload(baseUrl, part, abort.signal, cache);
-    let metadata: ReturnType<typeof loadColmap4dMetadata> | undefined;
-    const start = async (part: Part) => {
-      if (busy.has(part) || !alive) return;
-      busy.add(part); update(part, {state: 'loading', detail: undefined});
-      try {
-        if (part === 'points') {
-          const p = await load('points');
-          publish(p.files);
-          update(part, {state: 'loaded', detail: `${p.shown < p.total ? '预览抽样' : '全部点'}：${p.shown.toLocaleString()} / ${p.total.toLocaleString()} 点`});
-        } else {
-          const added: Payload['files'] = [];
-          // Bounded network concurrency; no image download until this stage is allowed.
-          let cursor = 0;
-          await Promise.all(Array.from({length: Math.min(4, names.length)}, async () => {
-            while (cursor < names.length) {
-              const name = names[cursor++];
-              const r = await fetch(`${imagesUrl}/${imagePath(name)}`, {signal: abort.signal, cache});
-              if (!r.ok) throw new Error(`${name}: HTTP ${r.status}`);
-              added.push({name: `images/${name}`, blob: await r.blob()});
+
+    const scheduleFlush = () => {
+      if (pendingThumbBatch.length >= THUMB_FLUSH_BATCH) {
+        flushThumbs();
+      } else if (flushTimer === null) {
+        flushTimer = window.setTimeout(flushThumbs, THUMB_FLUSH_MS);
+      }
+    };
+
+    const updateThumbsUi = (windowTotal: number, windowDone: number) => {
+      if (!alive) return;
+      const busy = windowDone < windowTotal && !thumbsHaltedForMissingDir && !thumbError;
+      setThumbs({
+        state: thumbError ? 'error' : busy ? 'loading' : 'loaded',
+        loaded: loadedThumbs.size,
+        windowTotal,
+        windowDone,
+        totalImages: timedItems.length,
+        error: thumbError,
+      });
+    };
+
+    const pumpThumbs = () => {
+      if (!alive || abort.signal.aborted || camsOnly || !imagesUrl || timedItems.length === 0 || thumbsHaltedForMissingDir) {
+        return;
+      }
+      const plan = selectThumbnailTargets(timedItems, loadedThumbs, skippedThumbs, inFlightThumbs, currentWindow);
+      updateThumbsUi(plan.inWindowTotal, plan.inWindowDone);
+
+      let cursor = 0;
+      while (activeThumbWorkers < THUMB_CONCURRENCY && cursor < plan.queue.length) {
+        const name = plan.queue[cursor++];
+        if (inFlightThumbs.has(name) || loadedThumbs.has(name) || skippedThumbs.has(name)) continue;
+        inFlightThumbs.add(name);
+        activeThumbWorkers++;
+
+        void (async () => {
+          try {
+            const url = colmap4dThumbUrl(imagesUrl, name);
+            const response = await fetch(url, {signal: abort.signal, cache});
+            if (!alive || abort.signal.aborted) return;
+            if (response.ok) {
+              const blob = await response.blob();
+              if (!alive || abort.signal.aborted) return;
+              consecutive404 = 0;
+              loadedThumbs.add(name);
+              pendingThumbBatch.push({name: `images/${name}`, blob});
+              scheduleFlush();
+            } else if (response.status === 404) {
+              skippedThumbs.add(name);
+              if (loadedThumbs.size === 0) {
+                consecutive404++;
+                if (consecutive404 >= CONSECUTIVE_404_CUTOFF) {
+                  thumbsHaltedForMissingDir = true;
+                }
+              }
+            } else {
+              skippedThumbs.add(name);
+              const detail = await response.json().then(d => d.detail).catch(() => '');
+              thumbError = `HTTP ${response.status}${detail ? `: ${detail}` : ''}`;
             }
-          }));
-          publish(added); update(part, {state: 'loaded', detail: `${added.length} 张图片`});
-        }
-      } catch (e) { update(part, {state: 'error', detail: (e as Error).message}); }
-      finally { busy.delete(part); }
+          } catch (e) {
+            if ((e as Error).name === 'AbortError') return;
+            skippedThumbs.add(name);
+            thumbError = (e as Error).message || '缩略图请求失败';
+          } finally {
+            inFlightThumbs.delete(name);
+            activeThumbWorkers--;
+            if (alive && !abort.signal.aborted) {
+              const nextPlan = selectThumbnailTargets(
+                timedItems, loadedThumbs, skippedThumbs, inFlightThumbs, currentWindow,
+              );
+              if (activeThumbWorkers === 0) flushThumbs();
+              updateThumbsUi(nextPlan.inWindowTotal, nextPlan.inWindowDone);
+              if (!thumbsHaltedForMissingDir && nextPlan.queue.length > 0 && !thumbError) {
+                pumpThumbs();
+              }
+            }
+          }
+        })();
+      }
+      if (activeThumbWorkers === 0) flushThumbs();
     };
-    actions.current = part => { void start(part); };
-    const decide = async (part: Part) => {
-      try {
-        let bytes: number;
-        if (part === 'points') {
-          const size = await (metadata ??= loadColmap4dMetadata(baseUrl, abort.signal, cache)); bytes = size.points_bytes;
-          update(part, {detail: `几何 ${formatSize(size.points_geometry_bytes)} + 时间 ${formatSize(size.points_time_bytes)}`});
-        } else {
-          const size = await (metadata ??= loadColmap4dMetadata(baseUrl, abort.signal, cache));
-          if (size.images_bytes == null) throw new Error(size.image_size_error || '图片体积未知');
-          bytes = size.images_bytes;
-        }
-        update(part, {bytes, state: 'ask'});
-        if (bytes <= LOAD_CONFIRM_BYTES && alive) void start(part);
-      } catch (e) { update(part, {state: 'ask', detail: (e as Error).message}); }
+
+    onTimeWindowRef.current = (win: TimeWindowState) => {
+      currentWindow = win;
+      pumpThumbs();
     };
-    void load('cameras').then(p => {
-      if (!alive) return;
-      cameraView.current = p.cameraBounds ? {v: 2, mode: 'orbit', yaw: 2.365, pitch: .485, fov: 60, orbitTarget: p.cameraBounds.center, orbitRadius: Math.max(.2, p.cameraBounds.radius) * 3} : undefined;
-      names = [...new Set(p.imageNames)]; publish(p.files);
-      setStatus(`相机 / 位姿 / 时间轴已加载${p.estimated ? ' · 合成/估计时间' : ''}`);
-      if (!camsOnly) { void decide('images'); void decide('points'); }
-    }).catch(e => { if (alive) { setError(true); setStatus(e.message); } });
-    return () => { alive = false; abort.abort(); };
+
+    retryThumbsRef.current = () => {
+      if (!alive || camsOnly) return;
+      thumbError = undefined;
+      thumbsHaltedForMissingDir = false;
+      consecutive404 = 0;
+      skippedThumbs.clear();
+      pumpThumbs();
+    };
+
+    const startPointsStream = () => {
+      if (!alive || abort.signal.aborted || camsOnly) return;
+      pointsAbort?.abort();
+      const ctl = new AbortController();
+      pointsAbort = ctl;
+      const onParentAbort = () => ctl.abort();
+      abort.signal.addEventListener('abort', onParentAbort, {once: true});
+      setPoints({state: 'loading', shown: 0, total: 0});
+
+      void streamColmap4dPoints(baseUrl, {
+        signal: ctl.signal,
+        cache,
+        onChunk: (chunk) => {
+          if (!alive || ctl.signal.aborted) return;
+          if (chunk.chunkShown > 0 || chunk.chunkIndex === 0) {
+            postToViewer({
+              type: 'colmap-append-points',
+              files: chunk.files,
+              reset: chunk.chunkIndex === 0,
+              totalPoints: chunk.total,
+              shownPoints: chunk.shown,
+            });
+          }
+          setPoints({
+            state: chunk.done ? 'loaded' : 'loading',
+            shown: chunk.shown,
+            total: chunk.total,
+          });
+        },
+      }).catch((e) => {
+        if (!alive || ctl.signal.aborted) return;
+        setPoints(prev => ({...prev, state: 'error', error: (e as Error).message || '点云加载失败'}));
+      }).finally(() => {
+        abort.signal.removeEventListener('abort', onParentAbort);
+      });
+    };
+
+    retryPointsRef.current = startPointsStream;
+
+    void loadColmap4dPayload(baseUrl, 'cameras', abort.signal, cache)
+      .then(async (p) => {
+        if (!alive || abort.signal.aborted) return;
+        cameraView.current = p.cameraBounds
+          ? {
+              v: 2,
+              mode: 'orbit',
+              yaw: 2.365,
+              pitch: 0.485,
+              fov: 60,
+              orbitTarget: p.cameraBounds.center,
+              orbitRadius: Math.max(0.2, p.cameraBounds.radius) * 3,
+            }
+          : undefined;
+        postToViewer({type: 'colmap-load-files', files: p.files, name: 'colmap4d preview'});
+        if (handshakenRef.current && cameraView.current && frame.current?.contentWindow) {
+          frame.current.contentWindow.postMessage(
+            {type: 'hololab-viewer-camera', managed: true, has_default: true, view: cameraView.current},
+            location.origin,
+          );
+        }
+        setCamerasReady(true);
+
+        if (!camsOnly) {
+          startPointsStream();
+          if (imagesUrl && p.imageNames.length > 0) {
+            const extracted = await extractTimedImages(p.files, p.imageNames);
+            if (!alive || abort.signal.aborted) return;
+            timedItems = extracted.items;
+            if (!currentWindow) currentWindow = extracted.initialWindow;
+            pumpThumbs();
+          } else {
+            setThumbs({state: 'loaded', loaded: 0, windowTotal: 0, windowDone: 0, totalImages: 0});
+          }
+        }
+      })
+      .catch((e) => {
+        if (!alive || (e as Error).name === 'AbortError') return;
+        setFatalError((e as Error).message || '相机加载失败');
+      });
+
+    return () => {
+      alive = false;
+      abort.abort();
+      pointsAbort?.abort();
+      if (flushTimer !== null) window.clearTimeout(flushTimer);
+    };
   }, [baseUrl, imagesUrl, camsOnly, refreshToken, retry]);
-  return <div className="nodrag nowheel" data-wheel-owner="local" style={{width: '100%'}}>
-    <div role="status" style={{background: '#171b24', fontSize: 11, padding: '6px 8px', color: error ? 'var(--error)' : '#e5e7eb'}}>
-      {status} {error && <button onClick={() => setRetry(n => n + 1)}>重试</button>}
+
+  const showBootOverlay = !fatalError && (!handshaken || !camerasReady);
+  const hasStreamError = points.state === 'error' || thumbs.state === 'error';
+  const isStreaming = !camsOnly && camerasReady && !fatalError && (points.state === 'loading' || thumbs.state === 'loading');
+
+  const progressParts: string[] = [];
+  if (points.state === 'loading') {
+    progressParts.push(
+      points.shown > 0
+        ? `点云 ${points.shown.toLocaleString()}${points.total > 0 ? ` / ${Math.min(points.total, 200_000).toLocaleString()}` : ''}`
+        : '点云加载中…',
+    );
+  }
+  if (thumbs.state === 'loading' && thumbs.windowTotal > 0) {
+    progressParts.push(`缩略图 ${thumbs.windowDone} / ${thumbs.windowTotal}`);
+  }
+
+  return (
+    <div
+      ref={wrapperRef}
+      className="nodrag nowheel"
+      data-viewer-interaction={activated ? 'active' : 'inactive'}
+      data-wheel-owner={activated ? 'local' : undefined}
+      style={{position: 'relative', width: '100%'}}
+    >
+      <iframe
+        ref={frame}
+        onLoad={connectViewerBus}
+        title="colmap4d viewer"
+        src={versionedViewerUrl('/colmaputil/index.html?embed=1')}
+        sandbox="allow-scripts allow-same-origin"
+        style={{
+          width: '100%',
+          height: 420,
+          border: 0,
+          borderRadius: 'var(--radius-sm)',
+          display: 'block',
+          background: '#000',
+        }}
+      />
+      {(showBootOverlay || fatalError) && (
+        <div
+          role="status"
+          style={{
+            position: 'absolute',
+            inset: 0,
+            zIndex: 12,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 6,
+            background: 'rgba(0,0,0,0.58)',
+            color: fatalError ? 'var(--status-failed, #fca5a5)' : 'var(--text-on-dark, #e5e7eb)',
+            fontSize: 12,
+            padding: '0 12px',
+            textAlign: 'center',
+            pointerEvents: fatalError ? 'auto' : 'none',
+          }}
+        >
+          <div>{fatalError ? `加载失败：${fatalError}` : '正在加载相机 / 时间轴…'}</div>
+          {fatalError && (
+            <button
+              type="button"
+              onClick={() => setRetry(n => n + 1)}
+              style={{
+                padding: '3px 10px',
+                fontSize: 11,
+                borderRadius: 'var(--radius-sm, 4px)',
+                border: '1px solid rgba(255,255,255,0.28)',
+                background: 'rgba(255,255,255,0.12)',
+                color: '#fff',
+                cursor: 'pointer',
+              }}
+            >
+              重试
+            </button>
+          )}
+        </div>
+      )}
+      {camerasReady && !fatalError && (isStreaming || hasStreamError) && (
+        <div
+          role="status"
+          data-colmap4d-status={hasStreamError ? 'error' : 'loading'}
+          style={{
+            position: 'absolute',
+            left: 10,
+            bottom: 10,
+            zIndex: 11,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            padding: '4px 8px',
+            borderRadius: 'var(--radius-sm, 4px)',
+            background: hasStreamError ? 'rgba(127, 29, 29, 0.88)' : 'rgba(17, 24, 39, 0.72)',
+            color: hasStreamError ? '#fecaca' : '#e5e7eb',
+            fontSize: 11,
+            fontFamily: 'var(--font-mono, monospace)',
+            pointerEvents: hasStreamError ? 'auto' : 'none',
+            maxWidth: 'calc(100% - 20px)',
+          }}
+        >
+          {hasStreamError ? (
+            <>
+              <span>
+                {points.state === 'error' ? `点云失败：${points.error}` : ''}
+                {points.state === 'error' && thumbs.state === 'error' ? ' · ' : ''}
+                {thumbs.state === 'error' ? `缩略图失败：${thumbs.error}` : ''}
+              </span>
+              {points.state === 'error' && (
+                <button
+                  type="button"
+                  onClick={() => retryPointsRef.current()}
+                  style={{
+                    padding: '1px 6px',
+                    fontSize: 10,
+                    borderRadius: 3,
+                    border: '1px solid rgba(255,255,255,0.35)',
+                    background: 'rgba(255,255,255,0.14)',
+                    color: '#fff',
+                    cursor: 'pointer',
+                  }}
+                >
+                  重试点云
+                </button>
+              )}
+              {thumbs.state === 'error' && (
+                <button
+                  type="button"
+                  onClick={() => retryThumbsRef.current()}
+                  style={{
+                    padding: '1px 6px',
+                    fontSize: 10,
+                    borderRadius: 3,
+                    border: '1px solid rgba(255,255,255,0.35)',
+                    background: 'rgba(255,255,255,0.14)',
+                    color: '#fff',
+                    cursor: 'pointer',
+                  }}
+                >
+                  重试缩略图
+                </button>
+              )}
+            </>
+          ) : (
+            <span>{progressParts.join(' · ') || '加载中…'}</span>
+          )}
+        </div>
+      )}
+      {handshaken && camerasReady && !fatalError && !activated && (
+        <ViewerInteractionShield activate={activate} />
+      )}
     </div>
-    {!camsOnly && <div style={{background: '#222936', color: '#f3f4f6', padding: 8, fontSize: 12}}>
-      <div>超过 {LOAD_CONFIRM_BYTES / 1e6} MB 或体积未知时由你选择；点云仍最多预览 20 万点。</div>
-      {(['images', 'points'] as Part[]).map(part => <div key={part} data-resource={part} style={{paddingTop: 6}}>
-        {part === 'images' ? '图片' : '点云'} {formatSize(parts[part].bytes)} — {' '}
-        {({checking: '测量中', ask: '等待选择', skipped: '已跳过', loading: '加载中', loaded: '已加载', error: '加载失败'})[parts[part].state]}{' '}
-        {['ask', 'skipped', 'error'].includes(parts[part].state) && <button onClick={() => actions.current(part)}>加载</button>}{' '}
-        {parts[part].state === 'ask' && <button onClick={() => setParts(old => ({...old, [part]: {...old[part], state: 'skipped'}}))}>跳过</button>}
-        {parts[part].detail && <div style={{opacity: .8}}>{parts[part].detail}</div>}
-      </div>)}
-    </div>}
-    <div ref={wrapperRef} data-viewer-interaction={activated ? 'active' : 'inactive'} style={{position: 'relative'}}>
-      <iframe key={revision} ref={frame} onLoad={connectViewerBus} title="colmap4d viewer" src={versionedViewerUrl('/colmaputil/index.html?embed=1')}
-        sandbox="allow-scripts allow-same-origin" style={{width: '100%', height: 420, border: 0, display: 'block', background: '#000'}} />
-      {ready && !error && !activated && <ViewerInteractionShield activate={activate} />}
-    </div>
-  </div>;
+  );
 }
