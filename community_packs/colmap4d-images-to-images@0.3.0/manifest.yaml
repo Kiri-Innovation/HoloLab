@@ -1,0 +1,41 @@
+apiVersion: hololab.dev/v1
+kind: Algorithm
+name: col4d/colmap4d-images-to-images
+version: 0.3.0
+arrayable: true
+description: Convert timed image components to positional image arrays.
+source_entry: run.py
+inputs:
+  timed_images:
+    tags: [colmap4d-images]
+    storage: dir
+params:
+  order:
+    type: enum
+    values: [time, image_id]
+    default: time
+    description: Time then IMAGE_ID by default. IMAGE_ID order preserves rig camera slots and JPEG bytes.
+  axis_labels:
+    type: array
+    items: string
+    default: [frame]
+    description: Exactly one name for the emitted axis.
+outputs:
+  images:
+    tags: [image]
+    storage: dir
+    arrayed: true
+    dim_labels: [frame]
+    dim_labels_from: axis_labels
+requires:
+  packages: ["colmap4d>=1.0.4", pillow]
+runtime:
+  env: colmap4d
+  gpu:
+    required: false
+exec:
+  working_dir: "{{ manifest_dir }}"
+  shell: |
+    python -B run.py <<'CONFIG'
+    {{ {'inputs': inputs, 'outputs': outputs, 'params': params} | tojson }}
+    CONFIG
