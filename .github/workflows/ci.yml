@@ -31,21 +31,25 @@ jobs:
           fi
 
       - name: Install native test dependencies
+        id: native_tools
         uses: mamba-org/setup-micromamba@v3
         with:
           environment-name: native-test-tools
           create-args: >-
             colmap=3.13.0=cpu*
+            ceres-solver=2.2.0=cpu*
             ffmpeg=8.0.*
           init-shell: none
           generate-run-shell: false
           cache-environment: true
 
       - name: Add native test binaries to PATH
+        env:
+          NATIVE_TOOLS_DIR: ${{ steps.native_tools.outputs.environment-path }}
         run: |
-          micromamba run -n native-test-tools colmap help
-          micromamba run -n native-test-tools ffmpeg -version
-          micromamba run -n native-test-tools sh -c 'printf "%s/bin\n" "$CONDA_PREFIX"' >> "$GITHUB_PATH"
+          "$NATIVE_TOOLS_DIR/bin/colmap" help
+          "$NATIVE_TOOLS_DIR/bin/ffmpeg" -version
+          echo "$NATIVE_TOOLS_DIR/bin" >> "$GITHUB_PATH"
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v6
