@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import yaml
+from anyio import fail_after
 from fastapi.testclient import TestClient
 
 from hololab.gateway.app import create_app
@@ -155,7 +156,7 @@ async def test_watcher_real_interpreter_and_mapping_removal(rig, atomic):
             dest.write_text(yaml.safe_dump(raw))
             if atomic:
                 os.replace(dest, rig.path)
-            async with asyncio.timeout(8):
+            with fail_after(8):
                 while node._config.envs != mapping:
                     await asyncio.sleep(0.05)
             report = await node._environment_report(rig.pack.manifest)
@@ -192,7 +193,7 @@ async def test_running_real_subprocess_and_deferred_plan_keep_old_environment(ri
         )
     )
     try:
-        async with asyncio.timeout(8):
+        with fail_after(8):
             while not started.exists():
                 await asyncio.sleep(0.03)
         await patch(rig, {"envs": {"ftgspp": rig.b}})

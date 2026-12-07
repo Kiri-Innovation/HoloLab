@@ -2,6 +2,8 @@ import asyncio
 import os
 from unittest.mock import AsyncMock
 
+from anyio import fail_after
+
 from hololab.node.config import NodeConfig, write_node_config
 from hololab.node.runtime import NodeRuntime, _load_packs
 from tests.test_pack_dirs import _write_manifest
@@ -134,7 +136,7 @@ def test_config_watcher_applies_plain_file_write_without_api(tmp_path):
         try:
             await asyncio.sleep(0.2)
             write_node_config(cfg.model_copy(update={"pack_dirs": [new_root]}), path)
-            async with asyncio.timeout(5):
+            with fail_after(5):
                 while not any(
                     call.args[0] == "node_config_updated"
                     for call in runtime._safe_send.await_args_list
@@ -163,14 +165,14 @@ def test_config_watcher_sees_atomic_replace_and_recovers_after_invalid_yaml(tmp_
             replacement = tmp_path / "config.yaml.tmp"
             replacement.write_text("pack_dirs: [unterminated\n")
             os.replace(replacement, path)
-            async with asyncio.timeout(5):
+            with fail_after(5):
                 while runtime._last_config_reload_error is None:
                     await asyncio.sleep(0.05)
             assert runtime._config.pack_dirs == [old_root]
 
             write_node_config(cfg.model_copy(update={"pack_dirs": [new_root]}), replacement)
             os.replace(replacement, path)
-            async with asyncio.timeout(5):
+            with fail_after(5):
                 while runtime._last_config_reload_error is not None:
                     await asyncio.sleep(0.05)
             assert runtime._config.pack_dirs == [new_root]
