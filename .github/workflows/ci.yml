@@ -10,6 +10,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12"]
     steps:
@@ -51,7 +52,28 @@ jobs:
         run: ruff format --check .
 
       - name: Pytest
-        run: pytest -q
+        id: pytest
+        run: pytest -q --junitxml="${RUNNER_TEMP}/pytest.xml"
+
+      - name: Annotate failed tests
+        if: failure() && steps.pytest.outcome == 'failure'
+        run: |
+          python - <<'PYTEST_REPORT'
+          import os
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          report = Path(os.environ["RUNNER_TEMP"]) / "pytest.xml"
+          if report.is_file():
+              for case in ET.parse(report).iter("testcase"):
+                  for result in case:
+                      if result.tag not in {"failure", "error"}:
+                          continue
+                      test = f"{case.get('classname', '')}::{case.get('name', '')}"
+                      # Publish identifiers only. Full diagnostics stay in the job log.
+                      test = test.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                      print(f"::error::pytest {result.tag}: {test}")
+          PYTEST_REPORT
 
   frontend:
     runs-on: ubuntu-latest
