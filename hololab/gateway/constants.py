@@ -93,7 +93,7 @@ async def ensure_value(app, snapshot_id, source_id, port, digest, value, consume
                     )
                 response = await asyncio.wait_for(fut, 30)
                 break
-            except (TimeoutError, OSError) as exc:
+            except (asyncio.TimeoutError, OSError) as exc:
                 if attempt:
                     raise ValueError(context + ": " + str(exc)) from exc
             finally:

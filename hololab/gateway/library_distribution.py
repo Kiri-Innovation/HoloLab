@@ -113,7 +113,7 @@ async def scheduler(app):
                 previous is None or previous[0] != row["first_task"] or now - previous[1] >= 5
             ) and await wake_node(app, key):
                 last_wake[key] = (row["first_task"], now)
-        with contextlib.suppress(TimeoutError):
+        with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(app.state.library_schedule_event.wait(), timeout=1)
 
 

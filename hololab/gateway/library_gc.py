@@ -372,7 +372,7 @@ async def collect(lib):
 
 async def gc_loop(app):
     while True:
-        with contextlib.suppress(TimeoutError):
+        with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(
                 app.state.library_gc_event.wait(),
                 timeout=app.state.library.config.gc_interval_seconds,

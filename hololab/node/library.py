@@ -548,5 +548,5 @@ async def poll_library(runtime: Any) -> None:
                         continue
                 except Exception as exc:
                     log.warning("library poll failed; will retry", error=str(exc))
-            with contextlib.suppress(TimeoutError):
+            with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(runtime._library_wake.wait(), timeout=POLL_SECONDS)

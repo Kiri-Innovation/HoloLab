@@ -199,7 +199,7 @@ async def _refresh_central_comparisons(app: FastAPI, catalog: list[dict], keys: 
                 ),
                 timeout=CENTRAL_STATUS_DEADLINE_S,
             )
-        except TimeoutError:
+        except asyncio.TimeoutError:
             values = _central_unknown(keys, "registry comparison timed out")
         app.state.central_status_cache.store_comparisons(keys, sources, values)
     finally:
@@ -2018,7 +2018,7 @@ def _mount_routes(app: FastAPI) -> None:
                 ),
                 timeout=CENTRAL_STATUS_DEADLINE_S,
             )
-        except TimeoutError:
+        except asyncio.TimeoutError:
             values = _central_unknown(requested, "registry comparison timed out")
         return app.state.central_status_cache.store_comparisons(requested, sources, values)
 

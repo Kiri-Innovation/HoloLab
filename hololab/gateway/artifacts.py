@@ -158,7 +158,7 @@ async def check_handles_live(
 
     try:
         resp = await asyncio.wait_for(fut, timeout=timeout_s)
-    except TimeoutError:
+    except asyncio.TimeoutError:
         app.state.pending_handle_checks.pop(req_id, None)
         return {}
 
@@ -277,7 +277,7 @@ async def _delete_artifact_rpc(
             raise HTTPException(status_code=502, detail=f"send failed: {exc}") from exc
         try:
             resp = await asyncio.wait_for(fut, timeout=timeout_s)
-        except TimeoutError as exc:
+        except asyncio.TimeoutError as exc:
             raise HTTPException(status_code=504, detail="node did not reply in time") from exc
         if not resp.get("ok"):
             raise HTTPException(
