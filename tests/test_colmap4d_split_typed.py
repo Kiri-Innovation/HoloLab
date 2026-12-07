@@ -362,13 +362,15 @@ def test_legacy_merge_and_timed_pixel_consumers_reject_independent_components(
 
 
 def test_integration_root_discovers_split_and_all_colmap4d_types():
+    from hololab.manifest.schema import load_manifest
     from hololab.node.packs import scan_multi_packs
     from hololab.type_registry import TypeRegistry
 
     integration = PACK.parent.parent
     packs = scan_multi_packs([integration])
+    manifest, _ = load_manifest(MANIFEST)
     assert [(p.manifest.name, p.manifest.version) for p in packs] == [
-        ("col4d/colmap4d-split", "0.2.0")
+        ("col4d/colmap4d-split", manifest.version)
     ]
     registry = TypeRegistry([integration], bundled=False)
     bundled = TypeRegistry()
