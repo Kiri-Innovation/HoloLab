@@ -41,6 +41,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends colmap ffmpeg
+          native_bin="${RUNNER_TEMP}/native-bin"
+          mkdir -p "$native_bin"
+          ln -s /usr/bin/colmap /usr/bin/ffmpeg /usr/bin/ffprobe "$native_bin/"
+          "$native_bin/colmap" help
+          "$native_bin/ffmpeg" -version
+          echo "$native_bin" >> "$GITHUB_PATH"
 
       - name: Install package
         run: |
@@ -58,7 +64,9 @@ jobs:
 
       - name: Pytest
         id: pytest
-        run: pytest -q --junitxml="${RUNNER_TEMP}/pytest.xml"
+        run: |
+          pytest -q --junitxml="${RUNNER_TEMP}/pytest.xml" \
+            -o junit_logging=system-err -o junit_log_passing_tests=false
 
       - name: Annotate failed tests
         if: failure() && steps.pytest.outcome == 'failure'
@@ -75,9 +83,13 @@ jobs:
                       if result.tag not in {"failure", "error"}:
                           continue
                       test = f"{case.get('classname', '')}::{case.get('name', '')}"
-                      # Publish identifiers only. Full diagnostics stay in the job log.
-                      test = test.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-                      print(f"::error::pytest {result.tag}: {test}")
+                      message = f"pytest {result.tag}: {test}"
+                      # These converter tests use synthetic files and no live credentials.
+                      if test.startswith("tests.test_new_type_system::test_merge_colmap"):
+                          message += "\n" + result.get("message", "")[:400]
+                          message += "\n" + (case.findtext("system-err") or "")[-800:]
+                      message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                      print(f"::error::{message}")
           PYTEST_REPORT
 
   frontend:
