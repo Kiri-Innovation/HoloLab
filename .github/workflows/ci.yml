@@ -30,23 +30,29 @@ jobs:
             exit 1
           fi
 
+      - name: Install native test dependencies
+        uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-name: native-test-tools
+          create-args: >-
+            colmap=3.13.0=cpu*
+            ffmpeg=8.0.*
+          init-shell: none
+          generate-run-shell: false
+          cache-environment: true
+
+      - name: Add native test binaries to PATH
+        run: |
+          micromamba run -n native-test-tools colmap help
+          micromamba run -n native-test-tools ffmpeg -version
+          micromamba run -n native-test-tools sh -c 'printf "%s/bin\n" "$CONDA_PREFIX"' >> "$GITHUB_PATH"
+
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: pyproject.toml
-
-      - name: Install native test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends colmap ffmpeg
-          native_bin="${RUNNER_TEMP}/native-bin"
-          mkdir -p "$native_bin"
-          ln -s /usr/bin/colmap /usr/bin/ffmpeg /usr/bin/ffprobe "$native_bin/"
-          "$native_bin/colmap" help
-          "$native_bin/ffmpeg" -version
-          echo "$native_bin" >> "$GITHUB_PATH"
 
       - name: Install package
         run: |
