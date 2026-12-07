@@ -9,6 +9,7 @@ from pathlib import Path
 import yaml
 
 from hololab.logging import get_logger
+from hololab.package_identity import parse_spec
 
 log = get_logger("pack.discovery")
 
@@ -118,6 +119,33 @@ def discover(source: Path) -> Iterator[SourceManifest]:
             log.warning("source directory read failed", directory=str(directory), error=str(exc))
             return
         for child in children:
+            if (
+                depth == 0
+                and not child.name.startswith(".")
+                and ignored(child.name)
+                and child.is_dir()
+                and not child.is_symlink()
+            ):
+                # Registry publisher scopes may also be names ignored for source discovery.
+                try:
+                    releases = sorted(child.iterdir())
+                except OSError as exc:
+                    log.warning(
+                        "source directory read failed", directory=str(child), error=str(exc)
+                    )
+                    continue
+                for release_dir in releases:
+                    try:
+                        parse_spec(f"{child.name}/{release_dir.name}")
+                    except ValueError:
+                        continue
+                    if (
+                        release_dir.is_dir()
+                        and not release_dir.is_symlink()
+                        and (release_dir / RECEIPT).is_file()
+                    ):
+                        yield from walk(release_dir, depth + 2, limit)
+                continue
             if (
                 child.name != "assets"
                 and not ignored(child.name)

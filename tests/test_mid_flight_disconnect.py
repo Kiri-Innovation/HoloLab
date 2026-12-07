@@ -183,6 +183,12 @@ async def test_dispatch_prepared_shard_send_fail_marks_failed(tmp_path: Path) ->
             parent_job_id="parent-1",
             shard_element_id="e0",
         )
+        await store.create(
+            Job(
+                job_id="parent-1", workflow_id="w", snapshot_id="s",
+                algorithm_name="demo", algorithm_version="0.1.0", graph_node_id="fan",
+            )
+        )
         await store.create(shard)
 
         gnode = GraphNode(

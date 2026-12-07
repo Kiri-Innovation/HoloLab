@@ -13,6 +13,8 @@ async def test_spawn_validation_rechecks_fingerprint_without_reprobing_environme
         env = "host"
 
     class Manifest:
+        name = "test"
+        version = "1"
         runtime = Runtime()
         requires = type("Requires", (), {})()
 

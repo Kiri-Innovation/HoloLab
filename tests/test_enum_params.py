@@ -1,3 +1,4 @@
+from hololab.protocol.messages import PackInventoryEntry
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -35,7 +36,7 @@ def test_enum_catalog_preserves_values(tmp_path):
         node_id="node",
         pack_dirs=[],
         packs=[
-            SimpleNamespace(
+            PackInventoryEntry(
                 name=data["name"],
                 version=data["version"],
                 manifest_hash="test",
@@ -64,6 +65,7 @@ def test_runtime_rejects_enum_before_environment_or_process():
             )
         },
         _send_job_fail=fail,
+        _send=AsyncMock(),
     )
     assign = SimpleNamespace(
         algorithm_name="demo",

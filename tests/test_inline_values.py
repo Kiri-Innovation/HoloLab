@@ -196,31 +196,32 @@ async def test_snapshot_defaults_history_devices_and_no_jobs(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_failed_wire_never_uses_backup_literal():
+async def test_failed_wire_never_uses_backup_literal(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock
 
     from hololab.gateway.execution import DispatchError, _resolve_inputs_from_snapshot
     from hololab.gateway.jobs import JobState
+    from hololab.persistence.db import open_database
+    from tests.test_upstream_terminal_inputs import seed_producer
 
     g = graph({"value": -1})
     g.nodes.append(GraphNode(id="source", algorithm_name="produce", algorithm_version="1.0.0"))
     g.edges.append(
         GraphEdge(id="e", source="source", sourceHandle="out", target="task", targetHandle="value")
     )
-    app = SimpleNamespace(
-        state=SimpleNamespace(
-            snapshot_jobs=SimpleNamespace(get_job_at=AsyncMock(return_value="failed-job")),
-            jobs_store=SimpleNamespace(
-                get=AsyncMock(return_value=SimpleNamespace(state=JobState.FAILED))
-            ),
-            handles=SimpleNamespace(list_by_job=AsyncMock()),
-        )
-    )
-    with pytest.raises(DispatchError, match="failed"):
-        await _resolve_inputs_from_snapshot(
-            app, workflow_id="w", target_snapshot_id="s", graph=g, graph_node_id="task"
-        )
-    app.state.handles.list_by_job.assert_not_awaited()
+    inline = AsyncMock()
+    monkeypatch.setattr("hololab.gateway.constants.ensure_inline_inputs", inline)
+    db = await open_database(tmp_path / "inline.sqlite")
+    try:
+        wid, sid = await seed_producer(db, g, JobState.FAILED, node_id="source")
+        app = SimpleNamespace(state=SimpleNamespace(db=db))
+        with pytest.raises(DispatchError, match="failed"):
+            await _resolve_inputs_from_snapshot(
+                app, workflow_id=wid, target_snapshot_id=sid, graph=g, graph_node_id="task"
+            )
+        inline.assert_not_awaited()
+    finally:
+        await db.close()
 
 
 def test_workflow_api_preserves_inline_values(tmp_path):

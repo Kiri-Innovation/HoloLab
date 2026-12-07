@@ -362,27 +362,18 @@ def test_workflow_get_then_post_roundtrips_verbatim(tmp_path: Path) -> None:
         client.delete(f"/api/workflows/{new_id}")
 
 
-def test_workflow_post_still_rejects_typos(tmp_path: Path) -> None:
-    """The roundtrip fix widens *specific* known-output fields, not
-    ``extra="ignore"`` globally. A misspelled field must still 400 so
-    users get a meaningful error instead of silent drops.
-    """
-
-    app = create_app(db_path=tmp_path / "typo.sqlite")
+def test_workflow_post_preserves_extensions_but_rejects_invalid_core_fields(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "extensions.sqlite")
     with TestClient(app) as client:
-        r = client.post(
-            "/api/workflows",
-            json={
-                "name": "cc-e2e-test-typo",
-                "graph": {
-                    "nodes": [],
-                    "edges": [],
-                    "topology_txt": "typo — missing an 'e'",
-                },
-            },
+        graph = {"nodes": [], "edges": [], "custom_metadata": {"label": "kept"}}
+        r = client.post("/api/workflows", json={"name": "extension", "graph": graph})
+        assert r.status_code == 200, r.text
+        saved = client.portal.call(app.state.workflows.get_draft, r.json()["workflow_id"])
+        assert saved.graph.model_extra["custom_metadata"] == graph["custom_metadata"]
+        error = client.post(
+            "/api/workflows", json={"name": "invalid", "graph": {**graph, "nodes": "invalid"}}
         )
-        assert r.status_code == 400
-        assert "extra_forbidden" in r.text
+        assert error.status_code == 400, error.text
 
 
 def test_snapshot_detail_graph_also_agent_shaped(tmp_path: Path) -> None:
@@ -762,7 +753,7 @@ def test_handle_summary_flat_element_dir_caps_image_children(
     Preview's card badge still shows the real count.
     """
 
-    from hololab.gateway.handle_summary import _FRAMES_DRILL_CAP
+    from hololab.types.directory.summary import _FRAMES_DRILL_CAP
 
     app = create_app(db_path=tmp_path / "sumflat.sqlite")
     with TestClient(app) as client:
@@ -813,7 +804,7 @@ def test_handle_summary_frames_drill_entry_count_survives_cap(
     8-image cap.
     """
 
-    from hololab.gateway.handle_summary import _FRAMES_DRILL_CAP
+    from hololab.types.directory.summary import _FRAMES_DRILL_CAP
 
     app = create_app(db_path=tmp_path / "sumf2.sqlite")
     with TestClient(app) as client:

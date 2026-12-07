@@ -1,3 +1,4 @@
+from hololab.protocol.messages import PackInventoryEntry
 import asyncio
 import subprocess
 import sys
@@ -150,7 +151,7 @@ def test_path_constraints_survive_catalog():
         node_id="node",
         pack_dirs=[],
         packs=[
-            SimpleNamespace(
+            PackInventoryEntry(
                 name="builtin/single-video-source",
                 version="0.1.0",
                 manifest_hash="test",

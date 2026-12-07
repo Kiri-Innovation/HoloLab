@@ -101,7 +101,7 @@ def test_aggregation_rules_present() -> None:
     # 2026-09-26 (see the sibling ``parent FAILED with shards stranded
     # PENDING → aggregate stays failed`` vitest), so we match the branch
     # opener + any body rather than the one-liner return.
-    in_flight_branch = re.search(r"if\s*\(\s*hasInFlight\s*\)", body)
+    in_flight_branch = re.search(r"if\s*\(hasRunning \|\| hasAssigned \|\| hasPending\)", body)
     failed_branch = re.search(r'if\s*\(\s*hasFailed\s*\)\s*return\s+"failed";', body)
     assert in_flight_branch is not None and failed_branch is not None, (
         "expected explicit priority branches for hasInFlight and hasFailed "
@@ -117,7 +117,7 @@ def test_aggregation_rules_present() -> None:
     # the happy path (a refactor that dropped the string would silently
     # break the "fresh dispatch reads as running" contract).
     assert re.search(
-        r"if\s*\(\s*hasInFlight\s*\)\s*\{[^}]*return\s+\"running\"", body, re.DOTALL
+        r"if\s*\(hasRunning \|\| hasAssigned \|\| hasPending\)\s*\{[^}]*return\s+\"running\"", body, re.DOTALL
     ), (
         "in-flight branch no longer returns 'running' — regressed the "
         "'live progress trumps stale failure' aggregate."
@@ -163,7 +163,7 @@ def test_app_uses_aggregate_helper_for_runtime() -> None:
     )
     # And the derivation source is the visible snapshot's jobs.
     assert re.search(
-        r"aggregateJobsToRuntime\(\s*viewingSnapshot\?\.jobs\s*\?\?\s*latestSnapshotJobs\s*\)",
+        r"aggregateJobsToRuntime\(\s*viewingSnapshot\?\.jobs\s*\?\?\s*canvasJobs\s*\)",
         body,
     ), (
         "the aggregation source must be ``viewingSnapshot?.jobs ?? "

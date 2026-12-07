@@ -100,7 +100,7 @@ async def test_snapshot_materializes_defaults_without_changing_draft(tmp_path):
         {
             "name": "demo",
             "version": "1.0.0",
-            "params": {"count": {"type": "int", "pinned": True}, "label": {"type": "string"}},
+            "params": {"count": {"type": "int", "default": 3, "pinned": True}, "label": {"type": "string"}},
         }
     ]
     assert ParamSpecOut.model_validate(catalog[0]["params"]["count"]).pinned

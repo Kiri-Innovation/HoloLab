@@ -98,10 +98,22 @@ def normalize(value, root):
     return json.loads(json.dumps(value).replace(str(root), "<ROOT>"))
 
 
+def order_directory_entries(value):
+    if isinstance(value, dict):
+        ordered = {key: order_directory_entries(child) for key, child in value.items()}
+        for key in ("entries", "children"):
+            if isinstance(ordered.get(key), list):
+                ordered[key].sort(key=lambda item: item["name"])
+        return ordered
+    if isinstance(value, list):
+        return [order_directory_entries(item) for item in value]
+    return value
+
+
 def test_pre_migration_golden(tmp_path):
     expected = json.loads((Path(__file__).parent / "fixtures/type_summary_golden.json").read_text())
     actual = {
         key: normalize(summarize_handle(handle, depth=depth, dim_labels=labels), tmp_path)
         for key, handle, depth, labels in cases(tmp_path)
     }
-    assert actual == expected
+    assert order_directory_entries(actual) == order_directory_entries(expected)

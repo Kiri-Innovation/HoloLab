@@ -111,7 +111,7 @@ def test_snapshot_env_empty_dict_rejected(tmp_path: Path) -> None:
         asyncio.run(snapshot_env(str(fake), str(prefix)))
 
 
-def test_snapshot_env_timeout(tmp_path: Path) -> None:
+def test_snapshot_env_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A hanging ``conda run`` must be killed after the timeout, not
     stall daemon startup indefinitely."""
 
@@ -119,8 +119,19 @@ def test_snapshot_env_timeout(tmp_path: Path) -> None:
     prefix.mkdir(parents=True)
     fake = _fake_conda(tmp_path, script_body="sleep 5")
 
+    communicate = asyncio.subprocess.Process.communicate
+    drained = False
+
+    async def record_communication(process, *args, **kwargs):
+        nonlocal drained
+        result = await communicate(process, *args, **kwargs)
+        drained = True
+        return result
+
+    monkeypatch.setattr(asyncio.subprocess.Process, "communicate", record_communication)
     with pytest.raises(RuntimeError, match="timed out"):
         asyncio.run(snapshot_env(str(fake), str(prefix), timeout_s=0.5))
+    assert drained, "timed-out probes must drain both pipes before the event loop closes"
 
 
 def test_warmup_env_cache_skips_broken_env_but_caches_others(tmp_path: Path) -> None:

@@ -56,7 +56,7 @@ class PortsAndFrames(unittest.TestCase):
             params=dict(megasam_repo=str(root/'repo'),sharp_repo=str(root/'repo'),tracker_python=str(root/'python'),exposure_metadata_path=None)
             for mode in ('exposure_metadata','pts_estimate','synthetic_uniform'):
                 resolved=resolve_path_params(manifest.params,dict(params,timestamp_mode=mode))
-                self.assertIsNone(resolved['exposure_metadata_path'])
+                self.assertNotIn('exposure_metadata_path',resolved)
             for name in ('megasam_repo','sharp_repo','tracker_python'):
                 self.assertFalse(manifest.params[name].optional)
                 with self.assertRaisesRegex(ValueError,name): resolve_path_params(manifest.params,dict(params,**{name:None}))

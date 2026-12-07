@@ -1,0 +1,194 @@
+apiVersion: hololab.dev/v1
+kind: Algorithm
+name: k4d/stg-init
+version: 0.3.12
+description: Initialize one continuous-time STG state from a colmap4d or arrayed COLMAP
+  value.
+root: ../..
+cold:
+- thirdparty/gaussian_splatting/
+- thirdparty/mmcv/mmcv/
+- thirdparty/mmcv/requirements/
+- thirdparty/mmcv/setup.py
+- thirdparty/mmcv/setup.cfg
+- thirdparty/mmcv/requirements.txt
+- thirdparty/mmcv/MANIFEST.in
+external_code:
+- role: viewer
+  path: ../Utils/STG_Viewer
+  declared: true
+  covered: false
+- role: editable
+  path: ../packages/HoloViewerPy
+  declared: true
+  covered: false
+- role: editable-native
+  module: simple_knn
+  declared: true
+  covered: false
+- role: conda-native
+  module: diff_gaussian_rasterization_ch3
+  declared: true
+  covered: false
+source_entry: stg_state.py
+category: gaussian-recon/spacetime-gaussian
+docs: 'Scalar colmap4d keeps its timestamps and legacy supervision layout.
+
+  Arrayed COLMAP uses STG sharded supervision v1: immutable frame references,
+
+  synthetic uniform timestamps, and a NumPy loader (colmap4d>=1.0.4).
+
+  Retain referenced models and images unchanged for the supervision lifetime.
+
+  The sharded layout itself requires stg-train>=0.4.15; old layouts remain readable.
+
+  Init decodes preview images lazily and skips training-local depth statistics.
+
+  All checkpoint, PLY, SplatV and preview outputs finish before completion.
+
+  Scale guard caps only the initial KNN tail without removing points (0 disables).
+
+  Preview overlays up to 1M source points at the GT camera''s nearest timestamp.
+
+  Metrics remain Gaussian-only. Use stg-train>=0.4.17 to continue this state.
+
+  Init preview shows pure Gaussians on the left 2/3 and overlay/GT stacked on
+
+  the right. Proportional letterboxing, main-panel max side 1920 (display only).
+
+  LPIPS weights are reused on CPU; layout and atomic PNG writes run asynchronously.
+
+  '
+inputs:
+  colmap_4d:
+    any_of:
+    - tags:
+      - colmap4d
+      arrayed: false
+    - tags:
+      - colmap-folder
+      arrayed: true
+      dim_labels:
+      - frame
+    require_axis_label_match: false
+    storage: dir
+  flow_dir:
+    tags:
+    - t4w_flow
+    required: false
+params:
+  init_scale_max_ratio:
+    type: float
+    default: 10.0
+    min: 0.0
+    description: Initial scale cap = sampled median KNN scale × ratio. 0 disables;
+      enabled values must be >=1. Keeps all points; changes the training starting
+      state.
+  preview_pointcloud_alpha:
+    type: float
+    default: 0.65
+    min: 0.0
+    max: 1.0
+    description: Init comparison's top-right point overlay alpha; 0 disables. Left
+      panel stays pure Gaussian; metrics are Gaussian-only.
+  preview_pointcloud_radius:
+    type: int
+    default: 1
+    min: 0
+    max: 4
+    description: CPU point disk radius in output pixels; 0 draws one pixel. Nearest
+      point wins.
+  preview_pointcloud_seed:
+    type: int
+    default: 0
+    min: 0
+    description: Private RNG seed for sampling at most 1M points from the source time
+      nearest the preview camera.
+  configpath:
+    type: string
+    default: configs/n3d_full/stg_state_default.json
+  resolution:
+    type: int
+    default: 2
+    min: 1
+    max: 8
+    description: Training image downsample divisor; 1 = full resolution. Overrides
+      the config file.
+outputs:
+  initial_state:
+    tags:
+    - stg-training-state
+    - stg_model
+  supervision:
+    tags:
+    - stg-supervision
+  preview:
+    tags:
+    - image
+    storage: file
+requires:
+  packages:
+  - torch
+  - torchvision
+  - numpy
+  - opencv-python
+  - tqdm
+  - matplotlib
+  - pillow
+  - plyfile
+  - natsort
+  - scipy
+  - kornia
+  - mmengine
+  - colmap4d>=1.0.4
+  package_indexes:
+    torch: https://download.pytorch.org/whl/cu128
+    torchvision: https://download.pytorch.org/whl/cu128
+  package_checks:
+    torch:
+      module: torch
+      attribute: version.cuda
+      truthy: true
+  gpu:
+    vram_gb: 12
+setup:
+  script: setup/pack-setup.sh
+  shell: bash
+  needs:
+  - cuda-toolkit
+  - cxx-compiler
+  modules:
+  - diff_gaussian_rasterization_ch3
+  - simple_knn
+  - mmcv
+runtime:
+  env: kiri
+  gpu:
+    required: true
+    vram_gb_min: 12
+  resources:
+    scratch_gb: 16.0
+    mem_gb: 20.0
+    gpu_mem_gb: 40.0
+exec:
+  shell: "set -euo pipefail\nOVERRIDES=(\n  --set \"resolution={{ params.resolution\
+    \ }}\"\n  --set \"init_scale_max_ratio={{ params.init_scale_max_ratio }}\"\n \
+    \ --set \"preview_pointcloud_alpha={{ params.preview_pointcloud_alpha }}\"\n \
+    \ --set \"preview_pointcloud_radius={{ params.preview_pointcloud_radius }}\"\n\
+    \  --set \"preview_pointcloud_seed={{ params.preview_pointcloud_seed }}\"\n)\n\
+    FLOW=()\nif [ -n \"{{ inputs.get('flow_dir', '') }}\" ]; then FLOW+=(--flow-dir\
+    \ \"{{ inputs.get('flow_dir', '') }}\"); fi\npython {{ package_root }}/stg_state.py\
+    \ init-union \\\n  --colmap-4d \"{{ inputs.colmap_4d }}\" \\\n  --supervision\
+    \ \"{{ outputs.supervision }}\" \\\n  --state \"{{ outputs.initial_state }}\"\
+    \ \\\n  --preview \"{{ outputs.preview }}\" \\\n  --scratch \"{{ scratch_dir }}\"\
+    \ \\\n  --config \"{{ params.configpath }}\" \\\n  \"${OVERRIDES[@]}\" \\\n  \"\
+    ${FLOW[@]}\"\n"
+  working_dir: .
+idempotency:
+  marker: '{{ outputs.initial_state }}/.hololab-done'
+progress:
+  stdout_regex: \[ITER (\d+)/(\d+)\]
+previews:
+- id: iteration_0_comparison
+  type: image
+  path: '{{ outputs.preview }}'

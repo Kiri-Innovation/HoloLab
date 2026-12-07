@@ -11,8 +11,10 @@ def test_colmap4d_declaration_and_default():
     explicit = OutputPreview(viewer="text", member="notes.txt")
     assert infer_preview_for_output(explicit, ["colmap4d"]) is explicit
     assert infer_preview_for_output(None, ["colmap4d-cams"]) == OutputPreview(viewer="colmap4d", member=".", options={"cams_only": True})
-    for component in ["colmap4d-point-cloud", "colmap4d-images"]:
-        assert infer_preview_for_output(None, [component]) is None
+    assert infer_preview_for_output(None, ["colmap4d-point-cloud"]) is None
+    images = infer_preview_for_output(None, ["colmap4d-images"])
+    assert images and images.viewer == "image-sequence"
+    assert images.entry and images.entry.startswith("/api/types/colmap4d-images/assets/viewer.html?v=")
 
 
 def test_existing_handle_get_infers_preview_without_rerunning_pack():

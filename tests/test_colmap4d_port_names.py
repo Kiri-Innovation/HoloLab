@@ -7,7 +7,7 @@ from hololab.manifest.render import RenderContext, render_manifest
 ROOT=Path(__file__).resolve().parents[1]
 class Ports(unittest.TestCase):
     def test_public_ports_and_render(self):
-        paths=[ROOT.parent/'tryouts/mega-sam/packs/megasam-track@0.7.0',
+        paths=[ROOT/'tests/fixtures/integration-packs/megasam-track',
                ROOT/'community_packs/merge-colmap4d@0.4.0',
                ROOT/'community_packs/frames-to-colmap4d@0.1.0',
                ROOT/'community_packs/colmap4d-split@0.1.0']

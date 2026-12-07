@@ -176,7 +176,7 @@ def test_catalog_refresh_preserves_node_identity_when_hash_matches() -> None:
     # hash matches. Grep the file for the exact expression — a whitespace
     # variant is fine, but the semantic ``manifest_hash === ... .manifest_hash``
     # equality has to be present in the same file.
-    assert re.search(r"manifest_hash\s*===\s*[^;]*?\.manifest_hash", body), (
+    assert re.search(r"manifest_hash\s*!==\s*data\.pack\.manifest_hash", body), (
         "catalog-refresh effect must gate the identity update on "
         "``manifest_hash`` equality — without it, every WS "
         "node_online/node_offline refetches the catalog, mints fresh "
@@ -209,23 +209,10 @@ def test_run_node_handler_captures_snapshot_id() -> None:
     m = re.search(r"RUN_NODE_EVENT,\s*onRun\b", body)
     assert m, "could not locate window.addEventListener(RUN_NODE_EVENT, onRun) in App.tsx"
 
-    # Locate the dispatchNode call and extract its .then() argument body.
-    # Explicit file saves wrap dispatch in a promise before its result callback.
-    assert "saveRecipeRef.current().then(() => dispatchNode(wid, graph_node_id))" in body
-    dn_match = re.search(r"dispatchNode\(wid,\s*graph_node_id\)\)?\.then\(", body)
-    assert dn_match, "could not find dispatchNode(wid, graph_node_id).then( in App.tsx"
-    # Walk parens to extract the full .then(...) argument.
-    i = dn_match.end()
-    depth = 1
-    start = i
-    while i < len(body) and depth > 0:
-        ch = body[i]
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-        i += 1
-    then_arg = body[start : i - 1]
+    handler = body[:m.start()]
+    save = handler.rindex("saveRecipeRef.current().then(async () => {")
+    dispatch = handler.index("await dispatchNode(wid, graph_node_id)", save)
+    then_arg = handler[dispatch:]
 
     assert "setLatestSnapshotId" in then_arg, (
         "RUN_NODE_EVENT handler must call setLatestSnapshotId(result.snapshot_id) "

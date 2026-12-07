@@ -166,7 +166,7 @@ def test_http_graph_and_resolve_share_additive_contract(tmp_path, monkeypatch):
     graph, packs = graph_fixture()
     catalog = [dict(name=k[0], version=k[1], **asdict(p)) for k, p in packs.items()]
     with TestClient(create_app(db_path=tmp_path / "ir.sqlite")) as client:
-        monkeypatch.setattr(client.app.state.registry, "catalog_json", lambda: catalog)
+        monkeypatch.setattr(client.app.state.registry, "catalog_json", lambda **_: catalog)
 
         async def seed():
             await client.app.state.workflows.save_draft(
@@ -244,12 +244,23 @@ def test_http_run_validation_uses_same_derived_dimensions(tmp_path, monkeypatch)
     from fastapi.testclient import TestClient
 
     from hololab.gateway.app import create_app
+    from hololab.protocol.messages import PackInventoryEntry
+    from tests.test_frozen_execution import setup
 
     graph, packs = graph_fixture()
     graph.nodes[0].params["dims"] = ["frame", "other"]
     catalog = [dict(name=k[0], version=k[1], **asdict(p)) for k, p in packs.items()]
+    catalog[0]["params"] = {"dims": {"type": "list[str]", "default": ["frame", "cam"]}}
     with TestClient(create_app(db_path=tmp_path / "run-validation.sqlite")) as client:
-        monkeypatch.setattr(client.app.state.registry, "catalog_json", lambda: catalog)
+        app, _, _, _ = setup(client, tmp_path)
+        session = app.state.registry.get_session("node")
+        session.packs = [
+            PackInventoryEntry(name=name, version=version, manifest_hash="fixture")
+            for name, version in packs
+        ]
+        for node in graph.nodes:
+            node.assigned_node_id = "node"
+        monkeypatch.setattr(client.app.state.registry, "catalog_json", lambda **_: catalog)
 
         async def seed():
             await client.app.state.workflows.save_draft(
@@ -259,6 +270,7 @@ def test_http_run_validation_uses_same_derived_dimensions(tmp_path, monkeypatch)
         client.portal.call(seed)
         result = client.post("/api/workflows/validation/run", json={})
         assert result.status_code == 422, result.text
+        assert isinstance(result.json()["detail"], dict), result.text
         error = next(
             i["message"] for i in result.json()["detail"]["issues"] if i["where"] == "edge:dt"
         )

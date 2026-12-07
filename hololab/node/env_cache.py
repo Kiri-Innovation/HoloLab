@@ -24,8 +24,10 @@ debugging.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import signal
 from pathlib import Path
 
 from hololab.logging import get_logger
@@ -96,12 +98,21 @@ async def snapshot_env(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=_daemon_env(),
+        **({"start_new_session": True} if os.name == "posix" else {}),
     )
+    communication = asyncio.create_task(proc.communicate())
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
-    except asyncio.TimeoutError as exc:
-        with __import__("contextlib").suppress(ProcessLookupError):
-            proc.kill()
+        stdout, stderr = await asyncio.wait_for(asyncio.shield(communication), timeout=timeout_s)
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        with contextlib.suppress(ProcessLookupError):
+            if os.name == "posix":
+                # A launcher descendant can still own the child's pipes.
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        await communication
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         raise RuntimeError(f"env snapshot for {prefix!r} timed out after {timeout_s:.0f}s") from exc
 
     if proc.returncode != 0:

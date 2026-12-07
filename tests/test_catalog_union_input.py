@@ -1,5 +1,6 @@
 """Catalog transport must preserve union inputs for full workflow validation."""
 
+from hololab.protocol.messages import PackInventoryEntry
 from types import SimpleNamespace
 
 import pytest
@@ -58,7 +59,7 @@ def test_union_survives_catalog_and_validates(tmp_path, tags, arrayed, valid):
         path.parent.mkdir()
         path.write_text(yaml.safe_dump(data))
         packs.append(
-            SimpleNamespace(
+            PackInventoryEntry(
                 name=data["name"],
                 version="0.0.1",
                 manifest_hash="test",

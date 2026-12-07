@@ -53,7 +53,7 @@ def test_http_import_accepts_missing_dependencies_but_rejects_schema(tmp_path):
         wid = response.json()["workflow_id"]
         detail = client.get(f"/api/workflows/{wid}").json()
         assert detail["graph"]["nodes"][0]["assigned_node_id"] is None
-        assert any(i["code"] == "missing_package" for i in detail["recipe_issues"])
+        assert any(i["code"] == "missing_package" for i in response.json()["issues"])
         exported = client.get(f"/api/workflows/{wid}/recipe")
         assert exported.status_code == 200 and json.loads(exported.text)["schema_version"] == 1
         document["schema_version"] = 99

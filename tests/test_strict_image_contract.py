@@ -177,6 +177,7 @@ async def test_bypass_wire_directory_is_rejected_before_executor(tmp_path, monke
         return_value={"images": str(tmp_path), "cams": str(tmp_path)}
     )
     node._send_job_fail = AsyncMock()
+    node._send = AsyncMock()
     executor = AsyncMock()
     monkeypatch.setattr(mod, "run_subprocess", executor)
     monkeypatch.setattr(mod, "_preflight_resources", lambda *a, **k: None)
@@ -186,6 +187,7 @@ async def test_bypass_wire_directory_is_rejected_before_executor(tmp_path, monke
             workflow_id="w",
             algorithm_name=manifest.name,
             algorithm_version=manifest.version,
+            params={name: spec.default for name, spec in manifest.params.items()},
         ),
         asyncio.Event(),
     )

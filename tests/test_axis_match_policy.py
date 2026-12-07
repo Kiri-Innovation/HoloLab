@@ -107,6 +107,7 @@ def test_real_merge_stg_graph_validation_and_api_contract(strict):
 
 
 def test_manifest_catalog_and_http_graph_preserve_input_policy(tmp_path):
+    from hololab.protocol.messages import PackInventoryEntry
     from types import SimpleNamespace
 
     from fastapi.testclient import TestClient
@@ -138,7 +139,7 @@ exec:
   shell: echo hello
 """)
     with TestClient(create_app(db_path=tmp_path / "axis.sqlite")) as client:
-        pack = SimpleNamespace(
+        pack = PackInventoryEntry(
             name="demo",
             version="0.1.0",
             manifest_hash="hash",

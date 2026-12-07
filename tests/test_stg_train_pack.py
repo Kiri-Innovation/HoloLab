@@ -1,17 +1,12 @@
-"""``k4d/stg-train@0.4.10`` consumes the portable state created by ``k4d/stg-init``."""
+"""``k4d/stg-train@0.4.20`` consumes the portable state created by ``k4d/stg-init``."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from hololab.manifest import RenderContext, load_manifest, render_manifest
 
-_MANIFEST = Path("/cloud/cloud-ssd1/Kiri4DGS/SpacetimeGaussians/packs/stg-train/manifest.yaml")
-
-if not _MANIFEST.exists():
-    pytest.skip("needs SpacetimeGaussians checkout at local path", allow_module_level=True)
+_MANIFEST = Path(__file__).parent / "fixtures/integration-packs/stg/packs/stg-train/manifest.yaml"
 
 
 def _load() -> object:
@@ -22,7 +17,7 @@ def _load() -> object:
 def test_manifest_declares_split_state_contract() -> None:
     m = _load()
     assert m.name == "k4d/stg-train"
-    assert m.version == "0.4.10"
+    assert m.version == "0.4.20"
     assert set(m.inputs) == {"state", "supervision"}
     assert m.inputs["state"].tags == ["stg-training-state"]
     assert m.inputs["supervision"].tags == ["stg-supervision"]

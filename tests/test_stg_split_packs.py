@@ -7,7 +7,7 @@ import pytest
 
 from hololab.manifest import RenderContext, load_manifest, render_manifest
 
-ROOT = Path("/cloud/cloud-ssd1/Kiri4DGS/SpacetimeGaussians")
+ROOT = Path(__file__).parent / "fixtures/integration-packs/stg"
 SPLIT_MANIFESTS = tuple(sorted((ROOT / "packs").glob("stg-*/manifest.yaml")))
 
 
@@ -42,6 +42,7 @@ def test_init_renders_when_optional_flow_is_unwired() -> None:
                 "preview": "/tmp/preview.png",
             },
             params={
+                **{name: spec.default for name, spec in manifest.params.items()},
                 "configpath": "configs/n3d_full/stg_state_default.json",
                 "resolution": 2,
             },

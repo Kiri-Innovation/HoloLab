@@ -21,7 +21,7 @@ VARIANTS = (
 
 def test_manifest_accepts_complete_input_union() -> None:
     manifest, _ = load_manifest(
-        Path(__file__).parents[2] / "SpacetimeGaussians" / "packs" / "stg-init" / "manifest.yaml"
+        Path(__file__).parent / "fixtures/integration-packs/stg/packs/stg-init/manifest.yaml"
     )
     assert [variant.tags for variant in manifest.inputs["colmap_4d"].any_of] == [
         ["colmap4d"],
@@ -47,7 +47,7 @@ def test_compatible_accepts_either_union_variant_only() -> None:
     assert render_type(target) == "colmap4d | arrayed[frame]<colmap-folder>"
 
 
-def test_resolved_input_preserves_union_and_fanout_is_rejected() -> None:
+def test_resolved_input_preserves_union_when_mapped_over_an_outer_axis() -> None:
     port = InputPortView(tags=(), required=True, arrayed=False, any_of=VARIANTS)
     pack = PackHandle(
         inputs={"colmap_4d": port},
@@ -65,14 +65,19 @@ def test_resolved_input_preserves_union_and_fanout_is_rejected() -> None:
     types, _ = resolved_port_types(
         node, pack, graph, {node.id: node}, {("stg-init", "0.3.1"): pack}
     )
-    assert render_type(types.inputs["colmap_4d"].views.aggregate).startswith("colmap4d | ")
+    assert render_type(types.inputs["colmap_4d"].views.aggregate) == (
+        "arrayed<colmap4d | arrayed[frame]<colmap-folder>>"
+    )
+    assert render_type(types.inputs["colmap_4d"].views.invocation) == (
+        "colmap4d | arrayed[frame]<colmap-folder>"
+    )
     issues = validate_snapshot(
         graph,
         packs_by_key={("stg-init", "0.3.1"): pack},
         online_node_ids={"worker"},
         packs_offered_by_node={"worker": {("stg-init", "0.3.1")}},
     )
-    assert any("arrayed_toggle cannot be enabled" in issue.message for issue in issues)
+    assert not any("arrayed_toggle cannot be enabled" in issue.message for issue in issues)
 
 
 def test_same_shape_union_maps_one_outer_camera_axis() -> None:

@@ -185,6 +185,7 @@ def test_variable_edit_drives_analysis_dispatch_and_frozen_snapshot(tmp_path, mo
 
     from hololab.gateway.app import create_app
     from hololab.gateway.execution import _dispatch_job, dispatch_graph_node
+    from hololab.gateway.handles import Handle
     from hololab.gateway.preparation import analyze_execution, prepare_execution
     from hololab.gateway.workflows import GraphEdge
     from hololab.manifest.path_params import resolve_path_params
@@ -226,27 +227,44 @@ def test_variable_edit_drives_analysis_dispatch_and_frozen_snapshot(tmp_path, mo
             snapshot = await app.state.workflows.create_snapshot(
                 workflow_id=row.workflow_id, graph=frozen
             )
+            artifact = "upstream-result"
             for node in frozen.nodes:
-                await _dispatch_job(
+                job_id = await _dispatch_job(
                     registry=app.state.registry,
                     store=app.state.jobs_store,
                     hub=app.state.hub,
                     snapshot_id=snapshot.snapshot_id,
                     workflow_id=row.workflow_id,
                     gnode=node,
-                    input_handles={},
+                    input_handles={"in": artifact} if node.id == "b" else {},
                     snapshot_jobs=app.state.snapshot_jobs,
                 )
+                if node.id == "a":
+                    await app.state.handles.register(
+                        Handle(
+                            handle_id=artifact,
+                            node_id="node",
+                            job_id=job_id,
+                            path=str(tmp_path / "upstream.txt"),
+                            storage="file",
+                            tags=["text"],
+                            output_port_name="out",
+                        )
+                    )
             before = (
                 await app.state.workflows.get_snapshot(snapshot.snapshot_id)
             ).graph.model_dump_json()
+            original = await analyze_execution(app, row.workflow_id, row.graph)
+            assert original["staleness"] == {"a": None, "b": None}
             graph.variable_values["dataset_dir"] = str(tmp_path / "second")
             saved = await app.state.workflows.save_draft(
                 workflow_id=row.workflow_id, name="variables", graph=graph
             )
             analysis = await analyze_execution(app, row.workflow_id, saved.graph)
             assert analysis["staleness"]["a"]["kind"] == "self_dirty"
-            assert analysis["staleness"]["b"]["kind"] == "upstream_dirty"
+            # A result computed from a rejected producer cannot remain selected.
+            assert analysis["staleness"]["b"]["kind"] == "self_dirty"
+            assert not analysis["canvas_jobs"]
             effective = analysis["graph"]["nodes"][0]["params"]
             assert effective["path"] == str(tmp_path / "second")
             outcome = await dispatch_graph_node(
@@ -296,9 +314,14 @@ def test_deleted_variable_blocks_prepare_before_dispatch(tmp_path):
 
         row = client.portal.call(save)
         response = client.post(f"/api/workflows/{row.workflow_id}/prepare", json={})
-        assert response.status_code == 422
-        assert "deleted_iterations" in response.json()["detail"]
-        assert "未声明" in response.json()["detail"]
+        assert response.status_code == 200
+        blockers = response.json()["run_blockers"]
+        assert any("deleted_iterations" in message and "未声明" in message for message in blockers)
+        strict = client.post(
+            f"/api/workflows/{row.workflow_id}/prepare", json={"node_id": graph.nodes[0].id}
+        )
+        assert strict.status_code == 422
+        assert "deleted_iterations" in strict.json()["detail"]
         assert received == []
 
 

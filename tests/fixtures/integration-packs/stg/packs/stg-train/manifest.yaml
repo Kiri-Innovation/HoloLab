@@ -1,0 +1,248 @@
+apiVersion: hololab.dev/v1
+kind: Algorithm
+name: k4d/stg-train
+version: 0.4.20
+description: Advance a portable STG training state with private live diagnostics.
+root: ../..
+cold:
+- thirdparty/gaussian_splatting/
+- thirdparty/mmcv/mmcv/
+- thirdparty/mmcv/requirements/
+- thirdparty/mmcv/setup.py
+- thirdparty/mmcv/setup.cfg
+- thirdparty/mmcv/requirements.txt
+- thirdparty/mmcv/MANIFEST.in
+external_code:
+- role: viewer
+  path: ../Utils/STG_Viewer
+  declared: true
+  covered: false
+- role: editable
+  path: ../packages/HoloViewerPy
+  declared: true
+  covered: false
+- role: editable-native
+  module: simple_knn
+  declared: true
+  covered: false
+- role: conda-native
+  module: diff_gaussian_rasterization_ch3
+  declared: true
+  covered: false
+source_entry: stg_state.py
+category: gaussian-recon/spacetime-gaussian
+docs: 'Reads both legacy supervision and STG sharded supervision v1 (stg-init>=0.3.9).
+
+  Continues only a split `stg-training-state`. `iterations` means additional
+
+  global training iterations. Model and data configuration stay in the incoming
+
+  state. Named strategy defaults match stg_state_default.json and override the
+
+  incoming strategy values. `param_overrides` applies last (one KEY=VALUE per
+
+  line), accepts only strategy keys, and persists in the output state.
+
+  Densification windows and reset intervals use global iteration numbers. Comparison
+  images are viewer-private files in
+
+  the state artifact, not a separately wireable output.
+
+  Accepts stg-init 0.3.11 scale/preview settings. Restored checkpoint scales are
+
+  never capped again; the source-point overlay is init-only.
+
+  Periodic comparisons retain the Gaussian/GT pair, with display-only size cap
+
+  and bounded asynchronous PNG writes. Full-resolution metrics and LPIPS cap are unchanged.
+
+  '
+inputs:
+  state:
+    tags:
+    - stg-training-state
+  supervision:
+    tags:
+    - stg-supervision
+params:
+  lambda_sil:
+    type: float
+    default: 0.0
+    min: 0.0
+    description: GT alpha upper-bound penalty on rendered coverage; 0 disables, no
+      mask skips. Independent of pruning. Adds one rasterization per masked view.
+  lazy_load_images:
+    type: bool
+    default: false
+    description: Decode GT on first access. CPU lazy cache has no window eviction
+      and can grow to the full dataset.
+  gtisint8:
+    type: int
+    default: 0
+    min: 0
+    max: 1
+    description: 'GT RGB cache precision: 0=float (full precision), 1=uint8 (quarter
+      of fp32 memory). Large datasets should use 1.'
+  image_load_workers:
+    type: int
+    default: 6
+    min: 1
+    max: 64
+    description: CPU eager image decode threads. Camera construction stays on the
+      main thread.
+  image_load_queue_size:
+    type: int
+    default: 6
+    min: 1
+    max: 128
+    description: Maximum outstanding decode tasks including completed results. Effective
+      concurrency is min(threads, capacity).
+  iterations:
+    type: int
+    default: 500
+    min: 1
+    description: Additional iterations; K + iterations is the output state iteration.
+  save_cam:
+    type: int
+    default: 5
+    min: 0
+    description: Diagnostic render camera; does not alter model configuration.
+  preview_every:
+    type: int
+    default: 100
+    min: 0
+    description: Write a comparison at every global iteration multiple; 0 disables
+      new periodic images.
+  densify_until_iter:
+    type: int
+    default: 5000
+    description: 'Stage strategy override: densify_until_iter; uses global iterations
+      where applicable.'
+  densify_grad_threshold:
+    type: float
+    default: 8.0e-05
+    description: 'Stage strategy override: densify_grad_threshold; uses global iterations
+      where applicable.'
+  opthr:
+    type: float
+    default: 0.003
+    description: 'Stage strategy override: opthr; uses global iterations where applicable.'
+  prune_z_min:
+    type: float
+    default: 1.0
+    description: 'Stage strategy override: prune_z_min; uses global iterations where
+      applicable.'
+  opacity_reset_interval:
+    type: int
+    default: 1700
+    description: 'Stage strategy override: opacity_reset_interval; uses global iterations
+      where applicable.'
+  percent_dense:
+    type: float
+    default: 0.05
+    description: 'Stage strategy override: percent_dense; uses global iterations where
+      applicable.'
+  lambda_dssim:
+    type: float
+    default: 0.3
+    description: 'Stage strategy override: lambda_dssim; uses global iterations where
+      applicable.'
+  raystart:
+    type: float
+    default: 0.7
+    description: 'Stage strategy override: raystart; uses global iterations where
+      applicable.'
+  param_overrides:
+    type: string
+    default: ''
+    optional: true
+    description: 'Extra strategy KEY=VALUE overrides, one per line, applied last.
+      Allowed: densify_until_iter, densify_grad_threshold, densify, densification_interval,
+      desicnt, percent_dense, opthr, prune_z_min, opacity_reset_interval, lambda_dssim,
+      raystart. Structural keys are forbidden.'
+outputs:
+  state:
+    tags:
+    - stg-training-state
+    - stg_model
+    description: Advanced STG state containing checkpoint, model, and viewer-private
+      diagnostics.
+node_viewers:
+- id: training_diagnostics
+  title: 训练诊断
+  default: true
+  renderer: iframe
+  entry: viewers/training-diagnostics/index.html
+  history_output: state
+  history_index: previews/index.json
+  live_globs:
+  - '{{ outputs.state }}/previews/iter_*.png'
+  - '{{ outputs.state }}/save_cam/iter*_ssim.png'
+hide_default_output_previews: true
+requires:
+  packages:
+  - torch
+  - torchvision
+  - numpy
+  - opencv-python
+  - tqdm
+  - matplotlib
+  - pillow
+  - plyfile
+  - natsort
+  - scipy
+  - kornia
+  - mmengine
+  - colmap4d>=1.0.4
+  package_indexes:
+    torch: https://download.pytorch.org/whl/cu128
+    torchvision: https://download.pytorch.org/whl/cu128
+  package_checks:
+    torch:
+      module: torch
+      attribute: version.cuda
+      truthy: true
+  gpu:
+    vram_gb: 12
+setup:
+  script: setup/pack-setup.sh
+  shell: bash
+  needs:
+  - cuda-toolkit
+  - cxx-compiler
+  modules:
+  - diff_gaussian_rasterization_ch3
+  - simple_knn
+  - mmcv
+runtime:
+  env: kiri
+  gpu:
+    required: true
+    vram_gb_min: 12
+  resources:
+    scratch_gb: 8.0
+    mem_gb: 12.0
+    gpu_mem_gb: 16.0
+exec:
+  shell: "set -euo pipefail\nOVERRIDES=(\n  --set \"densify_until_iter={{ params.densify_until_iter\
+    \ }}\"\n  --set \"densify_grad_threshold={{ params.densify_grad_threshold }}\"\
+    \n  --set \"opthr={{ params.opthr }}\"\n  --set \"prune_z_min={{ params.prune_z_min\
+    \ }}\"\n  --set \"opacity_reset_interval={{ params.opacity_reset_interval }}\"\
+    \n  --set \"percent_dense={{ params.percent_dense }}\"\n  --set \"lambda_dssim={{\
+    \ params.lambda_dssim }}\"\n  --set \"raystart={{ params.raystart }}\"\n)\n{%\
+    \ for line in (params.get(\"param_overrides\") or \"\").splitlines() if line.strip()\
+    \ %}\nOVERRIDES+=(--set '{{ line.strip() | replace(\"'\", \"'\\\"'\\\"'\") }}')\n\
+    {% endfor %}\npython {{ package_root }}/stg_state.py train \\\n  --state \"{{\
+    \ inputs.state }}\" \\\n  --supervision \"{{ inputs.supervision }}\" \\\n  --output\
+    \ \"{{ outputs.state }}\" \\\n  --scratch \"{{ scratch_dir }}\" \\\n  --iterations\
+    \ {{ params.iterations }} \\\n  --save-cam {{ params.save_cam }} \\\n  --preview-every\
+    \ {{ params.preview_every }} \\\n  --lambda_sil {{ params.lambda_sil }} \\\n \
+    \ --gtisint8 {{ params.gtisint8 }} \\\n  --image-load-workers {{ params.image_load_workers\
+    \ }} \\\n  --image-load-queue-size {{ params.image_load_queue_size }} \\\n  {%\
+    \ if params.lazy_load_images %}--lazy-load-images{% endif %} \\\n  \"${OVERRIDES[@]}\"\
+    \n"
+  working_dir: .
+idempotency:
+  marker: '{{ outputs.state }}/.hololab-done'
+progress:
+  stdout_regex: \\[ITER (\\d+)/(\\d+)\\]

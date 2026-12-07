@@ -28,10 +28,10 @@ from hololab.manifest.schema import OutputPreview
 # ---------------------------------------------------------------------------
 
 
-def test_explicit_preview_wins_over_registry() -> None:
+def test_strict_image_preview_overrides_explicit_text() -> None:
     explicit = OutputPreview(viewer="text", member=None)
     got = infer_preview_for_output(explicit, ["image"])
-    assert got is explicit
+    assert got == OutputPreview(viewer="image", options={"image_type": True})
 
 
 def test_image_tag_infers_direct_file_preview() -> None:

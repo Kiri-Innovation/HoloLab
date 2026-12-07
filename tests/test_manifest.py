@@ -164,15 +164,17 @@ def test_output_preview_member_is_optional_for_dir(tmp_path: Path) -> None:
     assert preview.member == "log.txt"
 
 
-def test_output_preview_rejects_unknown_viewer(tmp_path: Path) -> None:
-    """Viewer is a closed vocabulary — a typo should hard-fail at load."""
+def test_output_preview_preserves_extension_viewer(tmp_path: Path) -> None:
+    """Pack-defined viewers retain their plugin identifier and entry."""
 
     data = dict(VALID_MANIFEST)
     data["outputs"] = {
-        "model": {"tags": ["stg_model"], "preview": {"viewer": "hologram"}},
+        "model": {"tags": ["stg_model"], "preview": {"viewer": "hologram", "entry": "viewer.html"}},
     }
-    with pytest.raises(ValueError):
-        load_manifest(_write(tmp_path, data))
+    manifest, _ = load_manifest(_write(tmp_path, data))
+    preview = manifest.outputs["model"].preview
+    assert preview is not None and preview.viewer == "hologram"
+    assert preview.entry == "viewer.html"
 
 
 def test_output_preview_ignores_extra_keys(tmp_path: Path) -> None:

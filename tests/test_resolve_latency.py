@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from hololab.protocol.messages import PackInventoryEntry
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -44,7 +45,7 @@ exec:
 """
     path.write_text(source)
     registry = NodeRegistry(None)
-    pack = SimpleNamespace(
+    pack = PackInventoryEntry(
         name="demo",
         version="0.1.0",
         manifest_hash="hash",

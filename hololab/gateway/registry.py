@@ -601,6 +601,9 @@ class NodeRegistry:
 
         types.refresh()
 
+        if keys is not None:
+            keys = {package_key(name, version) for name, version in keys}
+
         # (name, version) -> catalog entry
         by_key: dict[tuple[str, str], dict[str, Any]] = {}
 

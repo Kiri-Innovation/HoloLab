@@ -1,0 +1,150 @@
+apiVersion: hololab.dev/v1
+kind: Algorithm
+name: k4d/megasam-track
+version: 0.7.10
+description: Reconstruct video or frames directly as one complete timed colmap4d model.
+category: reconstruction/megasam
+arrayable: false
+source_entry: packs/megasam-track/adapter.py
+docs: Native MegaSAM chain followed by the pinned merge-colmap4d@0.3.0 array validation
+  and byte-preserving assembly. Outputs one complete model; use col4d/colmap4d-split
+  for components. Timing semantics and input parameters match 0.6.1. See README.md
+  for validation coverage.
+inputs:
+  frames:
+    description: One video-source or a flat frame-labelled image array.
+    any_of:
+    - tags:
+      - video-source
+      arrayed: false
+      storage: dir
+    - tags:
+      - image
+      arrayed: true
+      dim_labels:
+      - frame
+      storage: dir
+params:
+  skip:
+    type: int
+    default: 1
+    min: 1
+    description: 每 N 个输入帧保留一帧；按原输入索引计算时间，因此不必因本参数改变 frames_fps。
+  max_frames:
+    type: int
+    default: 0
+    min: 0
+    description: Maximum selected frames; zero means all.
+  depth_min:
+    type: float
+    default: 0.001
+    min: 0
+    description: Keep finite Z-depth strictly greater than this threshold.
+  pts_stride:
+    type: int
+    default: 2
+    min: 1
+    description: Pixel sampling stride in both axes.
+  timestamp_mode:
+    type: enum
+    default: pts_estimate
+    values:
+    - pts_estimate
+    - synthetic_uniform
+    description: 仅视频输入：pts_estimate 使用视频 PTS 近似每帧曝光中心；synthetic_uniform 按 fps_num/fps_den
+      合成均匀时间。两者均标注 estimated=true，不代表测得的曝光中心。图片数组始终使用 frames_fps 合成时间。
+  fps_num:
+    type: int
+    optional: true
+    min: 1
+    description: 仅视频 synthetic_uniform 模式：输入视频帧率的分子，须为正整数，与 fps_den 配合；pts_estimate
+      和图片数组不使用此值。
+  fps_den:
+    type: int
+    optional: true
+    min: 1
+    description: 仅视频 synthetic_uniform 模式：输入视频帧率的分母，须为正整数；例如 30000/1001 FPS。不自动推断。
+  frames_fps:
+    type: float
+    min: 1.0e-06
+    description: colmap4d 要求每帧有明确时间戳。图片数组按输入顺序以 i / fps（i 从 0 开始）生成时间，产物标注 synthetic_uniform
+      和 estimated=true。默认 30 FPS，适合不关心精确时间轴的情况；若来自视频，请填图片序列的等效帧率（上游抽帧降采样后应相应降低）。本包
+      skip 保留原输入索引，无需再调整此值。此参数只决定输出时间轴，不参与相机与深度重建。视频输入不使用此值：默认采用视频 PTS 近似曝光中心。必须为有限正数。
+    default: 30
+outputs:
+  colmap4d:
+    tags:
+    - colmap4d
+    storage: dir
+    arrayed: false
+requires:
+  python: '>=3.10,<3.13'
+  conda_packages:
+  - conda-forge::ffmpeg
+  - nvidia::cuda-nvcc=12.8.*
+  - nvidia::cuda-cudart-dev=12.8.*
+  - nvidia::cuda-cccl=12.8.*
+  - conda-forge::gcc_linux-64=13.*
+  - conda-forge::gxx_linux-64=13.*
+  packages:
+  - packaging
+  - jinja2
+  - PyYAML
+  - pydantic>=2
+  - colmap4d>=1.0.4
+  - wheel
+  - setuptools
+  - torch==2.8.0+cu128
+  - torchvision==0.23.0+cu128
+  - ninja
+  - numpy
+  - opencv-python
+  - pillow
+  - scipy
+  - tqdm
+  - matplotlib
+  - imageio
+  - timm
+  - einops
+  - kornia
+  - huggingface-hub
+  - transformers
+  - safetensors
+  - tensorboard
+  - open3d
+  - wandb
+  package_indexes:
+    torch: https://download.pytorch.org/whl/cu128
+    torchvision: https://download.pytorch.org/whl/cu128
+  package_checks:
+    torch:
+      module: torch
+      attribute: version.cuda
+      truthy: true
+runtime:
+  env: megasam
+  gpu:
+    required: true
+    vram_gb_min: 8
+  resources:
+    scratch_gb: 40
+    mem_gb: 16
+    gpu_mem_gb: 8
+exec:
+  typed:
+    api: 1
+    entry: adapter.py:track
+progress:
+  stdout_regex: \[ITER (\d+)/(\d+)\]
+root: ../..
+setup:
+  script: packs/megasam-track/setup.sh
+  shell: bash
+  needs:
+  - cuda-toolkit
+  - cxx-compiler
+  modules:
+  - torch
+  - droid_backends
+  - lietorch
+  - unidepth
