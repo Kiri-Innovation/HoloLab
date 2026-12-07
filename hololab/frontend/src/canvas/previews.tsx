@@ -37,7 +37,7 @@ import { NodeViewerFrame } from "./NodeViewerFrame";
 import { useCanvasContext } from "./CanvasContext";
 import { WORKFLOW_FACTORY_VIEW } from "./workflowFactoryView";
 import { versionedViewerUrl } from "./viewerBuild";
-import { useViewerInteraction, ViewerInteractionShield, viewerInteractionBorder, ViewerScrollRegion } from "./ViewerInteraction";
+import { useViewerInteraction, ViewerInteractionShield, viewerInteractionStyle, ViewerScrollRegion } from "./ViewerInteraction";
 
 // ---------------------------------------------------------------------------
 // Common shell
@@ -3873,7 +3873,8 @@ function Colmap3DPreview({
         style={{
           width: "100%",
           height: COLMAP_IFRAME_HEIGHT,
-          border: viewerInteractionBorder(activated),
+          boxSizing: "border-box",
+          ...viewerInteractionStyle(activated),
           borderRadius: "var(--radius-sm)",
           background: "#000",
           display: "block",

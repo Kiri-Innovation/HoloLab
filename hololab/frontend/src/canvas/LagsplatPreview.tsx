@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { useViewerInteraction, ViewerInteractionShield, viewerInteractionBorder } from "./ViewerInteraction";
+import { useViewerInteraction, ViewerInteractionShield, viewerInteractionStyle } from "./ViewerInteraction";
 import { useViewerBusFrame } from "./ViewerBus";
 import { useCanvasContext } from "./CanvasContext";
 
@@ -28,7 +28,7 @@ export function LagsplatPreview({ baseUrl }: { baseUrl: string }) {
         title="LaGSplat Viewer"
         src="/lagsplat-viewer.html"
         scrolling="no"
-        style={{ display: "block", width: "100%", height: "100%", boxSizing: "border-box", border: viewerInteractionBorder(activated), borderRadius: "var(--radius-sm)" }}
+        style={{ display: "block", width: "100%", height: "100%", boxSizing: "border-box", ...viewerInteractionStyle(activated), borderRadius: "var(--radius-sm)" }}
       />
       {!activated && <ViewerInteractionShield activate={activate} forwardCanvasDrag />}
     </div>

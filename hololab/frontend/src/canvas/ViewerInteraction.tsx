@@ -1,5 +1,5 @@
 import { isPreviewFullscreen } from "./PreviewFullscreen";
-import { useEffect, useRef, useState, type ReactNode, type RefObject, type MouseEvent as ReactMouseEvent } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject, type MouseEvent as ReactMouseEvent } from "react";
 
 const SCROLL_GATE_ID = "hololab-host-scroll-gate";
 /** Host-only stylesheet; removed verbatim on focus, without editing pack CSS. */
@@ -87,8 +87,23 @@ export function useViewerInteraction(enabled = true, iframeRef?: RefObject<HTMLI
   return { wrapperRef, activated, activate, onFrameLoad: () => frameLoad.current() };
 }
 
+export const VIEWER_INTERACTION_BORDER_PX = 1;
+
+/** Keep border width constant across inactive/active states so activation never
+ * shrinks inner content boxes or triggers subpixel/1px overflow scrollbars. */
 export function viewerInteractionBorder(activated: boolean) {
-  return activated ? "1.5px solid var(--accent)" : "1px solid var(--border-strong)";
+  return activated
+    ? `${VIEWER_INTERACTION_BORDER_PX}px solid var(--accent)`
+    : `${VIEWER_INTERACTION_BORDER_PX}px solid var(--border-strong)`;
+}
+
+/** Layout-invariant focus styling shared across iframe and native viewer gates. */
+export function viewerInteractionStyle(activated: boolean): CSSProperties {
+  return {
+    border: viewerInteractionBorder(activated),
+    outline: activated ? "1px solid var(--accent)" : "none",
+    outlineOffset: activated ? "-1px" : undefined,
+  };
 }
 
 export function ViewerInteractionShield({ activate, forwardCanvasDrag = false }: {
@@ -122,7 +137,7 @@ export function ViewerScrollRegion({children, maxHeight}: {children: ReactNode; 
   return <div ref={wrapperRef} tabIndex={-1} data-viewer-interaction={activated ? "active" : "inactive"}
     data-wheel-owner={activated ? "local" : undefined}
     className={activated ? "nodrag nopan nowheel" : "nodrag"}
-    style={{position: "relative", outline: "none", border: viewerInteractionBorder(activated), borderRadius: "var(--radius-sm)"}}>
+    style={{position: "relative", ...viewerInteractionStyle(activated), borderRadius: "var(--radius-sm)"}}>
     <div style={{maxHeight, overflow: activated ? "auto" : "hidden"}}>{children}</div>
     {!activated && <ViewerInteractionShield activate={activate} forwardCanvasDrag />}
   </div>;

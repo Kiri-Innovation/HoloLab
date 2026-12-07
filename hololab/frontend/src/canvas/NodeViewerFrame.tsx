@@ -6,7 +6,7 @@ import type { WorkflowViewerView } from "../api";
 import { getHandleSummary, tailJobLog } from "../api";
 import { WORKFLOW_FACTORY_VIEW } from "./workflowFactoryView";
 import { versionedViewerUrl } from "./viewerBuild";
-import { useViewerInteraction, ViewerInteractionShield, viewerInteractionBorder } from "./ViewerInteraction";
+import { useViewerInteraction, ViewerInteractionShield, viewerInteractionStyle, VIEWER_INTERACTION_BORDER_PX } from "./ViewerInteraction";
 import { useViewerBusFrame } from "./ViewerBus";
 import { useCanvasContext } from "./CanvasContext";
 
@@ -22,8 +22,18 @@ export interface LiveViewerFrame {
 const DEFAULT_VIEWER_HEIGHT = 336;
 const MIN_VIEWER_HEIGHT = 160;
 const MAX_VIEWER_HEIGHT = 520;
+
+/** Convert an inner content height reported via ``hololab-viewer-resize`` into
+ * an iframe border-box height by accounting for the top + bottom 1px borders.
+ * Prevents exact-fit short viewers from overflowing by 2px when unlocked. */
+export function clampViewerFrameHeight(requested: number): number {
+  return Math.min(
+    MAX_VIEWER_HEIGHT,
+    Math.max(MIN_VIEWER_HEIGHT, Math.ceil(requested) + 2 * VIEWER_INTERACTION_BORDER_PX),
+  );
+}
 // Capture before workflow navigation canonicalizes the URL and drops its query.
-const DEBUG_VIEWERS = new URLSearchParams(window.location.search).get("debug") === "1";
+const DEBUG_VIEWERS = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("debug") === "1";
 
 /** A pack-owned iframe. It is a style/isolation boundary, not a sandbox for
  * mutually-hostile code: packs execute on the trusted developer node. */
@@ -203,7 +213,7 @@ export function NodeViewerFrame({
       if (squareViewport) return;
       const requested = Number(event.data.height);
       if (!Number.isFinite(requested)) return;
-      setViewerHeight(Math.min(MAX_VIEWER_HEIGHT, Math.max(MIN_VIEWER_HEIGHT, Math.ceil(requested))));
+      setViewerHeight(clampViewerFrameHeight(requested));
     }
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
@@ -393,7 +403,7 @@ export function NodeViewerFrame({
       title={viewer.title ?? viewer.id}
       sandbox="allow-scripts allow-same-origin"
       onLoad={() => { setLoaded(true); onFrameLoad(); connectViewerBus(); }}
-      style={{ width: "100%", height: squareViewport ? "auto" : viewerHeight, aspectRatio: squareViewport ? "1 / 1" : undefined, boxSizing: "border-box", border: viewerInteractionBorder(activated && (!squareViewport || !dualFocusReady || focusDomain === 'canvas')), borderRadius: "var(--radius-sm)", display: "block", background: "#101216" }}
+      style={{ width: "100%", height: squareViewport ? "auto" : viewerHeight, aspectRatio: squareViewport ? "1 / 1" : undefined, boxSizing: "border-box", ...viewerInteractionStyle(activated && (!squareViewport || !dualFocusReady || focusDomain === 'canvas')), borderRadius: "var(--radius-sm)", display: "block", background: "#101216" }}
     />
     {(!activated || (squareViewport && dualFocusReady && !focusDomain)) && <ViewerInteractionShield forwardCanvasDrag={!squareViewport} activate={(event) => {
       activate();
