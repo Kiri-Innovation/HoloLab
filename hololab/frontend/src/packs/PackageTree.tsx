@@ -25,7 +25,7 @@ export function PackageTree({items, selected, query, onSelect, displayName, sele
     setOpen(prev => ({...prev, ...Object.fromEntries(segments.map((_, i) => [segments.slice(0, i + 1).join('/'), true]))}));
   }, [selectedPath]);
   const render = (node: TreeNode<PackageTreeItem>): React.ReactNode => {
-    if (node.kind === 'view') return null;
+    if (node.kind === 'view' || node.kind === 'comment') return null;
     if (node.kind === 'leaf') {
       if (matches.active && !matches.matched.has(node.path)) return null;
       return <button key={node.path} className="hl-pack-leaf" disabled={disabled}

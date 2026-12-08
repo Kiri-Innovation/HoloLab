@@ -367,7 +367,7 @@ export interface RunNodeDetail {
 // forgets to call the callbacks. 20s is generous vs. the P99 dispatch
 // (<200ms) and short enough that a user staring at "…" gives up before
 // this fires.
-const DISPATCH_TIMEOUT_MS = 20_000;
+const DISPATCH_TIMEOUT_MS = 45_000;
 
 export function dispatchRunNode(
   graph_node_id: string,

@@ -69,7 +69,7 @@ def plan_migration(db_path: Path, workflows_dir: Path):
         residents = [
             n
             for n in graph.get("nodes", [])
-            if n.get("kind", "algorithm") != "view"
+            if n.get("kind", "algorithm") not in ("view", "comment")
             and n.get("operation") not in ("constant-float-array", "constant-vec3-array")
         ]
         physical = {n["id"]: n.get("assigned_node_id") or local.get(n["id"]) for n in residents}

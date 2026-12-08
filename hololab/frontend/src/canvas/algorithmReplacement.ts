@@ -157,7 +157,7 @@ export function replacementCandidatesFromConnections(
   return catalog.filter(candidate => !candidate.name.startsWith('@builtin/') &&
     incoming.every(edge => {
       const source = byId.get(edge.source);
-      return !!source && source.kind !== 'view' && sourceCompatible(source, edge.sourceHandle, candidate, edge.targetHandle);
+      return !!source && source.kind !== 'view' && source.kind !== 'comment' && sourceCompatible(source, edge.sourceHandle, candidate, edge.targetHandle);
     }) &&
     outgoing.every(edge => {
       const target = byId.get(edge.target);

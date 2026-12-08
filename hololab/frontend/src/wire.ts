@@ -625,8 +625,8 @@ export interface GraphNode {
   local_params?: string[];
   param_bindings?: Record<string, string>;
   id: string;
-  // Missing means algorithm for graphs saved before view stickers shipped.
-  kind?: "algorithm" | "view" | "intrinsic";
+  // Missing means algorithm for graphs saved before view/comment cards shipped.
+  kind?: "algorithm" | "view" | "comment" | "intrinsic";
   operation?: "array-assemble" | "constant-float-array" | "constant-vec3-array";
   assembly?: import("./canvas/assembly").AssemblyConfig;
   algorithm_name: string;

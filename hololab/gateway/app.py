@@ -2272,7 +2272,7 @@ def _mount_routes(app: FastAPI) -> None:
         required = (
             {body["node_id"]}
             if body.get("node_id")
-            else {n.id for n in graph.nodes if n.kind != "view"}
+            else {n.id for n in graph.nodes if n.kind not in ("view", "comment")}
         )
         try:
             prepared = await prepare_execution(
@@ -3100,6 +3100,8 @@ def _mount_routes(app: FastAPI) -> None:
             prepared,
             snapshot.snapshot_id,
             cleared={node.id for node in prepared.nodes},
+            selected=[],
+            include_outputs=False,
         )
 
         async def _run() -> None:
@@ -3666,7 +3668,9 @@ def _mount_routes(app: FastAPI) -> None:
         from hololab.gateway.canvas_jobs import canvas_jobs, materialize_current_results
 
         accepted_adoptions = {}
-        await canvas_jobs(app, old_snap.workflow_id, frozen, accepted_adoptions=accepted_adoptions)
+        selected = await canvas_jobs(
+            app, old_snap.workflow_id, frozen, accepted_adoptions=accepted_adoptions
+        )
         # This child is an execution plan. Only its retained producers may
         # inherit adoption; the source Run's authorization stays on that Run.
         frozen.execution.pop("result_adoption", None)
@@ -3684,7 +3688,12 @@ def _mount_routes(app: FastAPI) -> None:
         )
 
         inherited_outputs = await materialize_current_results(
-            app, old_snap.workflow_id, frozen, new_snapshot.snapshot_id, cleared=to_rerun
+            app,
+            old_snap.workflow_id,
+            frozen,
+            new_snapshot.snapshot_id,
+            cleared=to_rerun,
+            selected=selected,
         )
 
         async def _run() -> None:

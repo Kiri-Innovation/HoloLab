@@ -114,10 +114,10 @@ class GraphNode(ExtensionModel):
 
     id: str
     # ``kind`` deliberately lives in the persisted graph instead of being a
-    # frontend-only node type.  A view is a graph resident, but is never a
-    # pack instance or an execution unit.  Old graphs predate the field and
-    # are normalized to ``algorithm`` before validation.
-    kind: Literal["algorithm", "view", "intrinsic"] = "algorithm"
+    # frontend-only node type.  View and comment cards are graph residents,
+    # never pack instances or execution units.  Old graphs predate the field
+    # and are normalized to ``algorithm`` before validation.
+    kind: Literal["algorithm", "view", "comment", "intrinsic"] = "algorithm"
     operation: Literal["array-assemble", "constant-float-array", "constant-vec3-array"] | None = (
         None
     )
@@ -168,7 +168,7 @@ class GraphNode(ExtensionModel):
         self._preserve_null_extensions(data, info)
         from hololab.constants import is_constant
 
-        if self.kind == "view" or is_constant(self):
+        if self.kind in ("view", "comment") or is_constant(self):
             data.pop("device", None)
         return data
 
@@ -281,6 +281,21 @@ class GraphNode(ExtensionModel):
                 raise ValueError("algorithm nodes require algorithm_name and algorithm_version")
             if self.view_type is not None:
                 raise ValueError("algorithm nodes cannot declare view_type")
+        elif self.kind == "comment":
+            if self.algorithm_name is not None or self.algorithm_version is not None:
+                raise ValueError("comment nodes cannot declare an algorithm")
+            if self.view_type is not None:
+                raise ValueError("comment nodes cannot declare view_type")
+            if (
+                self.assigned_node_id is not None
+                or self.params
+                or self.port_values
+                or self.arrayed_toggle
+                or self.local_params
+            ):
+                raise ValueError(
+                    "comment nodes cannot have params, port_values, fan-out, local_params, or assigned_node_id"
+                )
         else:
             if self.algorithm_name is not None or self.algorithm_version is not None:
                 raise ValueError("view nodes cannot declare an algorithm")
@@ -289,6 +304,15 @@ class GraphNode(ExtensionModel):
             if self.assigned_node_id is not None or self.params:
                 raise ValueError("view nodes cannot have params or assigned_node_id")
         return self
+
+
+NON_EXECUTING_NODE_KINDS = ("view", "comment")
+
+
+def is_non_executing_node(node: GraphNode) -> bool:
+    """True for canvas-only functional cards (view, comment) that never execute."""
+
+    return node.kind in NON_EXECUTING_NODE_KINDS
 
 
 def is_task_node(node: GraphNode) -> bool:
@@ -513,6 +537,7 @@ class WorkflowStore:
         graph: WorkflowGraph,
         base_updated_ts: float | None = None,
         require_base_updated_ts: bool = False,
+        preserve_updated_ts: bool = False,
     ) -> WorkflowRow:
         """Upsert a workflow draft. Returns the persisted row.
 
@@ -543,7 +568,7 @@ class WorkflowStore:
         graph = draft_graph(graph)
         wid = workflow_id or str(uuid.uuid4())
         # A binding row is also the format marker, including an empty map.
-        devices = {n.id: n.assigned_node_id for n in graph.nodes if n.kind != "view"}
+        devices = {n.id: n.assigned_node_id for n in graph.nodes if not is_non_executing_node(n)}
         bindings = (
             {"_format": 2, "devices": devices, "variable_values": graph.variable_values}
             if graph.variables or graph.variable_values
@@ -592,17 +617,36 @@ class WorkflowStore:
                         # so the client's 409 body carries a consistent snapshot.
                         conflict_row = await self._read_row(conn, wid)
                         return
-            await conn.execute(
-                """
-                INSERT INTO workflows (workflow_id, name, draft_json, updated_ts, created_ts)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(workflow_id) DO UPDATE SET
-                    name=excluded.name,
-                    draft_json=excluded.draft_json,
-                    updated_ts=excluded.updated_ts
-                """,
-                (wid, name, graph_json, now, now),
-            )
+            if preserve_updated_ts and not need_existing_check:
+                async with conn.execute(
+                    "SELECT updated_ts FROM workflows WHERE workflow_id=?", (wid,)
+                ) as cur:
+                    existing_row = await cur.fetchone()
+                if existing_row is not None:
+                    await conn.execute(
+                        "UPDATE workflows SET name=?, draft_json=? WHERE workflow_id=?",
+                        (name, graph_json, wid),
+                    )
+                else:
+                    await conn.execute(
+                        """
+                        INSERT INTO workflows (workflow_id, name, draft_json, updated_ts, created_ts)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (wid, name, graph_json, now, now),
+                    )
+            else:
+                await conn.execute(
+                    """
+                    INSERT INTO workflows (workflow_id, name, draft_json, updated_ts, created_ts)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(workflow_id) DO UPDATE SET
+                        name=excluded.name,
+                        draft_json=excluded.draft_json,
+                        updated_ts=excluded.updated_ts
+                    """,
+                    (wid, name, graph_json, now, now),
+                )
             await conn.execute(
                 "INSERT INTO workflow_bindings VALUES (?, ?) ON CONFLICT(workflow_id) "
                 "DO UPDATE SET bindings_json=excluded.bindings_json",
@@ -962,17 +1006,56 @@ class WorkflowStore:
             ) as cur:
                 row = await cur.fetchone()
             # Cosmetic patches preserve raw fields and can change JSON
-            # formatting. Compare the document when the fast path differs.
+            # formatting or node-level cosmetic properties (position /
+            # preview_open / comment). Compare semantic snapshot evidence when
+            # the fast path differs, and retain any concurrent cosmetic patch
+            # applied to the snapshot while this Continue was in flight.
             baseline_json = baseline.graph.model_dump_json(exclude_none=True)
-            if not row or (
-                row[0] != baseline_json
-                and json.dumps(json.loads(row[0]), sort_keys=True)
-                != json.dumps(json.loads(baseline_json), sort_keys=True)
-            ):
+            cosmetic_keys = ("position", "preview_open", "comment")
+
+            def _without_node_cosmetics(doc: dict[str, Any]) -> dict[str, Any]:
+                out = dict(doc)
+                if isinstance(doc.get("nodes"), list):
+                    out["nodes"] = [
+                        {k: v for k, v in node.items() if k not in cosmetic_keys}
+                        if isinstance(node, dict)
+                        else node
+                        for node in doc["nodes"]
+                    ]
+                return out
+
+            live_doc: dict[str, Any] | None = None
+            if not row:
                 raise HTTPException(409, "Run evidence changed before Continue commit")
+            if row[0] != baseline_json:
+                live_doc = json.loads(row[0])
+                baseline_doc = json.loads(baseline_json)
+                if json.dumps(_without_node_cosmetics(live_doc), sort_keys=True) != json.dumps(
+                    _without_node_cosmetics(baseline_doc), sort_keys=True
+                ):
+                    raise HTTPException(409, "Run evidence changed before Continue commit")
+            to_write = graph
+            if live_doc is not None and isinstance(live_doc.get("nodes"), list):
+                live_cosmetics = {
+                    node["id"]: {k: node[k] for k in cosmetic_keys if k in node}
+                    for node in live_doc["nodes"]
+                    if isinstance(node, dict) and isinstance(node.get("id"), str)
+                }
+                if live_cosmetics:
+                    to_write = graph.model_copy(deep=True)
+                    for node in to_write.nodes:
+                        patched = live_cosmetics.get(node.id)
+                        if not patched:
+                            continue
+                        if "position" in patched and isinstance(patched["position"], dict):
+                            node.position = GraphPosition.model_validate(patched["position"])
+                        if "preview_open" in patched:
+                            node.preview_open = patched["preview_open"]
+                        if "comment" in patched:
+                            node.comment = patched["comment"]
             await conn.execute(
                 "UPDATE snapshots SET graph_json=? WHERE snapshot_id=?",
-                (graph.model_dump_json(exclude_none=True), sid),
+                (to_write.model_dump_json(exclude_none=True), sid),
             )
             # Rebuild only unprotected literal slots, including removed nodes.
             for table in ("snapshot_input_values", "snapshot_constants"):
@@ -1729,6 +1812,14 @@ def validate_snapshot(
                 )
             )
             continue
+        if src.kind == "comment" or tgt.kind == "comment":
+            issues.append(
+                ValidationIssue(
+                    where=f"edge:{edge.id}",
+                    message="comment nodes have no input or output ports",
+                )
+            )
+            continue
         # A view is a leaf sticker with precisely one input. It intentionally
         # accepts every runtime handle shape: the viewer dispatches from the
         # registered handle tags, not a fake ``any`` manifest port.
@@ -1834,6 +1925,8 @@ def validate_snapshot(
 
     # Rule 6: required inputs wired exactly once.
     for node in graph.nodes:
+        if node.kind == "comment":
+            continue
         if node.kind == "view":
             wires = incoming_edges.get((node.id, "in"), [])
             if len(wires) != 1:
@@ -1947,7 +2040,7 @@ def _mermaid_labels(graph: WorkflowGraph) -> dict[str, str]:
     by_algo: dict[str, int] = {}
     labels: dict[str, str] = {}
     for n in graph.nodes:
-        base = n.title or n.algorithm_name or "view"
+        base = n.title or n.algorithm_name or ("comment" if n.kind == "comment" else "view")
         seen = by_algo.get(base, 0)
         by_algo[base] = seen + 1
         # First occurrence gets the bare name; later ones get "algo#N".

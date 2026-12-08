@@ -60,6 +60,8 @@ export interface CanvasContextValue {
   onParamsChange?: (nodeId: string, patch: Record<string, unknown>) => void;
   onInlineValueChange?: (nodeId: string, port: string, value: unknown) => void;
   onInspectInput?: (nodeId: string, port: string) => void;
+  /** Persist plain-text changes for standalone ``kind: "comment"`` cards. */
+  onCommentNodeChange?: (nodeId: string, comment: string | null) => void;
   /** The workflow-wide default view, read once by each viewer at open time. */
   viewer_view: WorkflowViewerView | null;
   /** True once the server lookup completed (including an empty default). */

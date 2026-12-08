@@ -8,7 +8,7 @@ export function stable(value: unknown): string {
 }
 export function semanticGraph(graph: WorkflowGraph | null) {
   if (!graph) return null;
-  const nodes = graph.nodes.filter(n => n.kind !== 'view');
+  const nodes = graph.nodes.filter(n => n.kind !== 'view' && n.kind !== 'comment');
   const ids = new Set(nodes.map(n => n.id));
   return {
     // Pins participate in Gateway preparation; do not resolve defaults here.

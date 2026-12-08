@@ -1670,7 +1670,9 @@ async def _dispatch_graph_node(
     if is_constant(gnode):
         raise DispatchError("常量无需运行, 请运行消费节点")
     if gnode.kind not in ("algorithm", "intrinsic"):
-        raise DispatchError(f"graph node {graph_node_id!r} is a view and cannot be dispatched")
+        raise DispatchError(
+            f"graph node {graph_node_id!r} is a {gnode.kind} and cannot be dispatched"
+        )
 
     from hololab.gateway.preparation import (
         changed_nodes,
@@ -1926,7 +1928,7 @@ async def _dispatch_graph_node(
             # initial Continue, not a Fork to explain.
             graph.execution["fork_reason"] = fork_reason or {"kind": "unknown"}
         accepted_adoptions = {}
-        await canvas_jobs(app, workflow_id, graph, accepted_adoptions=accepted_adoptions)
+        selected = await canvas_jobs(app, workflow_id, graph, accepted_adoptions=accepted_adoptions)
         inherited = {
             nid: record for nid, record in accepted_adoptions.items() if nid not in cleared
         }
@@ -1946,7 +1948,13 @@ async def _dispatch_graph_node(
         # membership must never gain a different generation from another branch.
         materialize_started = time.monotonic()
         await materialize_current_results(
-            app, workflow_id, graph, target_snapshot_id, cleared=cleared
+            app,
+            workflow_id,
+            graph,
+            target_snapshot_id,
+            cleared=cleared,
+            selected=selected,
+            include_outputs=False,
         )
         materialize_s = time.monotonic() - materialize_started
     lineage_spans["materialize"] = materialize_s

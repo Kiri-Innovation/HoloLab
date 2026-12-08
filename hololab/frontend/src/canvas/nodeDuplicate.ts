@@ -3,7 +3,7 @@ import type { GraphEdge } from "../wire";
 import type { ViewNodeData } from "./ViewNode";
 import type { EdgeTypeCtx } from "./edgeLabels";
 import { validateConnection } from "./connectionValidation";
-import { algorithmNodeData } from "./nodeMeta";
+import { algorithmNodeData, commentNodeData } from "./nodeMeta";
 
 /** Duplicate editable draft configuration near its source. */
 export function duplicateNode(source: Node<Record<string, unknown>>, id: string): Node<Record<string, unknown>> {
@@ -12,6 +12,15 @@ export function duplicateNode(source: Node<Record<string, unknown>>, id: string)
   if (data) {
     const { runtime, previews, previewShards, nodeViewerFrames, previewRefreshToken, previewOpen, onPreviewToggle, readOnly, pinnedParams, staleness, ...copyable } = data;
     return { id, type: "algorithm", position, selected: true, data: structuredClone(copyable) };
+  }
+  if (commentNodeData(source.data)) {
+    return {
+      id,
+      type: "comment",
+      position,
+      selected: true,
+      data: { kind: "comment", comment: source.data.comment ?? null },
+    };
   }
   const view = source.data as ViewNodeData;
   return { id, type: "view", position, selected: true, dragHandle: ".hl-view-drag-handle", data: { kind: "view", title: view.title ?? null, comment: view.comment ?? null } };

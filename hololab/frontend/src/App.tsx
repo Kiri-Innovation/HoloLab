@@ -110,12 +110,16 @@ import {
   type RunNodeDetail,
 } from "./canvas/AlgorithmNode";
 import type { LiveViewerFrame } from "./canvas/NodeViewerFrame";
+import { CommentNode, type CommentNodeData } from "./canvas/CommentNode";
 import { ViewNode, type ViewNodeData } from "./canvas/ViewNode";
 import { NodeCommentField, normalizeNodeComment } from "./canvas/NodeCommentBanner";
 import { canvasDocumentTitle, DEFAULT_DOCUMENT_TITLE } from "./documentTitle";
 import {
   algorithmDataForNode,
   algorithmNodeData,
+  commentNodeData,
+  isCommentGraphNode,
+  isNonExecutingGraphNode,
   isViewGraphNode,
 } from "./canvas/nodeMeta";
 import { Artifacts } from "./Artifacts";
@@ -171,7 +175,7 @@ import {
   type RecentJobRow,
 } from "./canvas/RecentJobsPanel";
 
-const NODE_TYPES = { algorithm: ExecutableNode, view: ViewNode };
+const NODE_TYPES = { algorithm: ExecutableNode, view: ViewNode, comment: CommentNode };
 
 // Cheap value-level equality for the aggregated NodeRuntime so the
 // setNodes runtime-sync effect can keep node identity stable across
@@ -824,24 +828,33 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         // A graph node can have older attempts and fan-out shards; replacing
         // by graph node would let an unrelated generation steal the card.
         const currentSnapshotId = p.snapshot_id;
-        if (
-          p.workflow_id === workflowIdRef.current
-          && currentSnapshotId
-          && currentSnapshotId === latestSnapshotIdRef.current
-        ) {
-          setCanvasJobs((prev) => {
-            const index = prev.findIndex((job) => job.job_id === p.job_id);
-            if (index >= 0) {
-              const merged = mergeSnapshotJobUpdate([prev[index]], p)[0];
-              const next = prev.slice();
-              next[index] = { ...merged, snapshot_id: prev[index].snapshot_id };
-              return next;
-            }
-            return prev.concat({
-              ...mergeSnapshotJobUpdate([], p)[0],
-              snapshot_id: currentSnapshotId,
+        if (p.workflow_id === workflowIdRef.current && currentSnapshotId) {
+          if (currentSnapshotId === latestSnapshotIdRef.current) {
+            setCanvasJobs((prev) => {
+              const index = prev.findIndex((job) => job.job_id === p.job_id);
+              if (index >= 0) {
+                const merged = mergeSnapshotJobUpdate([prev[index]], p)[0];
+                const next = prev.slice();
+                next[index] = { ...merged, snapshot_id: prev[index].snapshot_id };
+                return next;
+              }
+              return prev.concat({
+                ...mergeSnapshotJobUpdate([], p)[0],
+                snapshot_id: currentSnapshotId,
+              });
             });
-          });
+          } else if (
+            p.graph_node_id &&
+            (dispatchInFlightByGraphNodeRef.current.has(p.graph_node_id) ||
+              p.state === "running" ||
+              p.state === "done")
+          ) {
+            // A Fork from another tab or from a slow dispatch whose HTTP
+            // response hasn't returned yet moved the head snapshot forward.
+            // Refresh so canvasJobs / analysis catch up instead of dropping
+            // the new snapshot's WS progress frames.
+            setSnapshotRefreshTick((tick) => tick + 1);
+          }
         }
         if (p.state === "running" && p.graph_node_id) {
           const wsReceivedAt = performance.now();
@@ -1296,7 +1309,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // node identities. See ``canvas/CanvasContext.ts``.
   const updateNodeParams = useCallback((nodeId: string, patch: Record<string, unknown>) => {
     setNodes(current => current.map(node => {
-      if (node.id !== nodeId || (node.data as ViewNodeData).kind === "view") return node;
+      if (node.id !== nodeId || (node.data as ViewNodeData).kind === "view" || commentNodeData(node.data)) return node;
       const data = node.data as AlgorithmNodeData;
       return { ...node, data: { ...data, params: mergeParameterPatch(data.pack, data.params ?? {}, patch) } };
     }));
@@ -1304,7 +1317,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
 
   const updateParameterBinding = useCallback((nodeId: string, name: string, variable: string | null) => {
     setNodes(current => current.map(node => {
-      if (node.id !== nodeId) return node;
+      if (node.id !== nodeId || !algorithmNodeData(node.data)) return node;
       const data = node.data as AlgorithmNodeData;
       const bindings = {...data.param_bindings};
       if (variable === null) delete bindings[name]; else bindings[name] = variable;
@@ -1315,9 +1328,19 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   const updateInlineValue = useCallback((nodeId: string, port: string, value: unknown) => {
     if (viewingSnapshot) return;
     setNodes(current => current.map(node => {
-      if (node.id !== nodeId || (node.data as ViewNodeData).kind === "view") return node;
+      if (node.id !== nodeId || (node.data as ViewNodeData).kind === "view" || commentNodeData(node.data)) return node;
       const data = node.data as AlgorithmNodeData;
       return { ...node, data: { ...data, port_values: { ...data.port_values, [port]: value } } };
+    }));
+  }, [setNodes, viewingSnapshot]);
+
+  const updateCommentNodeText = useCallback((nodeId: string, comment: string | null) => {
+    if (viewingSnapshot) return;
+    setNodes(current => current.map(node => {
+      if (node.id !== nodeId || !commentNodeData(node.data)) return node;
+      const normalized = normalizeNodeComment(comment);
+      if ((node.data.comment ?? null) === normalized) return node;
+      return { ...node, data: { ...node.data, comment: normalized } };
     }));
   }, [setNodes, viewingSnapshot]);
 
@@ -1417,13 +1440,13 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     const sourceNodes = nodes.length > 0
       ? nodes.map((n) => ({
         id: n.id,
-        kind: (n.data as ViewNodeData).kind === "view" ? "view" : "algorithm",
+        kind: (n.data as ViewNodeData).kind === "view" ? "view" : commentNodeData(n.data) ? "comment" : "algorithm",
         position: n.position,
         previewOpen: Boolean(previewOpenByGraphNode[n.id]),
       }))
       : (lastHydratedWireRef.current?.nodes ?? []).map((gn) => ({
         id: gn.id,
-        kind: isViewGraphNode(gn) ? "view" : "algorithm",
+        kind: isViewGraphNode(gn) ? "view" : isCommentGraphNode(gn) ? "comment" : "algorithm",
         position: gn.position,
         previewOpen: Boolean(previewOpenByGraphNode[gn.id] ?? gn.preview_open),
       }));
@@ -1469,13 +1492,14 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       onParamsChange: updateNodeParams,
       onInlineValueChange: updateInlineValue,
       onInspectInput: inspectInput,
+      onCommentNodeChange: updateCommentNodeText,
       viewer_view: viewerView,
       viewer_view_loaded: viewerViewLoaded,
       viewer_view_managed: viewerViewManaged,
       setViewerDefault: setWorkflowViewerDefault,
       previewLoadRankByNodeId: previewNodeOrder.rankByNodeId,
     }),
-    [workflowId, workflowName, computeNodesById, workflowDevices.state?.bindings, packDisplayName, hydrating, trackpadNavigation, viewingSnapshot?.snapshot_id, latestSnapshotId, upstreamBlockerByNode, pinnedParams, variables, updateParameterBinding, updateNodeParams, updateInlineValue, inspectInput, viewerView, viewerViewLoaded, viewerViewManaged, setWorkflowViewerDefault, previewNodeOrder],
+    [workflowId, workflowName, computeNodesById, workflowDevices.state?.bindings, packDisplayName, hydrating, trackpadNavigation, viewingSnapshot?.snapshot_id, latestSnapshotId, upstreamBlockerByNode, pinnedParams, variables, updateParameterBinding, updateNodeParams, updateInlineValue, inspectInput, updateCommentNodeText, viewerView, viewerViewLoaded, viewerViewManaged, setWorkflowViewerDefault, previewNodeOrder],
   );
 
   // Push job runtime + resolved previews + previewOpen into each node's
@@ -1509,6 +1533,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   useEffect(() => {
     setNodes((current) =>
       current.map((n) => {
+        if (commentNodeData(n.data)) return n;
         if ((n.data as ViewNodeData).kind === "view") {
           const edge = edges.find((e) => e.target === n.id && e.targetHandle === "in");
           const target = edge ? previewsByGraphNode[edge.source]?.[edge.sourceHandle ?? ""] ?? null : null;
@@ -1666,6 +1691,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       // until the dispatchRunNode timeout kicks in.
       try {
         const handlerStartedAt = performance.now();
+        const clickedEpoch = Date.now() / 1000;
         // ``input_at`` is captured on the node button's pointerdown (or click
         // for keyboard activation), before a busy main thread can delay React
         // and this App-level CustomEvent handler. Chromium event.timeStamp and
@@ -1791,18 +1817,24 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
               delete next[optimistic];
               return next;
             });
-            // A lost response, an old tab, or an earlier rapid duplicate can
-            // reach the gateway after this node was accepted.  The gateway
-            // names the active job in its 409; attach to that job instead of
-            // presenting a red failure for work that is actually running.
-            // Reconcile conflicts by authoritative job state, regardless of
-            // which submission layer rejected this attempt or its wording.
+            // A lost response, an old tab, a client dispatch timeout on a slow
+            // Fork, or an earlier rapid duplicate can reach the gateway after
+            // this node was accepted. Reconcile by authoritative job state so
+            // work that actually started (or already finished) on the gateway
+            // is adopted onto the canvas instead of leaving the node grey.
             let activeJobId: string | undefined;
-            if (err instanceof ApiError && err.status === 409) {
+            const shouldReconcile =
+              (err instanceof ApiError && err.status === 409) ||
+              !(err instanceof ApiError);
+            if (shouldReconcile) {
               const jobs = await getRecentJobs().catch(() => []);
+              const isConflict = err instanceof ApiError && err.status === 409;
               activeJobId = jobs
                 .filter(job => job.workflow_id === wid && job.graph_node_id === graph_node_id
-                  && ["pending", "assigned", "running", "orphaned"].includes(String(job.state)))
+                  && (
+                    ["pending", "assigned", "running", "orphaned"].includes(String(job.state)) ||
+                    (!isConflict && String(job.state) === "done" && Number(job.created_ts) >= clickedEpoch - 2)
+                  ))
                 .sort((a, b) => Number(b.created_ts) - Number(a.created_ts))
                 .map(job => String(job.job_id))[0];
             }
@@ -2008,20 +2040,28 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // Both palette drops and context-menu choices use the same viewport conversion
   // and node defaults. The menu retains the original screen anchor when clamped.
   const createNodeAtScreen = useCallback(
-    (screen: { x: number; y: number }, choice: { name: string; version: string } | null) => {
+    (screen: { x: number; y: number }, choice: "view" | "comment" | { name: string; version: string }) => {
       if (!rfInstance || !rfWrapper.current) return;
       // Cancel the initial deferred fit when the first node is user-created.
       // Otherwise an empty workflow jumps away from the requested drop point.
       setFitInitialGraph(false);
       const position = rfInstance.screenToFlowPosition(screen);
-      const view = choice === null;
-      if (view) {
+      if (choice === "view") {
         setNodes((ns) => ns.concat({
           id: mintId("view"),
           type: "view",
           position,
           dragHandle: ".hl-view-drag-handle",
           data: { kind: "view", title: "visualize" },
+        }));
+        return;
+      }
+      if (choice === "comment") {
+        setNodes((ns) => ns.concat({
+          id: mintId("comment"),
+          type: "comment",
+          position,
+          data: { kind: "comment", comment: null } as CommentNodeData,
         }));
         return;
       }
@@ -2049,10 +2089,14 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
 
   const onDrop = useCallback((e: React.DragEvent) => {
     e.preventDefault();
+    const comment = e.dataTransfer.getData("application/hololab-comment");
     const view = e.dataTransfer.getData("application/hololab-view");
     const raw = e.dataTransfer.getData("application/hololab-pack");
-    if (!raw && !view) return;
-    createNodeAtScreen({ x: e.clientX, y: e.clientY }, view ? null : JSON.parse(raw));
+    if (!raw && !view && !comment) return;
+    createNodeAtScreen(
+      { x: e.clientX, y: e.clientY },
+      comment ? "comment" : view ? "view" : JSON.parse(raw),
+    );
   }, [createNodeAtScreen]);
 
   const [replacementNodeId, setReplacementNodeId] = useState<string | null>(null);
@@ -2286,7 +2330,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     const gn = viewingSnapshot.graph.nodes.find(
       (n) => n.id === snapshotSelectedGraphNodeId,
     );
-    if (!gn || isViewGraphNode(gn)) return null;
+    if (!gn || isNonExecutingGraphNode(gn)) return null;
     return catalogByKey.get(`${gn.algorithm_name}@${gn.algorithm_version}`) ?? null;
   }, [viewingSnapshot, snapshotSelectedGraphNodeId, catalogByKey]);
 
@@ -2305,7 +2349,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       if (!ge) return null;
       const srcNode = viewingSnapshot.graph.nodes.find((n) => n.id === ge.source);
       const tgtNode = viewingSnapshot.graph.nodes.find((n) => n.id === ge.target);
-      if (!srcNode || !tgtNode || isViewGraphNode(srcNode) || isViewGraphNode(tgtNode)) return null;
+      if (!srcNode || !tgtNode || isNonExecutingGraphNode(srcNode) || isNonExecutingGraphNode(tgtNode)) return null;
       const srcPack =
         catalogByKey.get(
           `${srcNode.algorithm_name}@${srcNode.algorithm_version}`,
@@ -2462,6 +2506,15 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       setNodes((ns) =>
         ns.map((n) => {
           if (n.id !== selectedNode.id) return n;
+          if (commentNodeData(n.data)) {
+            return {
+              ...n,
+              data: {
+                ...n.data,
+                ...(patch.comment !== undefined ? { comment: patch.comment } : {}),
+              },
+            };
+          }
           if ((n.data as ViewNodeData).kind === "view") {
             return {
               ...n,
@@ -2519,6 +2572,14 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       execution: lastHydratedWireRef.current?.execution ?? null,
       pinned_params: pinnedParams,
       nodes: nodes.map((n) => {
+        if (commentNodeData(n.data)) {
+          return {
+            id: n.id,
+            kind: "comment" as const,
+            comment: normalizeNodeComment(n.data.comment),
+            position: { x: n.position.x, y: n.position.y },
+          };
+        }
         if ((n.data as ViewNodeData).kind === "view") {
           const d = n.data as ViewNodeData;
           return {
@@ -2608,6 +2669,14 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       const missingPacks: string[] = [];
       const hydratedNodes = graph.nodes
         .map((gn) => {
+          if (isCommentGraphNode(gn)) {
+            return {
+              id: gn.id,
+              type: "comment",
+              position: gn.position,
+              data: { kind: "comment", comment: gn.comment ?? null } as CommentNodeData,
+            } as Node<any>;
+          }
           if (isViewGraphNode(gn)) {
             return {
               id: gn.id,
@@ -3296,7 +3365,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       {creationAnchor && !viewingSnapshot && (
         <NodeCreationMenu key={`${creationAnchor.x},${creationAnchor.y}`} catalog={catalog} anchor={creationAnchor}
           onClose={closeCreationMenu} onCreate={choice => {
-            createNodeAtScreen(creationAnchor, choice.kind === "leaf" ? choice.pack : null);
+            createNodeAtScreen(creationAnchor, choice.kind === "leaf" ? choice.pack : choice.kind);
             closeCreationMenu();
           }} />
       )}
@@ -3491,22 +3560,123 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     setRightTab(dockSelection ? "inspector" : "runs");
   }, [dockSelection, Boolean(viewingSnapshot)]);
 
+  const snapshotSelectedNode = viewingSnapshot && snapshotSelectedGraphNodeId
+    ? viewingSnapshot.graph.nodes.find((n) => n.id === snapshotSelectedGraphNodeId) ?? null
+    : null;
   const inspectorSlot = edgeInspectorProps ? (
     <EdgeInspector {...edgeInspectorProps} />
+  ) : viewingSnapshot && snapshotSelectedNode && isCommentGraphNode(snapshotSelectedNode) ? (
+    <div
+      className="hl-node-inspector"
+      style={{
+        padding: "14px",
+        height: "auto",
+        fontSize: "var(--fs-sm)",
+        color: "var(--text-body)",
+        display: "flex",
+        flexDirection: "column",
+        boxSizing: "border-box",
+        overflow: "visible",
+        minHeight: "100%",
+      }}
+    >
+      <section className="hl-inspector-summary" aria-label="Comment overview">
+        <div
+          className="hl-inspector-heading"
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            marginBottom: 12,
+            gap: 12,
+          }}
+        >
+          <div style={{ minWidth: 0, display: "flex", alignItems: "baseline", gap: 8 }}>
+            <div
+              style={{
+                fontSize: "var(--fs-lg)",
+                fontWeight: 600,
+                lineHeight: 1.2,
+                color: "var(--text)",
+              }}
+            >
+              comment
+            </div>
+            <div
+              style={{
+                fontFamily: "var(--font-mono)",
+                fontSize: "var(--fs-xs)",
+                color: "var(--text-muted)",
+              }}
+            >
+              snapshot
+            </div>
+          </div>
+        </div>
+      </section>
+      <div className="hl-snapshot-comment-box" data-hl-snapshot-node-comment="">
+        {normalizeNodeComment(snapshotSelectedNode.comment) ?? "（空注释）"}
+      </div>
+    </div>
   ) : viewingSnapshot ? (
     <SnapshotNodeInspector
       graphNodeId={snapshotSelectedGraphNodeId}
       pack={snapshotSelectedPack}
       job={snapshotSelectedJob}
-      frozenParams={viewingSnapshot.graph.nodes.find(n => n.id === snapshotSelectedGraphNodeId)?.params}
-      frozenPortValues={viewingSnapshot.graph.nodes.find(n => n.id === snapshotSelectedGraphNodeId)?.port_values}
-      frozenComment={viewingSnapshot.graph.nodes.find(n => n.id === snapshotSelectedGraphNodeId)?.comment ?? null}
+      frozenParams={snapshotSelectedNode?.params}
+      frozenPortValues={snapshotSelectedNode?.port_values}
+      frozenComment={snapshotSelectedNode?.comment ?? null}
       onRerunFromHere={onRerunFromHere}
       preview={snapshotPreviewData?.snapshotId === viewingSnapshot.snapshot_id && snapshotPreviewData.nodeId === snapshotSelectedGraphNodeId ?
         <CanvasContext.Provider value={resolvedCanvasContext}>
           <InspectorPreview key={`${snapshotPreviewData.snapshotId}:${snapshotPreviewData.nodeId}`} data={snapshotPreviewData.data} onShowRun={showPreviewRun} />
         </CanvasContext.Provider> : null}
     />
+  ) : selectedNode && commentNodeData(selectedNode.data) ? (
+    <div
+      className="hl-node-inspector"
+      style={{
+        padding: "14px",
+        height: "auto",
+        fontSize: "var(--fs-sm)",
+        color: "var(--text-body)",
+        display: "flex",
+        flexDirection: "column",
+        boxSizing: "border-box",
+        overflow: "visible",
+        minHeight: "100%",
+      }}
+    >
+      <section className="hl-inspector-summary" aria-label="Comment overview">
+        <div
+          className="hl-inspector-heading"
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            marginBottom: 12,
+            gap: 12,
+          }}
+        >
+          <div style={{ minWidth: 0, display: "flex", alignItems: "baseline", gap: 8 }}>
+            <div
+              style={{
+                fontSize: "var(--fs-lg)",
+                fontWeight: 600,
+                lineHeight: 1.2,
+                color: "var(--text)",
+              }}
+            >
+              comment
+            </div>
+          </div>
+        </div>
+      </section>
+      <NodeCommentField
+        value={selectedNode.data.comment ?? ""}
+        onChange={(comment) => onInspectorChange({ comment })}
+      />
+    </div>
   ) : selectedNode && (selectedNode.data as ViewNodeData).kind === "view" ? (
     <div
       className="hl-node-inspector"

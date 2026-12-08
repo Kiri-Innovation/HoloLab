@@ -66,8 +66,9 @@ import {
   type NodeRuntime,
   type PreviewTarget,
 } from "./AlgorithmNode";
+import { CommentNode, type CommentNodeData } from "./CommentNode";
 import { ViewNode, type ViewNodeData } from "./ViewNode";
-import { isViewGraphNode } from "./nodeMeta";
+import { isCommentGraphNode, isNonExecutingGraphNode, isViewGraphNode } from "./nodeMeta";
 import { MinimapToggleButton } from "./MinimapToggleButton";
 import { aggregateJobsToRuntime } from "./nodeRuntime";
 import { TypedEdge, type TypedEdgeData } from "./TypedEdge";
@@ -75,7 +76,7 @@ import { effectiveOutputType, formatTypeLabel, formatTypeLabelLong } from "./edg
 import { seedEdgeSummaryFacts } from "./edgeSummaryCache";
 import { CanvasContext, useCanvasContext } from "./CanvasContext";
 
-const NODE_TYPES = { algorithm: ExecutableNode, view: ViewNode };
+const NODE_TYPES = { algorithm: ExecutableNode, view: ViewNode, comment: CommentNode };
 
 export interface SnapshotCanvasProps {
   snapshot: SnapshotDetail;
@@ -111,7 +112,7 @@ export function SnapshotCanvas({
       computePreviewNodeOrder(
         snapshot.graph.nodes.map((gn) => ({
           id: gn.id,
-          kind: isViewGraphNode(gn) ? "view" : "algorithm",
+          kind: isViewGraphNode(gn) ? "view" : isCommentGraphNode(gn) ? "comment" : "algorithm",
           position: gn.position,
           previewOpen: Boolean(
             previewOpenByGraphNode[gn.id] ??
@@ -216,7 +217,7 @@ export function SnapshotCanvas({
     };
     const work: Work[] = [];
     for (const gn of snapshot.graph.nodes) {
-      if (isViewGraphNode(gn)) continue;
+      if (isNonExecutingGraphNode(gn)) continue;
       const pack = catalogByKey.get(`${gn.algorithm_name}@${gn.algorithm_version}`);
       if (!pack) continue;
       const job = jobsByGraphNodeId.get(gn.id);
@@ -315,6 +316,15 @@ export function SnapshotCanvas({
   // into this canvas.
   const initial = useMemo(() => {
     const rfNodes: Node<any>[] = snapshot.graph.nodes.map((gn) => {
+      if (isCommentGraphNode(gn)) {
+        return {
+          id: gn.id,
+          type: "comment",
+          position: gn.position,
+          selected: gn.id === selectedGraphNodeId,
+          data: { kind: "comment", comment: gn.comment ?? null, readOnly: true } as CommentNodeData,
+        };
+      }
       if (isViewGraphNode(gn)) {
         const edge = snapshot.graph.edges.find((e) => e.target === gn.id && e.targetHandle === "in");
         const target = edge ? previewsByGraphNode[edge.source]?.[edge.sourceHandle] ?? null : null;

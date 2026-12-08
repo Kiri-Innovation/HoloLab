@@ -243,7 +243,16 @@ async def canvas_jobs(app, workflow_id, graph, *, accepted_adoptions=None):
     )
 
 
-async def materialize_current_results(app, workflow_id, graph, snapshot_id, *, cleared):
+async def materialize_current_results(
+    app,
+    workflow_id,
+    graph,
+    snapshot_id,
+    *,
+    cleared,
+    selected=None,
+    include_outputs: bool = True,
+):
     """Make one new snapshot's membership match the canvas result set.
 
     ``canvas_jobs`` is the pre-existing authority for a node's *current
@@ -252,7 +261,8 @@ async def materialize_current_results(app, workflow_id, graph, snapshot_id, *, c
     branch, is attributed to the new snapshot by original job id.
     """
     cleared = set(cleared)
-    selected = await canvas_jobs(app, workflow_id, graph)
+    if selected is None:
+        selected = await canvas_jobs(app, workflow_id, graph)
     parents = [
         job
         for job in selected
@@ -262,6 +272,28 @@ async def materialize_current_results(app, workflow_id, graph, snapshot_id, *, c
     # the many-to-many membership on the origin job just as rerun-from did.
     from fastapi import HTTPException
 
+    db = getattr(app.state, "db", None)
+    lineage_links: dict[str, str | None] = {}
+    if db is not None and parents:
+        pending = {job["job_id"] for job in parents}
+        async with db.read() as conn:
+            while pending:
+                batch = sorted(pending)
+                pending = set()
+                placeholders = ",".join("?" for _ in batch)
+                async with conn.execute(
+                    f"SELECT job_id, reused_from_job_id, parent_job_id FROM jobs WHERE job_id IN ({placeholders})",
+                    batch,
+                ) as cur:
+                    rows = await cur.fetchall()
+                for jid, reused, parent in rows:
+                    related = reused or parent
+                    lineage_links[jid] = related
+                    if related and related not in lineage_links:
+                        pending.add(related)
+                for jid in batch:
+                    lineage_links.setdefault(jid, None)
+
     materialized = []
     for job in parents:
         origin_id = job["job_id"]
@@ -270,8 +302,11 @@ async def materialize_current_results(app, workflow_id, graph, snapshot_id, *, c
             if origin_id in seen:
                 raise HTTPException(409, "artifact producer lineage contains a cycle")
             seen.add(origin_id)
-            origin = await app.state.jobs_store.get(origin_id)
-            related = (origin.reused_from_job_id or origin.parent_job_id) if origin else None
+            if db is not None:
+                related = lineage_links.get(origin_id)
+            else:
+                origin = await app.state.jobs_store.get(origin_id)
+                related = (origin.reused_from_job_id or origin.parent_job_id) if origin else None
             if not related:
                 break
             origin_id = related
@@ -280,14 +315,32 @@ async def materialize_current_results(app, workflow_id, graph, snapshot_id, *, c
         snapshot_id,
         [(job["job_id"], job["graph_node_id"]) for job in materialized],
     )
+    if not include_outputs:
+        return {}
     outputs = {}
-    for job in materialized:
-        if job.get("state") != "done":
-            continue
-        produced = await app.state.handles.list_by_job(job["job_id"])
-        outputs[job["graph_node_id"]] = {
-            handle.output_port_name: handle.handle_id
-            for handle in produced
-            if handle.output_port_name
-        }
+    done_jobs = [job for job in materialized if job.get("state") == "done"]
+    if db is not None and done_jobs:
+        done_ids = sorted({job["job_id"] for job in done_jobs})
+        placeholders = ",".join("?" for _ in done_ids)
+        handles_by_job: dict[str, dict[str, str]] = {}
+        async with (
+            db.read() as conn,
+            conn.execute(
+                f"SELECT job_id, output_port_name, handle_id FROM handles WHERE job_id IN ({placeholders})",
+                done_ids,
+            ) as cur,
+        ):
+            for jid, port_name, handle_id in await cur.fetchall():
+                if port_name:
+                    handles_by_job.setdefault(jid, {})[port_name] = handle_id
+        for job in done_jobs:
+            outputs[job["graph_node_id"]] = dict(handles_by_job.get(job["job_id"], {}))
+    else:
+        for job in done_jobs:
+            produced = await app.state.handles.list_by_job(job["job_id"])
+            outputs[job["graph_node_id"]] = {
+                handle.output_port_name: handle.handle_id
+                for handle in produced
+                if handle.output_port_name
+            }
     return outputs

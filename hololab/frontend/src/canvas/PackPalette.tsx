@@ -241,6 +241,24 @@ function ViewLeaf({ depth, query }: { depth: number; query: string }) {
   </div>;
 }
 
+function CommentLeaf({ depth, query }: { depth: number; query: string }) {
+  const [hover, setHover] = useState(false);
+  return <div className="hl-pack-leaf" data-hl-builtin="comment" draggable
+    onDragStart={(e) => {
+      e.dataTransfer.setData("application/hololab-comment", "1");
+      e.dataTransfer.effectAllowed = "copy";
+    }}
+    onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}
+    title="Standalone canvas comment card (no ports, never executes)"
+    style={{ ...ROW_BASE, cursor: "grab", background: hover ? "var(--surface-hover)" : "transparent" }}>
+    <IndentGuides depth={depth} />
+    <span style={{ display: "inline-block", width: 12 }} />
+    <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: 500 }}>
+      <Highlight text="comment" query={query} />
+    </span>
+  </div>;
+}
+
 function Folder({
   node,
   open,
@@ -345,6 +363,9 @@ export function PackPalette({ catalog, onRefresh }: PackPaletteProps) {
       if (child.kind === "view") {
         if (active && !matched.has(child.path)) continue;
         out.push(<ViewLeaf key={child.path} depth={child.depth} query={active ? query : ""} />);
+      } else if (child.kind === "comment") {
+        if (active && !matched.has(child.path)) continue;
+        out.push(<CommentLeaf key={child.path} depth={child.depth} query={active ? query : ""} />);
       } else if (child.kind === "leaf") {
         if (active && !matched.has(child.path)) continue;
         out.push(

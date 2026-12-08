@@ -364,8 +364,8 @@ def semantic_node(node) -> dict:
 
 
 def changed_nodes(current: WorkflowGraph, frozen: WorkflowGraph) -> set[str]:
-    previous = {n.id: n for n in frozen.nodes if n.kind != "view"}
-    current_nodes = {n.id: n for n in current.nodes if n.kind != "view"}
+    previous = {n.id: n for n in frozen.nodes if n.kind not in ("view", "comment")}
+    current_nodes = {n.id: n for n in current.nodes if n.kind not in ("view", "comment")}
     changed = set(previous) ^ set(current_nodes)
 
     def inputs(g, nid):
@@ -517,7 +517,9 @@ async def prepare_execution(
             )
     spans["resolve_recipe"] = time.monotonic() - started
     required = (
-        required if required is not None else {n.id for n in result.nodes if n.kind != "view"}
+        required
+        if required is not None
+        else {n.id for n in result.nodes if n.kind not in ("view", "comment")}
     )
     invalid_nodes = {
         issue["node_id"]
@@ -640,7 +642,9 @@ async def submitted_execution(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         needed = (
-            required if required is not None else {n.id for n in graph.nodes if n.kind != "view"}
+            required
+            if required is not None
+            else {n.id for n in graph.nodes if n.kind not in ("view", "comment")}
         )
         if not needed.issubset(set(prepared.execution.get("prepared_nodes", []))):
             errors = [
@@ -720,8 +724,10 @@ async def historical_execution(app, snapshot) -> WorkflowGraph:
 
 def configuration_diff(current: WorkflowGraph, baseline: WorkflowGraph | None) -> list[dict]:
     """Human-readable differences of the very same effective values used by execution."""
-    before = {n.id: n for n in baseline.nodes if n.kind != "view"} if baseline else {}
-    after = {n.id: n for n in current.nodes if n.kind != "view"}
+    before = (
+        {n.id: n for n in baseline.nodes if n.kind not in ("view", "comment")} if baseline else {}
+    )
+    after = {n.id: n for n in current.nodes if n.kind not in ("view", "comment")}
     items = []
 
     def add(text):
@@ -769,7 +775,7 @@ def configuration_diff(current: WorkflowGraph, baseline: WorkflowGraph | None) -
                 add(f"节点 {label} {title} {key}: {value(a, key)} → {value(b, key)}")
 
     def edges(graph):
-        ids = {n.id for n in graph.nodes if n.kind != "view"}
+        ids = {n.id for n in graph.nodes if n.kind not in ("view", "comment")}
         return {
             (e.source, e.sourceHandle, e.target, e.targetHandle)
             for e in graph.edges
@@ -822,10 +828,13 @@ async def analyze_execution(
     for job in sorted(jobs, key=lambda j: j.get("created_ts", 0)):
         if not job.get("parent_job_id") and job.get("graph_node_id"):
             latest[job["graph_node_id"]] = job
+    baseline_node_ids = (
+        {n.id for n in baseline.nodes if n.kind not in ("view", "comment")} if baseline else set()
+    )
     changed = (
         changed_nodes(prepared, baseline)
         if baseline
-        else {n.id for n in prepared.nodes if n.kind != "view"}
+        else {n.id for n in prepared.nodes if n.kind not in ("view", "comment")}
     )
     dirty = set(changed)
     for nid in changed:
@@ -839,7 +848,7 @@ async def analyze_execution(
             invalid_edges.setdefault(issue["node_id"], []).append(issue["message"])
     states, diffs = {}, configuration_diff(prepared, baseline)
     for node in prepared.nodes:
-        if node.kind == "view" or is_constant(node):
+        if node.kind in ("view", "comment") or is_constant(node):
             continue
         if error := package_issues.get(node.id):
             states[node.id] = {"kind": "package_identity", "title": error}
@@ -859,7 +868,7 @@ async def analyze_execution(
             changed.discard(node.id)
             dirty.discard(node.id)
         reasons = []
-        if node.id in changed:
+        if node.id in changed and (job is not None or node.id in baseline_node_ids):
             reasons.append("有效配置与上次运行不同")
         if job and job["state"] in ("pending", "assigned", "running", "orphaned"):
             mismatch = node.id in changed or not same_package(

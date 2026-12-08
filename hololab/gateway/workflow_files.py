@@ -71,6 +71,32 @@ def serialize(document: WorkflowDocument) -> bytes:
     return (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
 
 
+def _is_cosmetic_only_edit(before: WorkflowDocument, after: WorkflowDocument) -> bool:
+    """Return True when only non-semantic observer/layout state changed.
+
+    Dragging nodes (position), toggling preview drawers, editing comments or
+    titles, and manipulating view stickers do not alter execution semantics and
+    must not advance the draft's semantic CAS timestamp or abort an in-flight
+    dispatch.
+    """
+    if before.name != after.name:
+        return False
+    from hololab.gateway.recipe import split_graph
+
+    def _semantic_key(graph: WorkflowGraph) -> dict:
+        recipe, bindings, _ = split_graph(graph)
+        data = recipe.graph.model_dump(mode="json", exclude={"execution"})
+        data["nodes"].sort(key=lambda node: node["id"])
+        data["edges"].sort(key=lambda edge: edge["id"])
+        return {
+            "graph": data,
+            "devices": bindings.devices,
+            "variable_values": bindings.variable_values,
+        }
+
+    return _semantic_key(before.graph) == _semantic_key(after.graph)
+
+
 def write_document(path: Path, document: WorkflowDocument) -> None:
     temporary = path.with_name(f"{path.name}.tmp-{os.getpid()}")
     owned = False
@@ -572,7 +598,13 @@ class WorkflowFiles:
                     raise ValueError("edge endpoint missing")
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(f"invalid workflow patch: {exc}") from exc
-            await self.store._save_cached(workflow_id=wid, name=updated.name, graph=updated.graph)
+            cosmetic_only = _is_cosmetic_only_edit(document, updated)
+            await self.store._save_cached(
+                workflow_id=wid,
+                name=updated.name,
+                graph=updated.graph,
+                preserve_updated_ts=cosmetic_only,
+            )
             self.documents[wid] = updated
             rev += 1
             self.revisions[wid] = rev
@@ -590,10 +622,10 @@ class WorkflowFiles:
             async with self.lock:
                 if not path.exists():
                     raise FileNotFoundError(f"workflow file missing: {path}")
-                current = read_document(path)
+                current = await asyncio.to_thread(read_document, path)
                 if serialize(current) != self.disk_bytes.get(wid):
                     raise ValueError(f"workflow file changed before save: {path}")
-                write_document(path, document)
+                await asyncio.to_thread(write_document, path, document)
                 self.disk_bytes[wid] = serialize(document)
                 await self.register(document, path)
                 self._save_tasks.pop(wid, None)

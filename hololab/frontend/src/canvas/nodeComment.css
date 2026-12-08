@@ -121,3 +121,65 @@
   line-height: 1.5;
   margin: 0 0 14px;
 }
+
+/* Standalone pure comment card (kind: "comment") */
+.hl-comment-node-header {
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-raised);
+  display: flex;
+  align-items: center;
+  min-height: 20px;
+  box-sizing: border-box;
+  user-select: none;
+}
+
+.hl-comment-node-label {
+  font-family: var(--font-mono);
+  font-size: var(--fs-micro);
+  color: var(--text-muted);
+  line-height: 1;
+  letter-spacing: 0.02em;
+}
+
+.hl-comment-node-body {
+  padding: var(--space-2) var(--space-3);
+  min-height: 44px;
+  box-sizing: border-box;
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  text-align: left;
+}
+
+.hl-comment-node-text {
+  color: var(--text-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  user-select: none;
+}
+
+.hl-comment-node-placeholder {
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  user-select: none;
+}
+
+.hl-comment-node-editor {
+  display: block;
+  width: 100%;
+  min-height: 52px;
+  padding: 0;
+  margin: 0;
+  box-sizing: border-box;
+  border: none;
+  outline: none;
+  resize: vertical;
+  background: transparent;
+  color: var(--text-body);
+  font-family: var(--font-sans);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
