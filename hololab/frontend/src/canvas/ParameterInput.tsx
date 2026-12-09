@@ -1,3 +1,4 @@
+import { int64Value, integerInputValue } from "../exactIntegers";
 import type { ParamSpec } from "../wire";
 import { EnumSelect } from "./EnumSelect";
 import { PathInput } from "./PathInput";
@@ -28,9 +29,13 @@ export function ParameterInput({ name, spec, value, nodeId, initialDirectory, on
   }
   if (spec.type === "bool") return <input aria-label={name} type="checkbox" checked={value === true}
     onChange={e => onChange(e.target.checked)} />;
-  const numeric = spec.type === "int" || spec.type === "float";
+  if (spec.type === "int") return <input aria-label={name} type="text" inputMode="numeric"
+    value={String(value ?? "")} aria-invalid={value != null && int64Value(value) === undefined}
+    onChange={e => onChange(integerInputValue(e.target.value))}
+    style={{ width: "100%", minWidth: 0, maxWidth: "100%", fontFamily: "var(--font-mono)" }} />;
+  const numeric = spec.type === "float";
   return <input aria-label={name} type={numeric ? "number" : "text"}
-    min={spec.min ?? undefined} max={spec.max ?? undefined} step={spec.type === "int" ? 1 : "any"}
+    min={spec.min ?? undefined} max={spec.max ?? undefined} step="any"
     value={String(value ?? "")} onChange={e => {
       const raw = e.target.value;
       const number = Number(raw);
@@ -41,7 +46,12 @@ export function ParameterInput({ name, spec, value, nodeId, initialDirectory, on
 function newElement(spec: ParamSpec): unknown {
   if (spec.type === "bool") return false;
   if (spec.type === "enum") return spec.values?.[0] ?? "";
-  if (spec.type === "int" || spec.type === "float") return Math.max(spec.min ?? -Infinity, Math.min(spec.max ?? Infinity, 0));
+  if (spec.type === "int") {
+    const min = int64Value(spec.min);
+    const max = int64Value(spec.max);
+    return integerInputValue(String(min !== undefined && min > 0n ? min : max !== undefined && max < 0n ? max : 0n));
+  }
+  if (spec.type === "float") return Math.max(spec.min ?? -Infinity, Math.min(spec.max ?? Infinity, 0));
   return "";
 }
 

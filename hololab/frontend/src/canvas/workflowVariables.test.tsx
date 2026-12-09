@@ -18,15 +18,15 @@ describe("workflow variable editors", () => {
     expect(html).toContain('aria-label="dataset_dir 当前值"');
     expect(html).not.toContain('aria-label="dataset_dir 默认值"');
   });
-  it("renders integer step=1 and float step=any for both default and local values", () => {
-    for (const [variable, type, step] of [["iterations", "int", "1"], ["offset", "float", "any"]] as const) {
+  it("renders exact integer text and float step=any for both default and local values", () => {
+    for (const [variable, type, attrs] of [["iterations", "int", 'type="text" inputMode="numeric"'], ["offset", "float", 'type="number" step="any"']] as const) {
       const declaration = {type, default: 43};
       const html = renderToStaticMarkup(<WorkflowVariableFields variable={variable} declaration={declaration}
         variables={{[variable]: declaration}} values={{[variable]: 43.5}} onChange={() => {}} onFinish={() => {}} />);
       const current = renderToStaticMarkup(<WorkflowVariables variables={{[variable]: declaration}}
         values={{[variable]: 43.5}} browseNodeFor={() => undefined} onChange={() => {}} />);
-      expect(html).toMatch(new RegExp(`<input aria-label="${variable} 默认值" type="number" step="${step}"`));
-      expect(current).toMatch(new RegExp(`<input aria-label="${variable} 当前值" type="number" step="${step}"`));
+      expect(html).toMatch(new RegExp(`<input aria-label="${variable} 默认值" ${attrs}`));
+      expect(current).toMatch(new RegExp(`<input aria-label="${variable} 当前值" ${attrs}`));
       expect(html).toContain('value="43"');
       expect(current).toContain('value="43.5"');
     }

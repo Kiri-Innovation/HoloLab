@@ -1,3 +1,4 @@
+import { readExactJSON } from "./exactIntegers";
 import { preparationBlockerText, scopeNodePreparation } from "./canvas/parameterReadiness";
 import type { EnvironmentReport } from "./canvas/EnvironmentChecks";
 // Thin REST client. All calls are same-origin — in dev, Vite proxies /api and
@@ -43,7 +44,7 @@ async function json<T>(res: Response): Promise<T> {
     }
     throw new ApiError(res.status, detail);
   }
-  return res.json() as Promise<T>;
+  return readExactJSON<T>(res);
 }
 
 export class ApiError extends Error {

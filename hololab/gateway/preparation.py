@@ -21,6 +21,7 @@ from hololab.gateway.workflows import WorkflowGraph, freeze_parameter_pins
 from hololab.inline_values import effective_inline
 from hololab.logging import get_logger
 from hololab.manifest.array_migration import migrate_array_params
+from hololab.manifest.int64 import parse_int64
 from hololab.manifest.schema import ParamSpec, ParamType
 from hololab.package_identity import (
     canonical_name,
@@ -135,10 +136,22 @@ def effective_parameters(explicit: dict | None, pack: dict | None) -> dict:
     return defaults
 
 
+def decode_execution_integers(specs: dict, params: dict, *, display: bool) -> dict:
+    decoded = dict(params)
+    for key in params.keys() & specs.keys():
+        try:
+            spec = ParamSpec.model_validate(specs[key])
+            decoded[key] = spec.decode_integer_value(key, params[key])
+        except ValueError:
+            if not display:
+                raise
+    return decoded
+
+
 def validate_execution_parameters(specs: dict, params: dict, *, complete: bool = True) -> None:
     for key, raw in specs.items():
         spec = ParamSpec.model_validate(raw)
-        value = params.get(key)
+        value = spec.decode_integer_value(key, params.get(key))
         if complete and value is None:
             if spec.optional:
                 continue
@@ -273,6 +286,11 @@ def resolve_recipe(
                         )
                     if value is None or value == "":
                         raise ValueError(f"{prefix} 未提供值")
+                    if declaration.type == "int":
+                        try:
+                            value = parse_int64(prefix, value)
+                        except ValueError as exc:
+                            raise ValueError(f"{prefix} 值类型错误: 需要 signed int64") from exc
                     valid = {
                         "path": isinstance(value, str),
                         "int": type(value) is int,
@@ -292,6 +310,7 @@ def resolve_recipe(
                             ) from exc
                 node.params[parameter] = copy.deepcopy(value)
                 sources[node.id][parameter] = "workflow-variable"
+            node.params = decode_execution_integers(specs, node.params, display=not check_params)
             if check_params:
                 validate_execution_parameters(specs, node.params, complete=parameter_mode == "run")
         except ValueError as exc:

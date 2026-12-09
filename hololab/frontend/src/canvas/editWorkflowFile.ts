@@ -1,3 +1,4 @@
+import { parseExactJSON } from "../exactIntegers";
 import { newId } from "../newId";
 import type { WorkflowOp } from "./workflowPatch";
 
@@ -32,7 +33,7 @@ export function editWorkflowFile(
     ws.onerror = () => finish(Error("文件编辑连接失败"));
     ws.onclose = () => finish(Error("文件编辑连接已断开"));
     ws.onmessage = (event) => {
-      const { kind, payload: p } = JSON.parse(event.data);
+      const { kind, payload: p } = parseExactJSON(event.data) as { kind: string; payload: any };
       if (kind !== "workflow_changed" || p.id !== id) return;
       if (p.error && !p.rejected) {
         finish(Error(p.error));

@@ -1,3 +1,4 @@
+import { readExactJSON } from "../exactIntegers";
 // One renderer for every inserted HoloLab reference.  Its input is the
 // gateway resolver DTO, so UI locations never invent competing snapshots.
 
@@ -202,5 +203,5 @@ export async function resolveReference(ref: string): Promise<ResolvedReference> 
   const query = new URLSearchParams({ ref });
   const response = await fetch(`/api/resolve?${query.toString()}`);
   if (!response.ok) throw new Error(`reference resolver returned ${response.status}`);
-  return response.json() as Promise<ResolvedReference>;
+  return readExactJSON<ResolvedReference>(response);
 }

@@ -23,6 +23,7 @@ from pydantic import (
 )
 
 from hololab.manifest.array_views import TypeCapability, reject_port_capabilities
+from hololab.manifest.int64 import parse_int64
 from hololab.manifest.requirements import Requirements
 from hololab.package_identity import validate_name, validate_version
 from hololab.type_pack import TypeRef, check_type_version
@@ -339,6 +340,16 @@ class ParamSpec(BaseModel):
     must_exist: bool | None = Field(default=None, strict=True)
     path_kind: Literal["any", "file", "directory"] | None = None
 
+    def decode_integer_value(self, name: str, value: Any) -> Any:
+        """Decode editor decimal text without changing the persisted draft."""
+        if value is None:
+            return None
+        if self.type is ParamType.INT:
+            return parse_int64(name, value)
+        if self.type is ParamType.ARRAY and self.items is ParamType.INT and isinstance(value, list):
+            return [parse_int64(f"{name}[{index}]", item) for index, item in enumerate(value)]
+        return value
+
     def validate_array_value(self, name: str, value: Any) -> None:
         """Strict native arrays only; existing scalar validation is unchanged."""
         if self.type is not ParamType.ARRAY:
@@ -359,13 +370,16 @@ class ParamSpec(BaseModel):
             }.get(self.items, False)
             if not valid:
                 raise ValueError(f"parameter {label!r}: expected {self.items.value}")
-            if self.items in (ParamType.INT, ParamType.FLOAT):
+            if self.items is ParamType.INT:
+                parse_int64(label, item)
+            if self.items is ParamType.FLOAT:
                 try:
                     finite = math.isfinite(item)
                 except OverflowError:
                     finite = False
                 if not finite:
                     raise ValueError(f"parameter {label!r}: expected a finite number")
+            if self.items in (ParamType.INT, ParamType.FLOAT):
                 if self.min is not None and item < self.min:
                     raise ValueError(f"parameter {label!r}: must be >= {self.min}")
                 if self.max is not None and item > self.max:
@@ -403,6 +417,8 @@ class ParamSpec(BaseModel):
             raise ValueError(
                 f"parameter {name!r}: expected a finite {self.type.value} value, got {value!r}"
             )
+        if self.type is ParamType.INT:
+            parse_int64(name, value)
         if isinstance(value, float) and not math.isfinite(value):
             raise ValueError(
                 f"parameter {name!r}: expected a finite {self.type.value} value, got {value!r}"

@@ -1,7 +1,15 @@
+import { parseExactJSON, readExactJSON } from "../exactIntegers";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { applyOps, diffDocument, type DocumentState } from "./workflowPatch";
 import type { SaveStatus } from "./useDraftAutosave";
 import { newId } from "../newId";
+
+type WorkflowRead = DocumentState & {
+  rev?: number;
+  missing?: boolean;
+  saving?: boolean;
+  save_error?: string;
+};
 
 export function useWorkflowFile(opts: {
   id: string | null;
@@ -120,7 +128,7 @@ export function useWorkflowFile(opts: {
         // unsent local fields; revisions are scoped to one gateway lifetime.
         if (s.pending) s.pending = null;
         fetch(`/api/workflows/${encodeURIComponent(options.current.id!)}`)
-          .then((r) => r.json())
+          .then((r) => readExactJSON<WorkflowRead>(r))
           .then((d) => {
             if (disposed || s.ws !== ws || !d.graph) return;
             const local =
@@ -155,7 +163,7 @@ export function useWorkflowFile(opts: {
           .catch((e) => fail(String(e)));
       };
       ws.onmessage = (event) => {
-        const frame = JSON.parse(event.data);
+        const frame = parseExactJSON(event.data) as { kind: string; payload: any };
         if (frame.kind !== "workflow_changed") return;
         const p = frame.payload;
         if (p.id !== options.current.id) return;
@@ -270,7 +278,7 @@ export function useWorkflowFile(opts: {
         return;
       }
       fetch(`/api/workflows/${encodeURIComponent(options.current.id)}`)
-        .then((r) => (r.ok ? r.json() : null))
+        .then((r) => (r.ok ? readExactJSON<WorkflowRead>(r) : null))
         .then((d) => {
           if (cancelled || !d?.graph) return;
           const st = state.current;

@@ -1,3 +1,4 @@
+import { parseExactJSON } from "./exactIntegers";
 import { listWorkflowRuns } from "./api";
 import { capturePersistedInterface, readInterface, recoverHistoricalInterface } from "./canvas/interfaceSnapshot";
 import { WorkflowDevices, useWorkflowDevices, logicalDevices, deviceRoute } from "./canvas/WorkflowDevices";
@@ -695,7 +696,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       ws.onerror = () => ws.close();
       ws.onmessage = (evt) => {
         try {
-          const env = JSON.parse(evt.data) as Envelope;
+          const env = parseExactJSON(evt.data) as Envelope;
           handle(env);
         } catch (e) {
           console.warn("bad wire frame", e);

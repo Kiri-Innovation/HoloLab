@@ -1,3 +1,4 @@
+import { int64Value, integerInputValue } from "../exactIntegers";
 import { useCallback, useId, useState } from "react";
 import type { ComputeNode, VariableDeclaration, VariableDeclarations } from "../wire";
 import { PathInput } from "./PathInput";
@@ -13,7 +14,10 @@ function WorkflowVariableValue({ name, type, value, browseNode, placeholder, onC
   const text = String(value ?? "");
   if (type === "path") return <PathInput name={name} value={text} optional placeholder={placeholder}
     nodeId={browseNode?.node_id ?? null} initialDirectory={browseNode?.workspace_root ?? "/"} onChange={onChange} />;
-  return <input aria-label={name} type="number" step={type === "float" ? "any" : "1"}
+  if (type === "int") return <input aria-label={name} type="text" inputMode="numeric"
+    value={text} placeholder={placeholder} aria-invalid={value != null && int64Value(value) === undefined}
+    onChange={event => onChange(event.target.value === "" ? null : integerInputValue(event.target.value))} />;
+  return <input aria-label={name} type="number" step="any"
     value={text} placeholder={placeholder} onChange={event => onChange(event.target.value === "" ? null : event.target.valueAsNumber)} />;
 }
 
@@ -137,7 +141,7 @@ export function WorkflowVariableFields({ variable: key, declaration, variables, 
       <WorkflowVariableValue name={`${key} 默认值`} type={declaration.type} value={declaration.default} browseNode={browseNode}
         onChange={value => onChange({...variables, [key]: {...declaration, default: value}}, values)} />
     </div>
-    {declaration.type !== "path" && [declaration.default, values[key]].some(value => value != null && typeof value !== "number") &&
+    {declaration.type !== "path" && [declaration.default, values[key]].some(value => value != null && (declaration.type === "int" ? int64Value(value) === undefined : typeof value !== "number")) &&
       <p role="status">已保留原值（默认值：{String(declaration.default ?? "未提供")}；本地值：{String(values[key] ?? "未提供")}）。请填写{declaration.type === "int" ? "整数" : "浮点数"}，或改回原类型。</p>}
     <p>{Object.prototype.hasOwnProperty.call(values, key) ? '已提供本地值；清空输入仍保留本地值。' : '未提供本地值，执行时使用共享默认值。'}</p>
     <div className="hl-evidence-actions">

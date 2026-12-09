@@ -131,6 +131,12 @@ def _compatible_specs(current, node, frozen, old) -> dict[str, ParamSpec]:
 def _value_equal(left: Any, right: Any, spec: ParamSpec | None) -> bool:
     if spec is None:
         return strict_value_equal(left, right)
+    if spec.type in (ParamType.FLOAT, ParamType.INT, ParamType.ARRAY):
+        try:
+            left = spec.decode_integer_value("comparison", left)
+            right = spec.decode_integer_value("comparison", right)
+        except ValueError:
+            return False
     if spec.type in (ParamType.FLOAT, ParamType.INT):
         try:
             spec.validate_scalar_value("comparison", left)

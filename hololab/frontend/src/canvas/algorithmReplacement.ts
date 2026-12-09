@@ -1,3 +1,4 @@
+import { int64Value } from "../exactIntegers";
 import { capturePersistedInterface } from './interfaceSnapshot';
 import type { Node } from '@xyflow/react';
 import type { CatalogPack, GraphNode, ParamSpec, WorkflowGraph, PortTypeVariant, InputPortSpec } from '../wire';
@@ -181,8 +182,12 @@ function compatibleSpec(a: ParamSpec, b: ParamSpec): boolean {
 function accepts(spec: ParamSpec, value: unknown): boolean {
   if (value == null) return spec.optional;
   if (spec.type === 'enum') return !!spec.values?.includes(value as string | number);
-  if (spec.type === 'int' || spec.type === 'float') return typeof value === 'number' && Number.isFinite(value)
-    && (spec.type !== 'int' || Number.isInteger(value)) && (spec.min == null || value >= spec.min) && (spec.max == null || value <= spec.max);
+  if (spec.type === 'int') {
+    const integer = int64Value(value);
+    return integer !== undefined && (spec.min == null || integer >= spec.min) && (spec.max == null || integer <= spec.max);
+  }
+  if (spec.type === 'float') return typeof value === 'number' && Number.isFinite(value)
+    && (spec.min == null || value >= spec.min) && (spec.max == null || value <= spec.max);
   if (spec.type === 'bool') return typeof value === 'boolean';
   if (spec.type === 'string' || spec.type === 'path') return typeof value === 'string';
   if (spec.type === 'array') return Array.isArray(value) && (!spec.items || value.every(item => accepts({...spec, type: spec.items!, items: null, optional: false}, item)));
