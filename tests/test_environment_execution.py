@@ -448,7 +448,7 @@ def test_run_preparation_keeps_path_failures_separate_from_environment(tmp_path,
         client.app.state.registry._sessions["n"] = selected
         catalog = client.app.state.registry.catalog_json()
         catalog[0]["params"] = {"path": {"type": "path"}}
-        monkeypatch.setattr(client.app.state.registry, "catalog_json", lambda: catalog)
+        monkeypatch.setattr(client.app.state.registry, "catalog_json", lambda **_: catalog)
         graph = WorkflowGraph(
             nodes=[
                 GraphNode(

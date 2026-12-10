@@ -871,7 +871,7 @@ class NodeRuntime:
         changed: list[EnvironmentEvidenceEntry] = []
         config = self._config
         for key, pack in list(self._packs.items()):
-            manifest, manifest_hash = load_manifest(pack.manifest_path)
+            manifest, manifest_hash = await asyncio.to_thread(load_manifest, pack.manifest_path)
             if manifest_hash != pack.manifest_hash:
                 continue
             report = (

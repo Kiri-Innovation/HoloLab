@@ -18,9 +18,41 @@ log = get_logger("gateway.capabilities")
 async def check_workflow(app, graph, *, required=None, fresh=False, strict=False):
     from hololab.gateway.app import _await_node_reply
 
-    catalog = {package_key(p["name"], p["version"]): p for p in app.state.registry.catalog_json()}
+    nodes = [
+        node for node in graph.nodes
+        if node.kind == "algorithm" and (required is None or node.id in required)
+    ]
+    if not nodes:
+        return {}
+    keys = {package_key(node.algorithm_name, node.algorithm_version) for node in nodes}
+    catalog = {
+        package_key(pack["name"], pack["version"]): pack
+        for pack in app.state.registry.catalog_json(keys=keys)
+    }
     limit = asyncio.Semaphore(8)
     check_batch_id = str(uuid.uuid4())
+    checks: dict[tuple[int, int, str, str], asyncio.Task] = {}
+
+    async def probe(session, node, name, version):
+        request = CapabilityReq(
+            req_id=str(uuid.uuid4()), algorithm_name=name, algorithm_version=version,
+            fresh=fresh, check_batch_id=check_batch_id,
+        )
+        queued = time.monotonic()
+        async with limit:
+            sent = time.monotonic()
+            try:
+                return await _await_node_reply(
+                    app, session, "capability_req", request, request.req_id,
+                    pending_key="pending_capabilities", timeout_s=90,
+                )
+            finally:
+                elapsed = time.monotonic() - sent
+                if elapsed >= 0.5:
+                    log.info(
+                        "capability reply wait", req_id=request.req_id, graph_node_id=node.id,
+                        semaphore_s=round(sent - queued, 4), rpc_s=round(elapsed, 4),
+                    )
 
     async def check(node):
         session = app.state.registry.get_session(node.assigned_node_id)
@@ -76,33 +108,11 @@ async def check_workflow(app, graph, *, required=None, fresh=False, strict=False
                 name, version = offered_identity(
                     session.packs, node.algorithm_name, node.algorithm_version
                 )
-                request = CapabilityReq(
-                    req_id=str(uuid.uuid4()),
-                    algorithm_name=name,
-                    algorithm_version=version,
-                    fresh=fresh,
-                    check_batch_id=check_batch_id,
-                )
-                queued = time.monotonic()
-                async with limit:
-                    sent = time.monotonic()
-                    try:
-                        reply = await _await_node_reply(
-                            app,
-                            session,
-                            "capability_req",
-                            request,
-                            request.req_id,
-                            pending_key="pending_capabilities",
-                            timeout_s=90,
-                        )
-                    finally:
-                        elapsed = time.monotonic() - sent
-                        if elapsed >= 0.5:
-                            log.info(
-                                "capability reply wait", req_id=request.req_id, graph_node_id=node.id,
-                                semaphore_s=round(sent - queued, 4), rpc_s=round(elapsed, 4),
-                            )
+                key = id(session), id(offered_pack), name, version
+                task = checks.get(key)
+                if task is None:
+                    task = checks[key] = asyncio.create_task(probe(session, node, name, version))
+                reply = await task
                 if reply.get("error") or not reply.get("report"):
                     raise ValueError(reply.get("error") or "节点未返回环境检查结果")
                 if app.state.registry.get_session(session.node_id) is not session:
@@ -150,13 +160,7 @@ async def check_workflow(app, graph, *, required=None, fresh=False, strict=False
         }
         return node.id, report
 
-    rows = await asyncio.gather(
-        *(
-            check(n)
-            for n in graph.nodes
-            if n.kind == "algorithm" and (required is None or n.id in required)
-        )
-    )
+    rows = await asyncio.gather(*(check(node) for node in nodes))
     reports = dict(rows)
     if strict:
         enforce_workflow(reports)
