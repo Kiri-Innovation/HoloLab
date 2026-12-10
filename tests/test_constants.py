@@ -197,3 +197,45 @@ def test_constant_api_save_without_devices_and_no_empty_run(tmp_path):
             return jobs, snapshots
 
         assert client.portal.call(counts) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_inline_inputs_write_only_when_a_preparation_error_exists(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from hololab.gateway.constants import ensure_inline_inputs
+    from hololab.gateway.workflows import WorkflowStore
+    from hololab.persistence.db import Database
+
+    db = Database(tmp_path / "inline-recovery.sqlite")
+    await db.open()
+    try:
+        store = WorkflowStore(db)
+        graph = WorkflowGraph()
+        draft = await store.save_draft(workflow_id=None, name="inline recovery", graph=graph)
+        snapshot = await store.create_snapshot(workflow_id=draft.workflow_id, graph=graph)
+        app = SimpleNamespace(state=SimpleNamespace(db=db))
+        consumer = SimpleNamespace(id="test")
+        write = AsyncMock(wraps=db.write)
+        monkeypatch.setattr(db, "write", write)
+        assert await ensure_inline_inputs(app, snapshot.snapshot_id, consumer, {}) == {}
+        write.assert_not_awaited()
+
+        async def report(conn):
+            await conn.execute(
+                "INSERT INTO snapshot_preparation_errors VALUES (?, ?)",
+                (snapshot.snapshot_id, "previous failure"),
+            )
+
+        await db.write(report)
+        write.reset_mock()
+        assert await ensure_inline_inputs(app, snapshot.snapshot_id, consumer, {}) == {}
+        write.assert_awaited_once()
+        async with db.read() as conn:
+            assert not await conn.execute_fetchall(
+                "SELECT 1 FROM snapshot_preparation_errors WHERE snapshot_id=?",
+                (snapshot.snapshot_id,),
+            )
+    finally:
+        await db.close()

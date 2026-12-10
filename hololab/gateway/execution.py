@@ -2198,7 +2198,8 @@ async def _resolve_inputs_from_snapshot(
     # contention that made even one-input nodes spend hundreds of milliseconds
     # awaiting the database pool. Keep the exact parent-preferred selection,
     # but resolve the complete direct-upstream set through one read connection.
-    async with app.state.db.read() as conn:
+    upstream_read = app.state.db.read() if upstream_edges else contextlib.nullcontext()
+    async with upstream_read as conn:
         for edge in upstream_edges:
             source_gnode = edge.source
             async with conn.execute(
@@ -2326,13 +2327,11 @@ async def _resolve_inputs_from_snapshot(
 
     try:
         wired = await ensure_inline_inputs(app, target_snapshot_id, consumer, wired)
+        consumer_key = package_key(consumer.algorithm_name, consumer.algorithm_version)
+        if catalog is None:
+            catalog = app.state.registry.catalog_json(keys={consumer_key})
         entry = next(
-            (
-                p
-                for p in (catalog if catalog is not None else app.state.registry.catalog_json())
-                if package_key(p["name"], p["version"])
-                == package_key(consumer.algorithm_name, consumer.algorithm_version)
-            ),
+            (p for p in catalog if package_key(p["name"], p["version"]) == consumer_key),
             None,
         )
         if entry:

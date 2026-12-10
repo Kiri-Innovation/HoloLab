@@ -130,14 +130,21 @@ async def ensure_inline_inputs(app, snapshot_id, consumer, wired):
     async with (
         app.state.db.read() as conn,
         conn.execute(
-            "SELECT b.input_port, b.digest, v.value_json FROM snapshot_input_values b "
-            "JOIN constant_values v ON v.digest=b.digest WHERE b.snapshot_id=? AND b.graph_node_id=?",
-            (snapshot_id, consumer.id),
+            """SELECT binding.input_port, binding.digest, binding.value_json, error.snapshot_id
+               FROM (SELECT ? AS snapshot_id) target
+               LEFT JOIN (
+                   SELECT b.snapshot_id,b.input_port,b.digest,v.value_json
+                   FROM snapshot_input_values b JOIN constant_values v ON v.digest=b.digest
+                   WHERE b.snapshot_id=? AND b.graph_node_id=?
+               ) binding USING (snapshot_id)
+               LEFT JOIN snapshot_preparation_errors error USING (snapshot_id)""",
+            (snapshot_id, snapshot_id, consumer.id),
         ) as cur,
     ):
         rows = await cur.fetchall()
-    for port, digest, raw in rows:
-        if port in wired:
+    had_error = bool(rows and rows[0][3] is not None)
+    for port, digest, raw, _ in rows:
+        if port is None or port in wired:
             continue
         try:
             wired[port] = await ensure_value(
@@ -160,5 +167,6 @@ async def ensure_inline_inputs(app, snapshot_id, consumer, wired):
             "DELETE FROM snapshot_preparation_errors WHERE snapshot_id=?", (snapshot_id,)
         )
 
-    await app.state.db.write(cleared)
+    if had_error:
+        await app.state.db.write(cleared)
     return wired

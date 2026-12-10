@@ -59,7 +59,7 @@ async def test_only_done_producer_can_supply_registered_handles(state, monkeypat
     try:
         wid, sid = await seed_producer(db, graph, state)
         app = SimpleNamespace(
-            state=SimpleNamespace(db=db, registry=SimpleNamespace(catalog_json=list))
+            state=SimpleNamespace(db=db, registry=SimpleNamespace(catalog_json=lambda *, keys=None: []))
         )
         args = dict(workflow_id=wid, target_snapshot_id=sid, graph=graph, graph_node_id="b")
         if state == JobState.DONE:
