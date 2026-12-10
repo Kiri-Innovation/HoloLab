@@ -36,15 +36,21 @@ def strict_value_equal(left: Any, right: Any) -> bool:
 
 
 _catalogs: ContextVar[dict | None] = ContextVar("comparison_catalogs", default=None)
+_schemas: ContextVar[dict | None] = ContextVar("comparison_schemas", default=None)
 
 
 @contextmanager
 def parameter_comparison_batch():
     """Reuse catalog evidence only within a synchronous graph comparison."""
+    if _catalogs.get() is not None:
+        yield
+        return
     token = _catalogs.set({})
+    schema_token = _schemas.set({})
     try:
         yield
     finally:
+        _schemas.reset(schema_token)
         _catalogs.reset(token)
 
 
@@ -137,17 +143,36 @@ def _compatible_specs(current, node, frozen, old) -> dict[str, ParamSpec]:
     a, b = left.get("params"), right.get("params")
     if not isinstance(a, dict) or not isinstance(b, dict) or a.keys() != b.keys():
         return {}
-    try:
-        parsed_a = {key: ParamSpec.model_validate(raw) for key, raw in a.items()}
-        parsed_b = {key: ParamSpec.model_validate(raw) for key, raw in b.items()}
-    except (ValueError, TypeError):
-        return {}
+    cache = _schemas.get()
+    pair = (id(a), id(b))
+    if cache is not None and pair in cache:
+        return cache[pair][2]
 
-    def schema(raw, parsed):
-        # Catalogs expand model defaults; code-identity manifests retain YAML's
-        # sparse declaration. Compare through the existing schema parser, but
-        # keep unknown extension fields conservative rather than discarding them.
-        return {
+    left_schema = _schema_for(a)
+    right_schema = _schema_for(b) if left_schema is not None else None
+    result = (
+        left_schema[0]
+        if left_schema is not None and right_schema is not None
+        and strict_value_equal(left_schema[1], right_schema[1])
+        else {}
+    )
+    if cache is not None:
+        cache[pair] = (a, b, result)
+    return result
+
+
+def _schema_for(raw):
+    cache = _schemas.get()
+    if cache is not None and id(raw) in cache:
+        return cache[id(raw)][1]
+    try:
+        parsed = {key: ParamSpec.model_validate(declaration) for key, declaration in raw.items()}
+    except (ValueError, TypeError):
+        resolved = None
+    else:
+        # Catalogs expand defaults. Keep unknown extension fields and compare
+        # through the same schema parser as sparse captured manifests.
+        resolved = parsed, {
             key: {
                 "spec": parsed[key].model_dump(mode="json"),
                 "extensions": {
@@ -160,8 +185,9 @@ def _compatible_specs(current, node, frozen, old) -> dict[str, ParamSpec]:
             }
             for key, declaration in raw.items()
         }
-
-    return parsed_a if strict_value_equal(schema(a, parsed_a), schema(b, parsed_b)) else {}
+    if cache is not None:
+        cache[id(raw)] = (raw, resolved)
+    return resolved
 
 
 def _value_equal(left: Any, right: Any, spec: ParamSpec | None) -> bool:

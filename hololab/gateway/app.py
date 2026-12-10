@@ -2207,9 +2207,9 @@ def _mount_routes(app: FastAPI) -> None:
         if await app.state.workflows.get_draft(workflow_id) is None:
             raise HTTPException(status_code=404, detail="workflow not found")
         try:
-            return await analyze_execution(
-                app, workflow_id, WorkflowGraph.model_validate(body["graph"])
-            )
+            graph = WorkflowGraph.model_validate(body["graph"])
+            catalog = await app.state.registry.catalog_projection()
+            return await analyze_execution(app, workflow_id, graph, display_catalog=catalog)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 

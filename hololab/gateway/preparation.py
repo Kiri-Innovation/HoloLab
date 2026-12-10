@@ -17,7 +17,11 @@ from typing import Any, Literal
 from anyio import to_thread
 from pydantic import TypeAdapter
 
-from hololab.gateway.parameter_comparison import differing_parameters, parameters_equal
+from hololab.gateway.parameter_comparison import (
+    differing_parameters,
+    parameter_comparison_batch,
+    parameters_equal,
+)
 from hololab.gateway.recipe import split_graph
 from hololab.gateway.workflows import WorkflowGraph, freeze_parameter_pins
 from hololab.inline_values import effective_inline
@@ -387,6 +391,7 @@ def semantic_node(node) -> dict:
     return data
 
 
+@parameter_comparison_batch()
 def changed_nodes(current: WorkflowGraph, frozen: WorkflowGraph) -> set[str]:
     previous = {n.id: n for n in frozen.nodes if n.kind not in ("view", "comment")}
     current_nodes = {n.id: n for n in current.nodes if n.kind not in ("view", "comment")}
@@ -516,6 +521,7 @@ async def prepare_execution(
     for_display: bool = False,
     workflow_id: str | None = None,
     timing_id: str | None = None,
+    display_catalog: list[dict] | None = None,
 ) -> WorkflowGraph:
     """Prepare a run, or project canvas evidence without execution checks."""
     from fastapi import HTTPException
@@ -525,7 +531,10 @@ async def prepare_execution(
     validate_graph_identities(graph)
     # The registry builds fresh dictionaries; resolve_recipe independently
     # freezes only the declarations used by this graph (including providers).
-    catalog = app.state.registry.catalog_json()
+    catalog = (
+        display_catalog if for_display and display_catalog is not None
+        else app.state.registry.catalog_json()
+    )
     result = await to_thread.run_sync(
         partial(
             resolve_recipe,
@@ -754,6 +763,7 @@ async def historical_execution(app, snapshot, *, for_selection=False) -> Workflo
     return graph
 
 
+@parameter_comparison_batch()
 def configuration_diff(current: WorkflowGraph, baseline: WorkflowGraph | None) -> list[dict]:
     """Human-readable differences of the very same effective values used by execution."""
     before = {n.id: n for n in baseline.nodes if n.kind not in ("view", "comment")} if baseline else {}
@@ -823,7 +833,8 @@ def configuration_diff(current: WorkflowGraph, baseline: WorkflowGraph | None) -
 
 
 async def analyze_execution(
-    app, workflow_id: str, graph: WorkflowGraph, *, display_only: bool = False
+    app, workflow_id: str, graph: WorkflowGraph, *, display_only: bool = False,
+    display_catalog: list[dict] | None = None,
 ) -> dict:
     """Authoritative effective values and staleness for one editing revision."""
     from hololab.constants import is_constant
@@ -835,6 +846,7 @@ async def analyze_execution(
         strict=False,
         for_display=True,
         workflow_id=workflow_id,
+        display_catalog=display_catalog,
     )
     sid = await app.state.snapshot_jobs.get_latest_snapshot_for_workflow(workflow_id)
     snapshot = await app.state.workflows.get_snapshot(sid, for_display=True) if sid else None
