@@ -1686,6 +1686,7 @@ class JobsStore:
         state: str | None = None,
         algorithm_name: str | None = None,
         order: str = "desc",
+        include_cases: bool = True,
     ) -> list[dict[str, Any]]:
         """Return recent jobs as JSON-friendly dicts.
 
@@ -1705,6 +1706,8 @@ class JobsStore:
 
         clauses: list[str] = []
         params: list[Any] = []
+        if not include_cases:
+            clauses.append("NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.snapshot_id=jobs.snapshot_id AND s.case_id IS NOT NULL)")
         if workflow_id:
             clauses.append("workflow_id=?")
             params.append(workflow_id)
@@ -2085,7 +2088,7 @@ class SnapshotJobsStore:
             conn.execute(
                 """
                 SELECT snapshot_id FROM snapshots
-                WHERE workflow_id = ?
+                WHERE workflow_id = ? AND case_id IS NULL
                 ORDER BY created_ts DESC
                 LIMIT 1
                 """,

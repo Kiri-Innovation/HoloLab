@@ -147,7 +147,7 @@ async def canvas_jobs(app, workflow_id, graph):
                    ORDER BY s.created_ts DESC, j.created_ts DESC, j.job_id DESC) rn
           FROM snapshot_jobs sj JOIN snapshots s ON s.snapshot_id=sj.snapshot_id
           JOIN jobs j ON j.job_id=sj.job_id
-          WHERE s.workflow_id=? AND j.parent_job_id IS NULL
+          WHERE s.workflow_id=? AND s.case_id IS NULL AND j.parent_job_id IS NULL
         ) SELECT snapshot_id, graph_node_id, job_id FROM ranked WHERE rn=1
     """,
             (workflow_id,),

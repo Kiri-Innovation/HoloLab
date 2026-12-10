@@ -105,6 +105,9 @@ export function SnapshotBanner({ snapshot, onBack, onRestored }: SnapshotBannerP
       >
         只读快照
       </span>
+      {snapshot.case_evidence && <span title={snapshot.case_evidence.version_id}>
+        Case 版本 {snapshot.case_evidence.version_id.slice(0, 8)}
+      </span>}
       <span style={{ opacity: 0.85 }}>
         运行于{" "}
         <strong style={{ fontVariantNumeric: "tabular-nums" }}>
@@ -168,7 +171,7 @@ export function SnapshotBanner({ snapshot, onBack, onRestored }: SnapshotBannerP
       <div style={{ flex: 1 }} />
       {snapshot.preparation_error && <span role="alert">准备未完成，请返回草稿检查节点参数与本地能力。</span>}
       {error && <span style={{ color: "var(--error)" }}>{error}</span>}
-      <button
+      {!snapshot.case_id && <button
         type="button"
         onClick={doRestore}
         disabled={restoring}
@@ -185,7 +188,7 @@ export function SnapshotBanner({ snapshot, onBack, onRestored }: SnapshotBannerP
         }}
       >
         {restoring ? "正在恢复…" : "恢复到草稿"}
-      </button>
+      </button>}
     </div>
   );
 }

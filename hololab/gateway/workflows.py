@@ -441,6 +441,7 @@ class SnapshotRow:
     # V12 user annotations — safe defaults so callers never see None on old rows.
     favorite: bool = False
     note: str | None = None
+    case_id: str | None = None
 
 
 def draft_graph(graph: WorkflowGraph) -> WorkflowGraph:
@@ -790,6 +791,7 @@ class WorkflowStore:
         graph: WorkflowGraph,
         parent_snapshot_id: str | None = None,
         catalog: list[dict[str, Any]] | None = None,
+        case_attempt: tuple[str, str] | None = None,
     ) -> SnapshotRow:
         """Create a new snapshot row.
 
@@ -835,9 +837,15 @@ class WorkflowStore:
                     )
             await conn.execute(
                 "INSERT INTO snapshots (snapshot_id, workflow_id, graph_json, "
-                "created_ts, parent_snapshot_id) VALUES (?, ?, ?, ?, ?)",
-                (snapshot_id, workflow_id, graph_json, now, parent_snapshot_id),
+                "created_ts, parent_snapshot_id, case_id) VALUES (?, ?, ?, ?, ?, ?)",
+                (snapshot_id, workflow_id, graph_json, now, parent_snapshot_id,
+                 case_attempt[1] if case_attempt else None),
             )
+            if case_attempt:
+                await conn.execute(
+                    "UPDATE case_attempts SET snapshot_id=? WHERE attempt_id=?",
+                    (snapshot_id, case_attempt[0]),
+                )
             if catalog is None and parent_snapshot_id and not input_bindings:
                 await conn.execute(
                     "INSERT INTO snapshot_input_values SELECT ?, graph_node_id, input_port, digest FROM snapshot_input_values WHERE snapshot_id=?",
@@ -883,6 +891,7 @@ class WorkflowStore:
             graph=graph,
             created_ts=now,
             parent_snapshot_id=parent_snapshot_id,
+            case_id=case_attempt[1] if case_attempt else None,
         )
 
     async def extend_snapshot(
@@ -902,7 +911,7 @@ class WorkflowStore:
 
         async def write(conn):
             async with conn.execute(
-                "SELECT snapshot_id FROM snapshots WHERE workflow_id=? ORDER BY created_ts DESC LIMIT 1",
+                "SELECT snapshot_id FROM snapshots WHERE workflow_id=? AND case_id IS NULL ORDER BY created_ts DESC LIMIT 1",
                 (baseline.workflow_id,),
             ) as cur:
                 head = await cur.fetchone()
@@ -915,7 +924,8 @@ class WorkflowStore:
             ):
                 raise HTTPException(409, "Run head or draft changed before Continue commit")
             async with conn.execute(
-                "SELECT graph_json FROM snapshots WHERE snapshot_id=?", (sid,)
+                "SELECT graph_json FROM snapshots WHERE snapshot_id=? AND NOT EXISTS "
+                "(SELECT 1 FROM case_versions WHERE version_id=?)", (sid, sid)
             ) as cur:
                 row = await cur.fetchone()
             # Snapshots are only written through ``model_dump_json`` below.
@@ -974,7 +984,7 @@ class WorkflowStore:
             self._db.read() as conn,
             conn.execute(
                 "SELECT snapshot_id, workflow_id, graph_json, created_ts, "
-                "parent_snapshot_id, favorite, note FROM snapshots WHERE snapshot_id=?",
+                "parent_snapshot_id, favorite, note, case_id FROM snapshots WHERE snapshot_id=?",
                 (snapshot_id,),
             ) as cur,
         ):
@@ -989,6 +999,7 @@ class WorkflowStore:
             parent_snapshot_id=row[4],
             favorite=bool(row[5]) if row[5] is not None else False,
             note=row[6],
+            case_id=row[7],
         )
 
     async def list_snapshots_for_workflow(self, workflow_id: str) -> list[SnapshotRow]:
@@ -1003,7 +1014,7 @@ class WorkflowStore:
             self._db.read() as conn,
             conn.execute(
                 "SELECT snapshot_id, workflow_id, graph_json, created_ts, "
-                "parent_snapshot_id, favorite, note FROM snapshots WHERE workflow_id=? "
+                "parent_snapshot_id, favorite, note FROM snapshots WHERE workflow_id=? AND case_id IS NULL "
                 "ORDER BY created_ts DESC",
                 (workflow_id,),
             ) as cur,
@@ -2374,7 +2385,7 @@ async def latest_runs_for_workflow(
             FROM snapshot_jobs sj
             JOIN snapshots s ON s.snapshot_id = sj.snapshot_id
             JOIN jobs j ON j.job_id = sj.job_id
-            WHERE s.workflow_id = ?
+            WHERE s.workflow_id = ? AND s.case_id IS NULL
         )
         SELECT l.gnid, l.job_id, l.snapshot_id, l.snapshot_created_ts,
                j.state, j.fail_reason,

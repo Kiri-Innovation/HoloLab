@@ -151,6 +151,16 @@ async def delete_snapshot(app: FastAPI, snapshot_id: str) -> dict[str, Any]:
             impact = await compute_impact(app, snapshot_id)
             if impact is None:
                 return {"snapshot_id": snapshot_id, "state": "gone"}
+            async with (
+                app.state.db.read() as conn,
+                conn.execute(
+                    "SELECT 1 FROM case_attempts WHERE snapshot_id=? "
+                    "AND state IN ('queued','running','recovering')",
+                    (snapshot_id,),
+                ) as cur,
+            ):
+                if await cur.fetchone():
+                    raise HTTPException(409, "Case execution is still active")
             if impact.blocked:
                 raise HTTPException(
                     409,

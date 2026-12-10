@@ -106,10 +106,8 @@ from hololab.gateway.workflows import (
     WorkflowPreconditionRequired,
     WorkflowStore,
     agent_graph_dict,
-    issues_to_json,
     packs_by_key_from_catalog,
     resolve_handle_output_tags,
-    validate_snapshot,
 )
 from hololab.logging import get_logger
 from hololab.package_identity import (
@@ -474,6 +472,7 @@ def create_app(
             lambda keys: usage_catalog_revision(app.state.registry, keys),
         )
         app.state.hub = FrontendHub()
+        await start_cases(app)
         # A gateway restart loses the in-memory fan-out pool.  Any parent
         # that was terminalised before a prior process died can therefore
         # have PENDING shard rows that no scheduler will ever dispatch.
@@ -542,6 +541,7 @@ def create_app(
 
     @app.on_event("shutdown")
     async def _shutdown() -> None:
+        await stop_cases(app)
         app.state.workflow_files.stop_event.set()
         await app.state.workflow_files.close()
         for attr in (
@@ -570,7 +570,10 @@ def create_app(
     # Routes MUST be registered before the ``/`` static mount, since starlette
     # dispatches in registration order and a ``Mount("/")`` catches every path.
     from hololab.gateway.artifact_migrations import router as artifact_migrations_router
+    from hololab.gateway.cases import router as cases_router
+    from hololab.gateway.cases import start_cases, stop_cases
 
+    app.include_router(cases_router)
     app.include_router(artifact_migrations_router)
     app.include_router(library_management_router)
     app.include_router(library_download_router)
@@ -1832,7 +1835,7 @@ def _mount_routes(app: FastAPI) -> None:
                         SELECT sj.job_id, sj.snapshot_id, s.created_ts
                         FROM snapshot_jobs sj
                         JOIN snapshots s ON s.snapshot_id = sj.snapshot_id
-                        WHERE s.workflow_id = ?
+                        WHERE s.workflow_id = ? AND s.case_id IS NULL
                           AND sj.graph_node_id = ?
                         ORDER BY s.created_ts DESC
                         LIMIT 1
@@ -3009,14 +3012,7 @@ def _mount_routes(app: FastAPI) -> None:
             validate_graph_identities(execution_graph)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        # Build validation inputs from the catalog + connected sessions.
-        packs_by_key = packs_by_key_from_catalog(registry.catalog_json())
-        online_node_ids = {s.node_id for s in registry.all_sessions()}
-        packs_offered_by_node: dict[str, set[tuple[str, str]]] = {}
-        for session in registry.all_sessions():
-            packs_offered_by_node[session.node_id] = {(p.name, p.version) for p in session.packs}
-
-        from hololab.gateway.preparation import submitted_execution
+        from hololab.gateway.preparation import submitted_execution, validate_prepared_graph
         from hololab.gateway.workflows import is_task_node
 
         prepared = (
@@ -3024,28 +3020,7 @@ def _mount_routes(app: FastAPI) -> None:
             if any(is_task_node(n) for n in execution_graph.nodes)
             else execution_graph
         )
-        issues = validate_snapshot(
-            prepared,
-            packs_by_key=packs_by_key,
-            online_node_ids=online_node_ids,
-            packs_offered_by_node=packs_offered_by_node,
-        )
-        for node in prepared.nodes:
-            if node.kind == "intrinsic":
-                session = registry.get_session(node.assigned_node_id)
-                if session is not None and node.operation not in session.intrinsics:
-                    from hololab.gateway.workflows import ValidationIssue
-
-                    issues.append(
-                        ValidationIssue(
-                            where=f"node:{node.id}",
-                            message="compute node must be upgraded to support array-assemble",
-                        )
-                    )
-        if issues:
-            raise HTTPException(status_code=422, detail={"issues": issues_to_json(issues)})
-
-        from hololab.gateway.workflows import is_task_node
+        validate_prepared_graph(registry, prepared)
 
         if not any(is_task_node(n) for n in execution_graph.nodes):
             return {
@@ -3148,7 +3123,7 @@ def _mount_routes(app: FastAPI) -> None:
                   SELECT snapshot_id, workflow_id, created_ts,
                          COALESCE(json_array_length(graph_json, '$.nodes'), 0) AS node_count,
                          favorite, note
-                  FROM snapshots WHERE workflow_id=?
+                  FROM snapshots WHERE workflow_id=? AND case_id IS NULL
                 ), members AS (
                   SELECT s.snapshot_id, j.job_id, j.state
                   FROM run_snapshots s
@@ -3438,6 +3413,19 @@ def _mount_routes(app: FastAPI) -> None:
             ) as cur,
         ):
             error_row = await cur.fetchone()
+        case_evidence = None
+        if snap.case_id is not None:
+            async with (
+                app.state.db.read() as conn,
+                conn.execute(
+                    "SELECT attempt_id,version_id,batch_id,case_revision FROM case_attempts WHERE snapshot_id=?",
+                    (snapshot_id,),
+                ) as cur,
+            ):
+                if row := await cur.fetchone():
+                    case_evidence = dict(
+                        zip(("attempt_id", "version_id", "batch_id", "revision"), row, strict=True)
+                    )
         from hololab.gateway.preparation import snapshot_code_evidence, snapshot_variable_evidence
         from hololab.publication_notes import notes_for
 
@@ -3447,6 +3435,8 @@ def _mount_routes(app: FastAPI) -> None:
             "variable_evidence": snapshot_variable_evidence(snap.graph),
             "preparation_error": error_row[0] if error_row else None,
             "snapshot_id": snap.snapshot_id,
+            "case_id": snap.case_id,
+            "case_evidence": case_evidence,
             "workflow_id": snap.workflow_id,
             "created_ts": snap.created_ts,
             "graph": agent_graph_dict(snap.graph, packs_by_key, latest_runs=latest_runs),
@@ -3477,6 +3467,8 @@ def _mount_routes(app: FastAPI) -> None:
         snap = await app.state.workflows.get_snapshot(snapshot_id)
         if snap is None:
             raise HTTPException(status_code=404, detail="snapshot not found")
+        if snap.case_id is not None:
+            raise HTTPException(409, "Case snapshots cannot overwrite the shared draft")
         if snap.workflow_id != workflow_id:
             raise HTTPException(
                 status_code=400,
@@ -3582,6 +3574,9 @@ def _mount_routes(app: FastAPI) -> None:
         old_snap = await workflows_store.get_snapshot(snapshot_id)
         if old_snap is None:
             raise HTTPException(status_code=404, detail="snapshot not found")
+
+        if old_snap.case_id is not None:
+            raise HTTPException(409, "Case snapshots only support full-graph execution")
 
         node_ids = {n.id for n in old_snap.graph.nodes}
         if graph_node_id not in node_ids:
@@ -4022,6 +4017,7 @@ def _mount_routes(app: FastAPI) -> None:
         algorithm_name: str | None = None,
         limit: int = 200,
         order: str = "desc",
+        include_cases: bool = True,
     ) -> list[dict[str, Any]]:
         """Filters (all optional) AND-compose. ``order=asc|desc`` (default
         desc = newest first, matching the panel + Gallery).
@@ -4044,6 +4040,7 @@ def _mount_routes(app: FastAPI) -> None:
             state=state,
             algorithm_name=algorithm_name,
             order=order,
+            include_cases=include_cases,
         )
 
     @app.post("/api/nodes/{node_id}/code-baseline", tags=["packs"])
@@ -5780,6 +5777,7 @@ def _push_job_update(
         algorithm_version=job.algorithm_version,
         graph_node_id=job.graph_node_id,
         snapshot_id=job.snapshot_id,
+        case_id=hub.case_snapshots.get(job.snapshot_id) if job.snapshot_id else None,
         output_handles=output_handles,
         started_ts=job.started_ts,
         parent_job_id=job.parent_job_id,

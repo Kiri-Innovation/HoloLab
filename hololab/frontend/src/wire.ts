@@ -104,6 +104,7 @@ export interface WorkflowChangedPayload {
   error?: string | null;
 }
 export interface JobUpdatePayload {
+  case_id?: string | null;
   job_id: string;
   state: string;
   workflow_id: string;
@@ -616,7 +617,7 @@ export interface LatestRun {
   output_handles: Record<string, LatestOutputHandle>;
 }
 
-export interface VariableDeclaration { type: "path" | "int" | "float"; description?: string; default?: unknown; }
+export interface VariableDeclaration { type: "path" | "int" | "float"; description?: string; default?: unknown; case_value_key?: string; }
 export type VariableDeclarations = Record<string, VariableDeclaration>;
 
 export interface GraphNode {
@@ -776,6 +777,8 @@ export interface PublicationNote {
 }
 
 export interface SnapshotDetail {
+  case_id?: string | null;
+  case_evidence?: { attempt_id: string; version_id: string; batch_id: string; revision: string } | null;
   variable_evidence?: {status: string; local_values?: Record<string, unknown>; resolved_values?: Record<string, unknown>; parameter_bindings?: Record<string, Record<string, string>>} | null;
   published_as?: Record<string, PublicationNote[]>;
   code_evidence?: Record<string, {

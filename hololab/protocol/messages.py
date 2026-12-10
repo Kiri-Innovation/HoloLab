@@ -672,6 +672,7 @@ class JobUpdate(BaseModel):
     # snapshot detail fetch have no anchor to attribute updates to, so
     # WS ``job_update`` frames for those shards previously dropped.
     snapshot_id: str | None = None
+    case_id: str | None = None
     output_handles: dict[str, str] | None = None
     progress: JobProgress | None = None
     fail: JobFail | None = None

@@ -35,7 +35,7 @@ async def last_runs(db, workflow_ids):
             WITH requested(workflow_id) AS (VALUES {placeholders}), latest AS (
                 SELECT w.workflow_id, s.snapshot_id, s.created_ts
                 FROM requested w JOIN snapshots s ON s.snapshot_id=(
-                    SELECT snapshot_id FROM snapshots WHERE workflow_id=w.workflow_id
+                    SELECT snapshot_id FROM snapshots WHERE workflow_id=w.workflow_id AND case_id IS NULL
                     ORDER BY created_ts DESC LIMIT 1)
             ), members AS (
                 SELECT l.snapshot_id, j.job_id, j.state FROM latest l

@@ -1,0 +1,318 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ApiError, getSnapshot, patchRun } from "../api";
+import { newId } from "../newId";
+import type { SnapshotDetail } from "../wire";
+import "./cases.css";
+
+export const DEFAULT_CASE = "default";
+const ACTIVE = new Set(["queued", "running", "recovering"]);
+
+type Values = Record<string, unknown>;
+const EMPTY_VALUES: Values = {};
+type Case = { case_id: string; name: string; values: Values; revision: number | string };
+type Version = { version_id: string; created_ts: number; favorite: boolean; note: string | null; snapshot_id: string | null };
+type Attempt = {
+  attempt_id: string;
+  case_id: string;
+  version_id: string;
+  batch_id: string;
+  case_revision: string;
+  snapshot_id: string | null;
+  state: string;
+  error: string | null;
+  provenance: "executed" | null;
+};
+type CaseData = { cases: Case[]; versions: Version[]; attempts: Attempt[] };
+const EMPTY: CaseData = { cases: [], versions: [], attempts: [] };
+
+async function caseApi<T>(wid: string, suffix = "", method = "GET", body?: unknown): Promise<T> {
+  const response = await fetch(`/api/workflows/${encodeURIComponent(wid)}/cases${suffix}`, {
+    method,
+    ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
+  });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({}));
+    throw new ApiError(response.status, payload.detail ?? response.statusText);
+  }
+  return response.json();
+}
+
+export function useCases(wid: string | null, refreshSignal: number) {
+  const [scoped, setScoped] = useState<{ wid: string; data: CaseData }>();
+  const [selections, setSelections] = useState<Record<string, string>>({});
+  const [edits, setEdits] = useState<Record<string, { values: Values; revision: Case["revision"] }>>({});
+  const [snapshots, setSnapshots] = useState<Record<string, SnapshotDetail>>({});
+  const [matrixOpen, setMatrixOpen] = useState(false);
+  const [allVersions, setAllVersions] = useState(false);
+  const [error, setError] = useState("");
+  const currentWid = useRef(wid);
+  currentWid.current = wid;
+  const editsRef = useRef(edits);
+  editsRef.current = edits;
+  const saving = useRef(new Map<string, Promise<void>>());
+  const refreshGeneration = useRef(0);
+  const data = scoped?.wid === wid ? scoped.data : EMPTY;
+  const selected = (wid && selections[wid]) || DEFAULT_CASE;
+  const latest = data.attempts.find(a => a.case_id === selected);
+  const snapshot = latest?.snapshot_id ? snapshots[latest.snapshot_id] : undefined;
+  const draft = edits[selected];
+  const currentCase = data.cases.find(c => c.case_id === selected);
+  const caseScoped = selected !== DEFAULT_CASE || !!latest;
+  const active = data.attempts.some(a => ACTIVE.has(a.state));
+
+  const refresh = useCallback(async () => {
+    if (!wid) return;
+    const generation = ++refreshGeneration.current;
+    try {
+      const payload = await caseApi<CaseData>(wid, allVersions ? "?all_versions=true" : "");
+      if (!Array.isArray(payload?.cases)) return;
+      if (currentWid.current === wid && refreshGeneration.current === generation) {
+        setScoped({ wid, data: payload });
+      }
+    } catch (err) {
+      if (currentWid.current === wid && refreshGeneration.current === generation) setError(String(err));
+    }
+  }, [wid, allVersions]);
+
+  useEffect(() => {
+    setError("");
+    void refresh();
+  }, [refresh, refreshSignal]);
+
+  useEffect(() => {
+    if (!wid) return;
+    const timer = window.setInterval(() => void refresh(), active || matrixOpen ? 1200 : 4500);
+    return () => window.clearInterval(timer);
+  }, [wid, active, matrixOpen, refresh]);
+
+  const sid = latest?.snapshot_id;
+  const state = latest?.state;
+  useEffect(() => {
+    if (!sid) return;
+    let cancelled = false;
+    let updating = false;
+    const load = async () => {
+      if (updating) return;
+      updating = true;
+      try {
+        const result = await getSnapshot(sid);
+        if (!cancelled) setSnapshots(previous => ({ ...previous, [sid]: result }));
+      } catch (err) {
+        if (!cancelled) setError(String(err));
+      } finally {
+        updating = false;
+      }
+    };
+    void load();
+    const timer = state && ACTIVE.has(state) ? window.setInterval(() => void load(), 1200) : undefined;
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [sid, state]);
+
+  const select = (id: string) => {
+    if (wid) setSelections(previous => ({ ...previous, [wid]: id }));
+  };
+  const edit = (values: Values) => {
+    if (!currentCase || selected === DEFAULT_CASE) return;
+    const next = { ...editsRef.current, [selected]: { values, revision: draft?.revision ?? currentCase.revision } };
+    editsRef.current = next;
+    setEdits(next);
+  };
+  const save = async (cid: string) => {
+    if (!wid) return;
+    const prior = saving.current.get(cid);
+    if (prior) await prior;
+    const pending = editsRef.current[cid];
+    if (!pending) return;
+    const task = (async () => {
+      const result = await caseApi<Case>(wid, `/${encodeURIComponent(cid)}/values`, "PUT", pending);
+      const next = { ...editsRef.current };
+      if (next[cid] === pending) delete next[cid];
+      else if (next[cid]) next[cid] = { ...next[cid], revision: result.revision };
+      editsRef.current = next;
+      setEdits(next);
+      ++refreshGeneration.current;
+      setScoped(previous => previous?.wid === wid ? {
+        wid, data: { ...previous.data, cases: previous.data.cases.map(row => row.case_id === cid ? { ...row, ...result } : row) },
+      } : previous);
+    })();
+    saving.current.set(cid, task);
+    try { await task; } finally { saving.current.delete(cid); }
+  };
+  const create = async (name: string) => {
+    if (!wid) return;
+    setError("");
+    try {
+      await save(selected);
+      const row = await caseApi<Case>(wid, "", "POST", { name, copy_from: selected });
+      await refresh();
+      if (currentWid.current === wid) select(row.case_id);
+      return true;
+    } catch (err) { setError(String(err)); return false; }
+  };
+  const reloadValues = async () => {
+    if (!draft || !window.confirm("放弃当前 Case 中未保存的值？")) return;
+    await refresh();
+    const next = { ...editsRef.current };
+    delete next[selected];
+    editsRef.current = next;
+    setEdits(next);
+  };
+  const starVersion = async (version: Version) => {
+    if (!wid) return;
+    try {
+      if (version.snapshot_id) await patchRun(wid, version.snapshot_id, { favorite: !version.favorite });
+      else await caseApi(wid, `/versions/${version.version_id}`, "PATCH", { favorite: !version.favorite });
+      await refresh();
+    } catch (err) { setError(String(err)); }
+  };
+
+  // Keep the idempotency key when an answer is lost. A successful request
+  // clears it so an explicit later retry submits a fresh full execution.
+  const batchKeys = useRef(new Map<string, string>());
+  const run = async (ids: string[], versionId: string | null = null) => {
+    if (!wid) return;
+    setError("");
+    const key = JSON.stringify([wid, versionId, [...ids].sort()]);
+    const batchId = batchKeys.current.get(key) ?? newId();
+    batchKeys.current.set(key, batchId);
+    try {
+      await Promise.all(ids.map(save));
+      await caseApi(wid, "/batches", "POST", { batch_id: batchId, version_id: versionId, case_ids: ids });
+      batchKeys.current.delete(key);
+      await refresh();
+    } catch (err) {
+      setError(String(err));
+      throw err;
+    }
+  };
+
+  const canvasJobs = useMemo(() => snapshot?.jobs.map(job => ({
+    ...job, snapshot_id: snapshot.snapshot_id,
+  })) ?? [], [snapshot]);
+
+  return {
+    data, selected, select, caseScoped, latest, snapshot, canvasJobs, currentCase,
+    values: draft?.values ?? currentCase?.values ?? EMPTY_VALUES,
+    allVersions, setAllVersions, starVersion, reloadValues,
+    dirty: !!draft, edit, save, create, run, matrixOpen, setMatrixOpen, error, setError,
+  };
+}
+
+type CasesState = ReturnType<typeof useCases>;
+const labels: Record<string, string> = {
+  queued: "排队", running: "运行中", recovering: "恢复中", done: "完成",
+  failed: "失败", cancelled: "已取消", interrupted: "已中断",
+};
+
+export function CaseSelector({ cases, beforeRun, onOpen }: {
+  cases: CasesState; beforeRun: () => Promise<void>; onOpen: (snapshotId: string) => void;
+}) {
+  const [name, setName] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const rows = cases.data.cases;
+  return <div className="hl-case-selector nodrag nopan">
+    <label><span>Case</span> <select aria-label="当前 Case" value={cases.selected}
+      onChange={event => cases.select(event.target.value)}>
+      {(rows.length ? rows : [{ case_id: DEFAULT_CASE, name: "Default" }]).map(row =>
+        <option key={row.case_id} value={row.case_id}>{row.name}</option>)}
+    </select></label>
+    <button type="button" onClick={() => setName(name === null ? "" : null)}>新建 Case</button>
+    <button type="button" aria-expanded={cases.matrixOpen} onClick={() => cases.setMatrixOpen(!cases.matrixOpen)}>快照 × Cases</button>
+    {name !== null && <form onSubmit={async event => {
+      event.preventDefault();
+      setSubmitting(true);
+      try { await beforeRun(); if (await cases.create(name)) setName(null); }
+      catch (err) { cases.setError(String(err)); }
+      finally { setSubmitting(false); }
+    }}>
+      <input aria-label="Case 名称" value={name} required maxLength={100} autoFocus
+        onChange={event => setName(event.target.value)} />
+      <button type="submit" disabled={submitting}>创建</button>
+    </form>}
+    {cases.latest && <span role="status">
+      最近运行 · {labels[cases.latest.state] ?? cases.latest.state}
+      {cases.latest.snapshot_id && <button type="button" onClick={() => onOpen(cases.latest!.snapshot_id!)}>
+        版本 {cases.latest.version_id.slice(0, 8)}
+      </button>}
+      {(cases.dirty || String(cases.currentCase?.revision) !== cases.latest.case_revision) && " · 使用历史 Case 值"}
+      {cases.latest.error && ` · ${cases.latest.error}`}
+    </span>}
+    {cases.error && <span role="alert">{cases.error}</span>}
+  </div>;
+}
+
+export function CasesMatrix({ cases, onOpen, beforeRun }: {
+  cases: CasesState; onOpen: (id: string) => void; beforeRun: () => Promise<void>;
+}) {
+  const [versionId, setVersionId] = useState<string>();
+  const [checked, setChecked] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const { versions, attempts } = cases.data;
+  const version = versions.find(v => v.version_id === versionId) ?? versions[0];
+  const cells = new Map<string, Attempt[]>();
+  for (const attempt of attempts) {
+    const key = JSON.stringify([attempt.case_id, attempt.version_id]);
+    const history = cells.get(key) ?? [];
+    history.push(attempt);
+    cells.set(key, history);
+  }
+  return <section className="hl-cases-matrix nodrag nopan nowheel" aria-label="快照 × Cases">
+    <header><strong>快照 × Cases</strong>
+      <label><input type="checkbox" checked={cases.allVersions} onChange={e => cases.setAllVersions(e.target.checked)} />显示全部版本</label>
+      <button type="button" onClick={() => cases.setMatrixOpen(false)}>关闭</button>
+    </header>
+    <form onSubmit={async event => {
+      event.preventDefault();
+      if (!version) return;
+      setBusy(true);
+      try { await beforeRun(); await cases.run(checked, version.version_id); }
+      catch (err) { cases.setError(String(err)); }
+      finally { setBusy(false); }
+    }}>
+      <label>批测版本 <select aria-label="批测版本" value={version?.version_id ?? ""} onChange={event => setVersionId(event.target.value)}>
+        {versions.map(v => <option key={v.version_id} value={v.version_id}>{versionLabel(v)}</option>)}
+      </select></label>
+      <button type="submit" disabled={busy || !version || !checked.length}>全量运行所选 Cases</button>
+    </form>
+    {!versions.length && <p>工作流还没有快照。运行当前画布即可创建版本。</p>}
+    <div className="hl-cases-grid-scroll"><table>
+      <thead><tr><th scope="col">Cases</th>{versions.map(v => <th scope="col" key={v.version_id} title={v.version_id}>
+        {v.snapshot_id ? <button type="button" onClick={() => onOpen(v.snapshot_id!)}>{versionLabel(v)}</button> : versionLabel(v)}
+        <button type="button" aria-label={`${v.favorite ? "取消星标" : "星标"} ${v.version_id.slice(0, 8)}`}
+          aria-pressed={v.favorite} onClick={() => void cases.starVersion(v)}>{v.favorite ? "★" : "☆"}</button>
+      </th>)}</tr></thead>
+      <tbody>{cases.data.cases.map(row => <tr key={row.case_id}>
+        <th scope="row">
+          <label><input type="checkbox" checked={checked.includes(row.case_id)}
+            aria-label={`选择 ${row.name} 批测`} onChange={event => setChecked(previous =>
+              event.target.checked ? [...previous, row.case_id] : previous.filter(id => id !== row.case_id))} />{row.name}</label>
+        </th>
+        {versions.map(v => {
+          const [attempt, ...history] = cells.get(JSON.stringify([row.case_id, v.version_id])) ?? [];
+          return <td key={v.version_id} title={attempt?.attempt_id} data-case-state={attempt?.state ?? "empty"}>
+            {attempt ? <>
+              {attempt.snapshot_id ? <button type="button" onClick={() => onOpen(attempt.snapshot_id!)}>
+                {labels[attempt.state] ?? attempt.state} · 执行记录
+              </button> : labels[attempt.state] ?? attempt.state}
+              {attempt.error && <small>{attempt.error}</small>}
+              {String(row.revision) !== attempt.case_revision && <small>使用历史 Case 值</small>}
+              {!!history.length && <details><summary>较早尝试（{history.length}）</summary>
+                {history.map(item => <div key={item.attempt_id} title={item.error ?? item.attempt_id}>
+                  {item.snapshot_id ? <button type="button" onClick={() => onOpen(item.snapshot_id!)}>
+                    {labels[item.state] ?? item.state} · {item.attempt_id.slice(0, 8)}
+                  </button> : `${labels[item.state] ?? item.state} · ${item.attempt_id.slice(0, 8)}`}
+                </div>)}
+              </details>}
+            </> : row.case_id === DEFAULT_CASE && v.snapshot_id ? <button type="button" onClick={() => onOpen(v.snapshot_id!)}>
+              历史 Run
+            </button> : <span aria-label="尚未运行">—</span>}
+          </td>;
+        })}
+      </tr>)}</tbody>
+    </table></div>
+  </section>;
+}
+
+function versionLabel(version: Version) {
+  return `${version.favorite ? "★ " : ""}${version.note || new Date(version.created_ts * 1000).toLocaleString()} · ${version.version_id.slice(0, 8)}`;
+}

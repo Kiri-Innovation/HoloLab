@@ -853,6 +853,13 @@ class SnapshotJobOut(BaseModel):
     updated_ts: float
 
 
+class SnapshotCaseEvidence(BaseModel):
+    attempt_id: str
+    version_id: str
+    batch_id: str
+    revision: str
+
+
 class SnapshotDetail(BaseModel):
     variable_evidence: dict[str, Any] | None = None
     published_as: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
@@ -861,6 +868,8 @@ class SnapshotDetail(BaseModel):
     """One run: frozen graph + every job attached to it."""
 
     snapshot_id: str
+    case_id: str | None = None
+    case_evidence: SnapshotCaseEvidence | None = None
     workflow_id: str
     created_ts: float
     graph: WorkflowGraphOut

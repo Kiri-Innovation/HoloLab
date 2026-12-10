@@ -1597,6 +1597,8 @@ async def _dispatch_graph_node(
     lineage_spans: dict[str, float] = {}
     lineage_started = time.monotonic()
     baseline = await workflows_store.get_snapshot(base_snapshot_id) if base_snapshot_id else None
+    if baseline and baseline.case_id is not None:
+        raise DispatchError("Case snapshots only support full-graph execution")
     if base_snapshot_id and (baseline is None or baseline.workflow_id != workflow_id):
         raise DispatchError("base snapshot does not belong to this workflow")
     frozen_base = await historical_execution(app, baseline) if baseline else None
@@ -1650,7 +1652,14 @@ async def _dispatch_graph_node(
     # is the initial snapshot).
     fork_reason: dict[str, Any] | None = None
     if baseline:
-        if head != base_snapshot_id:
+        async with (
+            app.state.db.read() as conn,
+            conn.execute("SELECT 1 FROM case_versions WHERE version_id=?", (base_snapshot_id,)) as cur,
+        ):
+            frozen_case_version = await cur.fetchone() is not None
+        if frozen_case_version:
+            fork_reason = {"kind": "frozen_case_version"}
+        elif head != base_snapshot_id:
             fork_reason = {"kind": "run_head_changed", "head_snapshot_id": head}
         elif not retryable:
             fork_reason = {

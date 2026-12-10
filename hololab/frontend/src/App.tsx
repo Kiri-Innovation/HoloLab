@@ -1,3 +1,4 @@
+import { CasesMatrix, CaseSelector, DEFAULT_CASE, useCases } from "./canvas/Cases";
 import { listWorkflowRuns } from "./api";
 import { capturePersistedInterface, readInterface, recoverHistoricalInterface } from "./canvas/interfaceSnapshot";
 import { WorkflowDevices, useWorkflowDevices, logicalDevices, deviceRoute } from "./canvas/WorkflowDevices";
@@ -429,7 +430,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // gateway across history after configuration and upstream provenance checks.
   // jobsById is the independent recent activity feed.
   const [latestSnapshotJobs, setLatestSnapshotJobs] = useState<SnapshotJob[]>([]);
-  const [canvasJobs, setCanvasJobs] = useState<CanvasJob[]>([]);
+  const [ordinaryCanvasJobs, setCanvasJobs] = useState<CanvasJob[]>([]);
   const [previewLoadingByGraphNode, setPreviewLoadingByGraphNode] = useState<Record<string, Record<string, boolean>>>({});
   const [previewFactsPendingByGraphNode, setPreviewFactsPendingByGraphNode] = useState<Record<string, Record<string, boolean>>>({});
   const [previewFactsFailedByGraphNode, setPreviewFactsFailedByGraphNode] = useState<Record<string, Record<string, string>>>({});
@@ -453,7 +454,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   //     shard array is non-empty.
   //   * previewOpenByGraphNode: which drawer is currently expanded per node
   //     (null / missing = collapsed).
-  const [previewsByGraphNode, setPreviewsByGraphNode] = useState<
+  const [storedPreviewsByGraphNode, setPreviewsByGraphNode] = useState<
     Record<string, Record<string, PreviewTarget>>
   >({});
   const [previewShardsByGraphNode, setPreviewShardsByGraphNode] = useState<
@@ -714,8 +715,16 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       } else if (env.kind === "job_update") {
         analysisMetrics.ws++;
         const p = env.payload as JobUpdatePayload;
+        if (p.case_id) {
+          setViewingSnapshot(previous => previous && previous.snapshot_id === p.snapshot_id
+            ? { ...previous, jobs: mergeSnapshotJobUpdate(previous.jobs, p) }
+            : previous);
+          return;
+        }
+        if (p.workflow_id !== workflowIdRef.current) return;
         if (p.graph_node_id) graphNodeByJobIdRef.current[p.job_id] = p.graph_node_id;
         if (
+          !caseScopeRef.current &&
           p.graph_node_id &&
           (p.state === "queued" || p.state === "running") &&
           viewerRunByGraphNodeRef.current[p.graph_node_id] !== p.job_id
@@ -864,6 +873,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         }
       } else if (env.kind === "preview_ready") {
         const p = env.payload as PreviewReadyPayload;
+        if (caseScopeRef.current) return;
         const graphNodeId = graphNodeByJobIdRef.current[p.job_id];
         if (!graphNodeId) return;
         const frame: LiveViewerFrame = {
@@ -1097,6 +1107,24 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // Incremented after every single-node dispatch so RunsPanel re-fetches its
   // list and shows the new snapshot row without requiring a manual Refresh.
   const [runsPanelRefreshToken, setRunsPanelRefreshToken] = useState(0);
+
+  const cases = useCases(workflowId, reconnectTick + runsPanelRefreshToken);
+  const canvasJobs = cases.caseScoped ? cases.canvasJobs : ordinaryCanvasJobs;
+  const previewsByGraphNode = useMemo(() => {
+    if (!cases.caseScoped && cases.data.cases.length <= 1) return storedPreviewsByGraphNode;
+    const visible = new Set(canvasJobs.flatMap(job => Object.values(job.output_handles ?? {})));
+    return Object.fromEntries(Object.entries(storedPreviewsByGraphNode).map(([node, ports]) => [
+      node, Object.fromEntries(Object.entries(ports).filter(([, preview]) => visible.has(preview.handle_id))),
+    ]));
+  }, [canvasJobs, cases.caseScoped, cases.data.cases.length, storedPreviewsByGraphNode]);
+  const visibleCaseValues = useMemo(() => Object.fromEntries(
+    Object.entries(variables).flatMap(([name, declaration]) => {
+      const key = declaration.case_value_key || name;
+      return Object.hasOwn(cases.values, key) ? [[name, cases.values[key]]] : [];
+    }),
+  ), [variables, cases.values]);
+  const caseScopeRef = useRef(false);
+  caseScopeRef.current = cases.caseScoped;
 
   // Node runtime = aggregate of the visible snapshot's jobs (draft view →
   // validated history; snapshot view → viewingSnapshot). Fan-out aggregation
@@ -1439,26 +1467,36 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     outputHandleIdsByGraphNodeRef.current = changed ? stable : previous;
     return outputHandleIdsByGraphNodeRef.current;
   }, [canvasJobs]);
+  const visibleShardHandles = useMemo(() => new Set(canvasJobs
+    .filter(job => job.parent_job_id)
+    .flatMap(job => Object.values(job.output_handles ?? {}))), [canvasJobs]);
   useEffect(() => {
     setNodes((current) =>
       current.map((n) => {
         if ((n.data as ViewNodeData).kind === "view") {
           const edge = edges.find((e) => e.target === n.id && e.targetHandle === "in");
-          const target = edge ? previewsByGraphNode[edge.source]?.[edge.sourceHandle ?? ""] ?? null : null;
+          const preview = edge ? previewsByGraphNode[edge.source]?.[edge.sourceHandle ?? ""] : undefined;
+          const target = edge && preview && preview.handle_id === outputHandleIdsByGraphNode[edge.source]?.[edge.sourceHandle ?? ""] ? preview : null;
           if ((n.data as ViewNodeData).target === target) return n;
           return { ...n, data: { ...n.data, target } };
         }
         const d = n.data as AlgorithmNodeData;
         const outputHandleIds = outputHandleIdsByGraphNode[n.id];
         const rt = runtimeByGraphNode[n.id];
-        const pv = previewsByGraphNode[n.id];
-        const ps = previewShardsByGraphNode[n.id];
+        const candidatePreviews = previewsByGraphNode[n.id];
+        const pv = candidatePreviews && Object.entries(candidatePreviews).every(
+          ([port, preview]) => preview.handle_id === outputHandleIds?.[port],
+        ) ? candidatePreviews : undefined;
+        const candidateShards = previewShardsByGraphNode[n.id];
+        const ps = candidateShards && Object.values(candidateShards).every(shards =>
+          shards.every(shard => visibleShardHandles.has(shard.handle_id)),
+        ) ? candidateShards : undefined;
         const pl = previewLoadingByGraphNode[n.id];
         const pf = previewFactsPendingByGraphNode[n.id];
         const pff = previewFactsFailedByGraphNode[n.id];
         const pfa = previewFactsByGraphNode[n.id];
         const pe = previewLoadErrorsByGraphNode[n.id];
-        const nv = nodeViewerFramesByGraphNode[n.id];
+        const nv = cases.caseScoped ? undefined : nodeViewerFramesByGraphNode[n.id];
         const pr = previewRefreshByGraphNode[n.id] ?? 0;
         const po = previewOpenByGraphNode[n.id] ?? null;
         // Value-level runtime compare so a WS update that keeps a node's
@@ -1507,6 +1545,8 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     runtimeByGraphNode,
     previewsByGraphNode,
     previewShardsByGraphNode,
+    visibleShardHandles,
+    cases.caseScoped,
     previewLoadingByGraphNode,
     previewFactsPendingByGraphNode,
     previewFactsFailedByGraphNode,
@@ -1551,6 +1591,10 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       // listener registered" (would silently hang) from "listener took
       // over but the fetch is still pending". See RunNodeDetail.handled.
       detail.handled = true;
+      if (caseScopeRef.current) {
+        detail.reject("请通过全量运行执行当前 Case。");
+        return;
+      }
       const {
         graph_node_id,
         optimistic_job_id,
@@ -1706,7 +1750,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             setLatestSnapshotJobs(() =>
               Array.from(staged.values()).reduce(mergeSnapshotJobUpdate, [] as SnapshotJob[]),
             );
-            resetNodeViewerForRun(graph_node_id, result.job_id);
+            if (!caseScopeRef.current) resetNodeViewerForRun(graph_node_id, result.job_id);
             setLatestSnapshotId(result.snapshot_id);
             // Explicit dispatch refresh must bypass the cold-load hydration skip.
             seededSnapshotIdRef.current = null;
@@ -1801,6 +1845,14 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
 
   // Workflow-scoped jobs feed the RecentJobsPanel and summary chip.
   const workflowJobs = useMemo<RecentJobRow[]>(() => {
+    if (viewingSnapshot?.case_id || cases.caseScoped) return (viewingSnapshot?.jobs ?? cases.canvasJobs).map(job => ({
+      ...job,
+      workflow_id: workflowId,
+      created_ts: job.created_ts ?? 0,
+      updated_ts: job.updated_ts ?? 0,
+      progress: job.progress ?? null,
+      fail_reason: job.fail_reason ?? null,
+    })).sort((a, b) => b.created_ts - a.created_ts);
     const all = Object.values(jobsById);
     const scoped = workflowId
       ? all.filter(
@@ -1809,7 +1861,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         )
       : all;
     return scoped.sort((a, b) => b.created_ts - a.created_ts);
-  }, [jobsById, workflowId]);
+  }, [jobsById, workflowId, cases.caseScoped, cases.canvasJobs, viewingSnapshot]);
 
   const runSummary = useMemo(() => summarise(workflowJobs), [workflowJobs]);
 
@@ -2679,9 +2731,19 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     if (executionAnalysis.data) setEdgeIssues(executionAnalysis.data.issues ?? []);
   }, [executionAnalysis.data]);
   const [firstPaintStaleness, setFirstPaintStaleness] = useState<Record<string, NodeStaleness | null>>({});
-  const resolvedCanvasContext = useMemo(() => ({...canvasContextValue,
-    effectiveParamsByNode: Object.fromEntries((executionAnalysis.isCurrent ? executionAnalysis.data?.graph.nodes ?? [] : []).map(n => [n.id, n.params])),
-  }), [canvasContextValue, executionAnalysis.data, executionAnalysis.isCurrent]);
+  const resolvedCanvasContext = useMemo(() => ({
+    ...canvasContextValue,
+    effectiveParamsByNode: Object.fromEntries(
+      (executionAnalysis.isCurrent ? executionAnalysis.data?.graph.nodes ?? [] : []).map(node => {
+        if (cases.selected === DEFAULT_CASE) return [node.id, node.params];
+        const params = { ...node.params };
+        for (const [parameter, variable] of Object.entries(node.param_bindings ?? {})) {
+          params[parameter] = Object.hasOwn(visibleCaseValues, variable) ? visibleCaseValues[variable] : variables[variable]?.default;
+        }
+        return [node.id, params];
+      }),
+    ),
+  }), [canvasContextValue, executionAnalysis.data, executionAnalysis.isCurrent, cases.selected, visibleCaseValues, variables]);
   const draftDiff: DiffItem[] = executionAnalysis?.data?.diff ?? [];
   useEffect(() => {
     // Keep the last validated selection while the periodic refresh is in
@@ -2711,6 +2773,9 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     const changedGenerations = new Set<string>();
     for (const [nodeId, generation] of Object.entries(generationByNode)) {
       if (previewGenerationByNodeRef.current[nodeId] && previewGenerationByNodeRef.current[nodeId] !== generation) changedGenerations.add(nodeId);
+    }
+    for (const nodeId of Object.keys(previewGenerationByNodeRef.current)) {
+      if (!generationByNode[nodeId]) changedGenerations.add(nodeId);
     }
     previewGenerationByNodeRef.current = generationByNode;
     const dropChangedNodes = <T,>(previous: Record<string, T>): Record<string, T> => {
@@ -2884,7 +2949,8 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     return () => { cancelled = true; };
   }, [JSON.stringify(canvasJobs.map(j => [j.job_id, j.output_handles])), typeGeneration]);
 
-  const stalenessByGraphNode = executionAnalysis.data?.staleness ?? firstPaintStaleness ?? EMPTY_STALENESS;
+  const stalenessByGraphNode = cases.caseScoped ? EMPTY_STALENESS :
+    executionAnalysis.data?.staleness ?? firstPaintStaleness ?? EMPTY_STALENESS;
   useEffect(() => {
     setNodes(current => applyStaleness(current, stalenessByGraphNode));
   }, [stalenessByGraphNode, setNodes]);
@@ -2931,6 +2997,10 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       await autosave.save();
       const wid = workflowIdRef.current;
       if (!wid) throw Error("保存后缺少工作流 ID");
+      if (cases.caseScoped || cases.data.cases.length > 1) {
+        await cases.run([cases.selected]);
+        return;
+      }
       const runResult = await runWorkflow(wid);
       if (!runResult.snapshot_id) return;
       // The toolbar starts a whole graph; every node may replace its output.
@@ -2961,17 +3031,21 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     } finally {
       window.setTimeout(() => setRunning(false), 800);
     }
-  }, [autosave.save, resetAllNodeViewersForWorkflowRun]);
+  }, [autosave.save, resetAllNodeViewersForWorkflowRun, cases]);
 
   // "New workflow" is now a Gallery affordance; the toolbar navigates
   // back to the Gallery via onExitToGallery instead of clearing state
   // in-place.
 
 
+  const openSnapshotRequest = useRef(0);
   const onOpenSnapshot = useCallback(async (snapshotId: string) => {
+    const request = ++openSnapshotRequest.current;
+    const wid = workflowIdRef.current;
     setSnapshotError(null);
     try {
       const snap = await getSnapshot(snapshotId);
+      if (request !== openSnapshotRequest.current || wid !== workflowIdRef.current) return;
       setViewingSnapshot(snap);
       setSnapshotSelectedGraphNodeId(null);
       setSnapshotSelectedEdgeId(null);
@@ -2986,6 +3060,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   }, []);
 
   const onExitSnapshot = useCallback(() => {
+    openSnapshotRequest.current++;
     setViewingSnapshot(null);
     setSnapshotSelectedGraphNodeId(null);
     setSnapshotSelectedEdgeId(null);
@@ -3115,6 +3190,10 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
 
   const canvasContentSlot = (
     <>
+      {workflowId && !viewingSnapshot && <CaseSelector cases={cases} beforeRun={async () => { await autosave.save(); }}
+        onOpen={sid => void onOpenSnapshot(sid)} />}
+      {workflowId && !viewingSnapshot && cases.matrixOpen && <CasesMatrix cases={cases}
+        beforeRun={async () => { await autosave.save(); }} onOpen={sid => void onOpenSnapshot(sid)} />}
       {workflowFileError && <div role="alert">{workflowFileError}</div>}
       {autosave.error && <div role="alert">{autosave.error}</div>}
       {workflowMissing && <WorkflowFileRecovery id={workflowId ?? initialWorkflowId} mismatch={(workflowFileError + autosave.error).includes("id does not match")} onOpen={id => { setWorkflowMissing(false); void onLoad(id); }} onClose={() => setWorkflowMissing(false)} />}
@@ -3305,8 +3384,25 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     }
     return targets.size === 1 ? computeNodesById[[...targets][0]] : undefined;
   };
-  const workflowVariablesSlot = !viewingSnapshot && <WorkflowVariables variables={variables} values={variableValues}
-    browseNodeFor={browseNodeForVariable} onChange={onWorkflowVariablesChange} />;
+  const workflowVariablesSlot = !viewingSnapshot && <>
+    <WorkflowVariables variables={variables} values={cases.selected === DEFAULT_CASE ? variableValues : visibleCaseValues}
+      valuesOnly={cases.selected !== DEFAULT_CASE} browseNodeFor={browseNodeForVariable}
+      onChange={cases.selected === DEFAULT_CASE ? onWorkflowVariablesChange : (_declarations, values) => {
+        const next = { ...cases.values };
+        for (const [name, declaration] of Object.entries(variables)) {
+          const key = declaration.case_value_key || name;
+          if (Object.hasOwn(values, name)) next[key] = values[name];
+          else delete next[key];
+        }
+        cases.edit(next);
+      }} />
+    {cases.dirty && <>
+      <button type="button" onClick={() => {
+        void cases.save(cases.selected).catch(err => cases.setError(String(err)));
+      }}>保存 Case 值</button>
+      <button type="button" onClick={() => void cases.reloadValues()}>重新载入已保存的值</button>
+    </>}
+  </>;
   const workflowSlot = (
     <div className="hl-workflow-sidebar">
       {!viewingSnapshot && <WorkflowDevices key={workflowId} names={deviceNames} nodes={computeNodes} devices={workflowDevices}
@@ -3327,7 +3423,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     setRunFocusRequest(previous => ({ snapshotId, nonce: (previous?.nonce ?? 0) + 1 }));
   };
 
-  const runsSlot = workflowId ? (
+  const runsSlot = workflowId && (!cases.caseScoped || viewingSnapshot?.case_id == null && cases.selected === DEFAULT_CASE) ? (
     <RunsPanel
       focusRequest={runFocusRequest}
       workflowId={workflowId}
@@ -3344,6 +3440,8 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   ) : null;
   const jobsSlot = (
     <RecentJobsPanel
+      key={`${workflowId}:${cases.selected}:${viewingSnapshot?.snapshot_id ?? ""}`}
+      scoped={cases.caseScoped || cases.data.cases.length > 1}
       jobs={workflowJobs}
       onSelectGraphNode={onSelectGraphNode}
       currentWorkflowId={workflowId}
@@ -3385,7 +3483,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       job={snapshotSelectedJob}
       frozenParams={viewingSnapshot.graph.nodes.find(n => n.id === snapshotSelectedGraphNodeId)?.params}
       frozenPortValues={viewingSnapshot.graph.nodes.find(n => n.id === snapshotSelectedGraphNodeId)?.port_values}
-      onRerunFromHere={onRerunFromHere}
+      onRerunFromHere={viewingSnapshot.case_id ? undefined : onRerunFromHere}
       preview={snapshotPreviewData?.snapshotId === viewingSnapshot.snapshot_id && snapshotPreviewData.nodeId === snapshotSelectedGraphNodeId ?
         <CanvasContext.Provider value={resolvedCanvasContext}>
           <InspectorPreview key={`${snapshotPreviewData.snapshotId}:${snapshotPreviewData.nodeId}`} data={snapshotPreviewData.data} onShowRun={showPreviewRun} />
