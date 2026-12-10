@@ -135,7 +135,7 @@ def instance(tmp_path):
         )
         from hololab.package_identity import package_key
 
-        def catalog_for_keys(*, keys=None):
+        def catalog_for_keys(*, keys=None, sessions=None):
             return [
                 pack for pack in packs
                 if keys is None or package_key(pack["name"], pack["version"]) in keys
