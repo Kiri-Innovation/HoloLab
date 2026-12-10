@@ -1977,6 +1977,28 @@ class JobsStore:
 # -- snapshot_jobs bridge: many-to-many attribution ---------------------------
 
 
+_ATTRIBUTED_JOB = """
+WITH candidates AS (
+    SELECT j.job_id, j.parent_job_id, j.created_ts
+    FROM snapshot_jobs sj
+    JOIN jobs j ON j.job_id = sj.job_id
+    WHERE sj.snapshot_id = ? AND sj.graph_node_id = ?
+)
+SELECT COALESCE(
+    (
+        SELECT job_id FROM candidates
+        WHERE parent_job_id IS NULL
+        ORDER BY created_ts DESC LIMIT 1
+    ),
+    (
+        SELECT parent_job_id FROM candidates
+        WHERE parent_job_id IS NOT NULL
+        ORDER BY created_ts DESC LIMIT 1
+    )
+)
+"""
+
+
 class SnapshotJobsStore:
     """CRUD for the ``snapshot_jobs`` bridge table (V8 migration).
 
@@ -2093,53 +2115,38 @@ class SnapshotJobsStore:
         self, snapshot_id: str, graph_node_id: str,
     ) -> tuple[str | None, JobState | None, bool]:
         """Read the attributed producer's state and retry eligibility together."""
+        from hololab.gateway.artifact_lifecycle import resolve_job_origin
         from hololab.gateway.jobs import JobState
 
+        fields = """job_id,state,parent_job_id,reused_from_job_id,
+            CASE WHEN state IN ('failed','cancelled')
+                THEN EXISTS (SELECT 1 FROM handles WHERE job_id=jobs.job_id)
+                ELSE 0 END"""
         async with self._db.read() as conn:
-            job_id = await self._job_at(conn, snapshot_id, graph_node_id)
-            if job_id is None:
+            rows = await conn.execute_fetchall(
+                f"SELECT {fields} FROM jobs WHERE job_id=({_ATTRIBUTED_JOB})",
+                (snapshot_id, graph_node_id),
+            )
+            if not rows:
                 return None, None, True
-            async with conn.execute(
-                """
-                SELECT state, CASE WHEN state IN ('failed', 'cancelled')
-                    THEN EXISTS (SELECT 1 FROM handles WHERE job_id = jobs.job_id)
-                    ELSE 0 END
-                FROM jobs WHERE job_id = ?
-                """,
-                (job_id,),
-            ) as cur:
-                row = await cur.fetchone()
-            if row is None:
-                return None, None, True
-            state = JobState(row[0])
-            retryable = state in (JobState.FAILED, JobState.CANCELLED) and not row[1]
-            return job_id, state, retryable
+            job_id, state_name, parent, reused, has_handle = rows[0]
+            if parent or reused:
+                origin = await resolve_job_origin(conn, job_id)
+                rows = await conn.execute_fetchall(
+                    f"SELECT {fields} FROM jobs WHERE job_id=?", (origin,)
+                )
+                if not rows:
+                    return None, None, True
+                job_id, state_name, _, _, has_handle = rows[0]
+            state = JobState(state_name)
+            return job_id, state, state in (JobState.FAILED, JobState.CANCELLED) and not has_handle
 
     @staticmethod
     async def _job_at(
         conn: aiosqlite.Connection, snapshot_id: str, graph_node_id: str,
     ) -> str | None:
         async with conn.execute(
-            """
-            WITH candidates AS (
-                SELECT j.job_id, j.parent_job_id, j.created_ts
-                FROM snapshot_jobs sj
-                JOIN jobs j ON j.job_id = sj.job_id
-                WHERE sj.snapshot_id = ? AND sj.graph_node_id = ?
-            )
-            SELECT COALESCE(
-                (
-                    SELECT job_id FROM candidates
-                    WHERE parent_job_id IS NULL
-                    ORDER BY created_ts DESC LIMIT 1
-                ),
-                (
-                    SELECT parent_job_id FROM candidates
-                    WHERE parent_job_id IS NOT NULL
-                    ORDER BY created_ts DESC LIMIT 1
-                )
-            )
-            """,
+            _ATTRIBUTED_JOB,
             (snapshot_id, graph_node_id),
         ) as cur:
             row = await cur.fetchone()

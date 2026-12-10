@@ -1699,12 +1699,13 @@ async def _dispatch_graph_node(
         lineage_spans[f"decision_{name}"] = now - decision_step_started
         decision_step_started = now
 
-    comparison = prepared.model_copy(deep=True)
+    comparison = prepared
     if frozen_base:
         old_nodes = {n.id: n for n in frozen_base.nodes}
         before_requests = (frozen_base.execution or {}).get("requested_nodes", {})
         after_requests = (prepared.execution or {}).get("requested_nodes", {})
-        for node in comparison.nodes:
+        comparison_nodes = []
+        for node in prepared.nodes:
             if (
                 node.id != graph_node_id
                 and node.id in before_requests
@@ -1719,7 +1720,9 @@ async def _dispatch_graph_node(
             ):
                 # Only the target was path-normalized this submission. Equal
                 # effective requests retain the upstream's recorded paths.
-                node.params = old_nodes[node.id].params
+                node = node.model_copy(update={"params": old_nodes[node.id].params})
+            comparison_nodes.append(node)
+        comparison = prepared.model_copy(update={"nodes": comparison_nodes})
     changed = changed_nodes(comparison, frozen_base) if frozen_base else set()
     graph = prepared
     finish_decision_step("recipe_comparison")
