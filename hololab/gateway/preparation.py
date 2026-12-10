@@ -387,10 +387,15 @@ def changed_nodes(current: WorkflowGraph, frozen: WorkflowGraph) -> set[str]:
     current_nodes = {n.id: n for n in current.nodes if n.kind not in ("view", "comment")}
     changed = set(previous) ^ set(current_nodes)
 
-    def inputs(g, nid):
-        return sorted(
-            (e.source, e.sourceHandle, e.targetHandle) for e in g.edges if e.target == nid
-        )
+    def incoming(graph):
+        result = {}
+        for edge in graph.edges:
+            result.setdefault(edge.target, []).append(
+                (edge.source, edge.sourceHandle, edge.targetHandle)
+            )
+        return {nid: sorted(edges) for nid, edges in result.items()}
+
+    current_inputs, previous_inputs = incoming(current), incoming(frozen)
 
     for nid, node in current_nodes.items():
         old = previous.get(nid)
@@ -413,7 +418,7 @@ def changed_nodes(current: WorkflowGraph, frozen: WorkflowGraph) -> set[str]:
             old is None
             or not parameters_equal(current, node, frozen, old, current_params, old_params)
             or digest(current_value) != digest(old_value)
-            or inputs(current, nid) != inputs(frozen, nid)
+            or current_inputs.get(nid) != previous_inputs.get(nid)
         ):
             changed.add(nid)
     return changed
@@ -505,6 +510,7 @@ async def prepare_execution(
     strict: bool = True,
     for_display: bool = False,
     workflow_id: str | None = None,
+    timing_id: str | None = None,
 ) -> WorkflowGraph:
     """Prepare a run, or project canvas evidence without execution checks."""
     from fastapi import HTTPException
@@ -611,6 +617,7 @@ async def prepare_execution(
     result.execution["prepared_nodes"] = sorted(required - blocked)
     log.info(
         "prepare profile",
+        **({"prepare_id": timing_id} if timing_id else {}),
         graph_node_ids=sorted(required),
         strict=strict,
         total_s=round(time.monotonic() - started, 4),
@@ -743,9 +750,7 @@ async def historical_execution(app, snapshot) -> WorkflowGraph:
 
 def configuration_diff(current: WorkflowGraph, baseline: WorkflowGraph | None) -> list[dict]:
     """Human-readable differences of the very same effective values used by execution."""
-    before = (
-        {n.id: n for n in baseline.nodes if n.kind not in ("view", "comment")} if baseline else {}
-    )
+    before = {n.id: n for n in baseline.nodes if n.kind not in ("view", "comment")} if baseline else {}
     after = {n.id: n for n in current.nodes if n.kind not in ("view", "comment")}
     items = []
 
@@ -826,11 +831,11 @@ async def analyze_execution(
         workflow_id=workflow_id,
     )
     sid = await app.state.snapshot_jobs.get_latest_snapshot_for_workflow(workflow_id)
-    snapshot = await app.state.workflows.get_snapshot(sid) if sid else None
+    snapshot = await app.state.workflows.get_snapshot(sid, for_display=True) if sid else None
     baseline = await historical_execution(app, snapshot) if snapshot else None
     from hololab.gateway.canvas_jobs import canvas_jobs
 
-    jobs = await canvas_jobs(app, workflow_id, prepared)
+    jobs = await canvas_jobs(app, workflow_id, prepared, for_display=True)
     # Carry branch evidence with the selected jobs. The browser's dispatch id
     # can lag behind (another tab ran) or lead (analysis is still in flight).
     # A reused job may belong to both snapshots: compare membership, not origin.

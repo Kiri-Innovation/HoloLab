@@ -22,7 +22,7 @@ from typing import Any
 
 import aiosqlite
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from starlette.middleware.gzip import GZipMiddleware
 
 from hololab import PROTOCOL_V_MAX, PROTOCOL_V_MIN
@@ -99,6 +99,8 @@ from hololab.gateway.registry import (
     reset_all_online_flags,
 )
 from hololab.gateway.run_adoption import AdoptRun, adopt, require_operator
+from hololab.gateway.run_timing import browser_timing_id, queue_job_link
+from hololab.gateway.run_timing import install as install_run_timing
 from hololab.gateway.spa_staticfiles import SPAStaticFiles
 from hololab.gateway.tunnel import TunnelConnection, TunnelRegistry
 from hololab.gateway.workflows import (
@@ -275,7 +277,7 @@ def create_app(
 
     app = FastAPI(title="HoloLab Gateway", version="0.0.1")
     app.state.run_maintenance_token = os.environ.pop("HOLOLAB_RUN_MAINTENANCE_TOKEN", None)
-    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    install_run_timing(app, db_path or gateway_sqlite_path(), os.getenv("HOLOLAB_RUN_TIMING") == "1")
 
     @app.exception_handler(sqlite3.IntegrityError)
     async def namespace_conflict(request, exc):
@@ -609,6 +611,9 @@ def create_app(
         _mount_static(app)
     else:
         _mount_dev_landing(app)
+    # The submission guard persists the JSON receipt. Compress only after
+    # that receipt has been read and stored as text.
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
     return app
 
 
@@ -2262,7 +2267,10 @@ def _mount_routes(app: FastAPI) -> None:
         return {"facts": facts}
 
     @app.post("/api/workflows/{workflow_id}/prepare", tags=["workflows"])
-    async def prepare_workflow(workflow_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    async def prepare_workflow(
+        workflow_id: str, body: dict[str, Any], request: Request, response: Response
+    ) -> dict[str, Any]:
+        started = time.monotonic()
         from hololab.gateway.preparation import prepare_execution
 
         row = await app.state.workflows.get_draft(workflow_id)
@@ -2281,6 +2289,7 @@ def _mount_routes(app: FastAPI) -> None:
                 required=required,
                 strict=bool(body.get("node_id")),
                 workflow_id=workflow_id,
+                timing_id=browser_timing_id(app, request),
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -2307,6 +2316,7 @@ def _mount_routes(app: FastAPI) -> None:
             )
 
         await app.state.db.write(write)
+        response.headers["Server-Timing"] = f"gateway;dur={(time.monotonic() - started) * 1000:.1f}"
         return {
             "token": token,
             "run_blockers": errors,
@@ -2706,13 +2716,34 @@ def _mount_routes(app: FastAPI) -> None:
         tags=["workflows"],
         summary="One workflow draft with agent-shaped graph (topological order + labels + topology_text).",
     )
-    async def get_workflow(workflow_id: str) -> dict[str, Any]:
+    async def get_workflow(workflow_id: str, canvas: bool = False):
+        files = app.state.workflow_files
         try:
-            row = await app.state.workflows.get_draft(workflow_id)
+            with phase("workflow_draft"):
+                if canvas:
+                    async with files.lock:
+                        row = await app.state.workflows.get_draft(workflow_id)
+                        metadata = await files.metadata(workflow_id) if row else {}
+                else:
+                    row = await app.state.workflows.get_draft(workflow_id)
         except (ValueError, OSError) as exc:
             raise HTTPException(422, f"配方文件无法打开: {exc}") from exc
         if row is None:
             raise HTTPException(status_code=404, detail="workflow not found")
+        if canvas:
+            # Use the original draft wire format, including opaque extensions.
+            # The agent response model adds derived fields and drops extensions.
+            with phase("workflow_canvas_encode"):
+                return JSONResponse(
+                    {
+                        **metadata,
+                        "workflow_id": row.workflow_id,
+                        "name": row.name,
+                        "graph": row.graph.model_dump(mode="json", exclude_none=True),
+                        "created_ts": row.created_ts,
+                        "updated_ts": row.updated_ts,
+                    }
+                )
         registry: NodeRegistry = app.state.registry
         # A canvas only needs manifests used by its own graph.  Fetching the
         # complete inventory is for the palette, which the frontend loads in
@@ -2722,18 +2753,22 @@ def _mount_routes(app: FastAPI) -> None:
             for node in row.graph.nodes
             if node.kind == "algorithm" and node.algorithm_name and node.algorithm_version
         }
-        packs_by_key = packs_by_key_from_catalog(registry.catalog_json(keys=graph_keys))
+        with phase("workflow_pack_metadata"):
+            packs_by_key = packs_by_key_from_catalog(registry.catalog_json(keys=graph_keys))
         from hololab.gateway.workflows import latest_runs_for_workflow
 
-        latest_runs = await latest_runs_for_workflow(
-            workflow_id,
-            db=app.state.db,
-            book=app.state.handles,
-            registry=registry,
-            cache=app.state.summary_cache,
-            graph=row.graph,
-            packs_by_key=packs_by_key,
-        )
+        with phase("workflow_history"):
+            latest_runs = await latest_runs_for_workflow(
+                workflow_id,
+                db=app.state.db,
+                book=app.state.handles,
+                registry=registry,
+                cache=app.state.summary_cache,
+                graph=row.graph,
+                packs_by_key=packs_by_key,
+            )
+        with phase("workflow_agent_graph"):
+            graph = agent_graph_dict(row.graph, packs_by_key, latest_runs=latest_runs)
         return {
             # Full recipe diagnostics resolve every node separately.  The
             # canvas has no consumer for them, so keep them on explicit
@@ -2742,14 +2777,14 @@ def _mount_routes(app: FastAPI) -> None:
             **await app.state.workflow_files.metadata(workflow_id),
             "workflow_id": row.workflow_id,
             "name": row.name,
-            "graph": agent_graph_dict(row.graph, packs_by_key, latest_runs=latest_runs),
+            "graph": graph,
             "created_ts": row.created_ts,
             "updated_ts": row.updated_ts,
         }
 
     @app.post("/api/workflows/{workflow_id}/reload", tags=["workflows"])
-    async def reload_workflow_file(workflow_id: str):
-        return await get_workflow(workflow_id)
+    async def reload_workflow_file(workflow_id: str, canvas: bool = False):
+        return await get_workflow(workflow_id, canvas=canvas)
 
     @app.post(
         "/api/workflows",
@@ -3743,6 +3778,7 @@ def _mount_routes(app: FastAPI) -> None:
         ),
     )
     async def dispatch_single_node(
+        request: Request,
         workflow_id: str,
         graph_node_id: str,
         base_snapshot_id: str | None = None,
@@ -3806,6 +3842,8 @@ def _mount_routes(app: FastAPI) -> None:
             )
         except DispatchError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        queue_job_link(app, request, result["job_id"])
 
         # Expose the gateway portion directly in Chromium's Network timing
         # view.  It makes a long client request distinguishable from time

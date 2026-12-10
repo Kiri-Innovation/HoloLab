@@ -1794,6 +1794,35 @@ class JobsStore:
         Returned in job creation order.
         """
 
+        return (await self.list_by_snapshots([snapshot_id]))[snapshot_id]
+
+    async def protected_graph_nodes(self, snapshot_id: str) -> set[str]:
+        """Read only membership identities needed by the Continue decision."""
+        async with (
+            self._db.read() as conn,
+            conn.execute(
+                """
+                SELECT graph_node_id FROM snapshot_jobs WHERE snapshot_id=?
+                UNION
+                SELECT j.graph_node_id FROM jobs j
+                WHERE j.snapshot_id=? AND j.state!='done'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM snapshot_jobs sj
+                      WHERE sj.snapshot_id=j.snapshot_id AND sj.job_id=j.job_id
+                  )
+                """,
+                (snapshot_id, snapshot_id),
+            ) as cur,
+        ):
+            return {row[0] for row in await cur.fetchall() if row[0]}
+
+    async def list_by_snapshots(self, snapshot_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+        """Hydrate candidate memberships and shared handles in one read transaction."""
+        by_snapshot = {sid: [] for sid in snapshot_ids}
+        if not by_snapshot:
+            return by_snapshot
+
+        encoded_ids = json.dumps(list(by_snapshot))
         async with self._db.read() as conn:
             async with conn.execute(
                 """
@@ -1805,10 +1834,10 @@ class JobsStore:
                        j.created_ts, j.updated_ts,
                        j.reused_from_job_id, j.started_ts,
                        j.parent_job_id, j.shard_element_id, j.expected_shards,
-                       j.shard_element_ids_json
+                       j.shard_element_ids_json, sj.snapshot_id AS membership_snapshot
                 FROM snapshot_jobs sj
                 JOIN jobs j ON j.job_id = sj.job_id
-                WHERE sj.snapshot_id = ?
+                WHERE sj.snapshot_id IN (SELECT value FROM json_each(?))
                 UNION ALL
                 SELECT j.job_id, j.workflow_id, j.node_id, j.graph_node_id,
                        j.algorithm_name, j.algorithm_version,
@@ -1818,34 +1847,26 @@ class JobsStore:
                        j.created_ts, j.updated_ts,
                        j.reused_from_job_id, j.started_ts,
                        j.parent_job_id, j.shard_element_id, j.expected_shards,
-                       j.shard_element_ids_json
+                       j.shard_element_ids_json, j.snapshot_id
                 FROM jobs j
-                WHERE j.snapshot_id = ?
+                WHERE j.snapshot_id IN (SELECT value FROM json_each(?))
                   AND j.state != 'done'
-                  AND j.job_id NOT IN (
-                      SELECT sj2.job_id
-                      FROM snapshot_jobs sj2
-                      WHERE sj2.snapshot_id = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM snapshot_jobs sj2
+                      WHERE sj2.snapshot_id = j.snapshot_id AND sj2.job_id = j.job_id
                   )
-                ORDER BY created_ts ASC
+                ORDER BY membership_snapshot, created_ts ASC
                 """,
-                (snapshot_id, snapshot_id, snapshot_id),
+                (encoded_ids, encoded_ids),
             ) as cur:
                 rows = await cur.fetchall()
 
-            # Dedup by job_id (a job attributed via the bridge AND also
-            # having jobs.snapshot_id = this snapshot appears twice from
-            # the UNION ALL — the bridge row wins by virtue of coming
-            # first thanks to created_ts ordering being stable for the
-            # same job).
-            seen: set[str] = set()
-            unique_rows = []
-            for r in rows:
-                if r[0] in seen:
-                    continue
-                seen.add(r[0])
-                unique_rows.append(r)
-            rows = unique_rows
+            # Bridge membership wins, including when one job is attributed
+            # under different graph node IDs in different snapshots.
+            unique_rows = {}
+            for row in rows:
+                unique_rows.setdefault((row[22], row[0]), row)
+            rows = list(unique_rows.values())
 
             # For output-handle lookup: handles are keyed by the
             # *producing* job_id. Under the new bridge, snapshot_jobs
@@ -1854,23 +1875,20 @@ class JobsStore:
             # walk required. We keep the reused_from_job_id fallback
             # for defence in depth: any pre-V8 row that slipped through
             # backfill still resolves.
-            lookup_ids: list[str] = []
-            for r in rows:
-                lookup_ids.append(r[0])
-                if r[16] is not None:
-                    lookup_ids.append(r[16])
+            lookup_ids = list(
+                dict.fromkeys(jid for row in rows for jid in (row[0], row[16]) if jid)
+            )
             output_handles_by_id: dict[str, dict[str, str]] = {jid: {} for jid in lookup_ids}
             output_handle_states_by_id: dict[str, dict[str, str]] = {jid: {} for jid in lookup_ids}
             if lookup_ids:
-                placeholders = ",".join("?" for _ in lookup_ids)
                 async with conn.execute(
-                    f"""
+                    """
                     SELECT job_id, output_port_name, handle_id, deleted_ts
                     FROM handles
-                    WHERE job_id IN ({placeholders})
+                    WHERE job_id IN (SELECT value FROM json_each(?))
                       AND output_port_name IS NOT NULL
                     """,
-                    lookup_ids,
+                    (json.dumps(lookup_ids),),
                 ) as cur:
                     for h_job_id, port_name, handle_id, deleted_ts in await cur.fetchall():
                         output_handles_by_id[h_job_id][port_name] = handle_id
@@ -1878,42 +1896,43 @@ class JobsStore:
                             "deleted" if deleted_ts is not None else "pending"
                         )
 
-        return [
-            {
-                "job_id": r[0],
-                "workflow_id": r[1],
-                "node_id": r[2],
-                "graph_node_id": r[3],
-                "algorithm_name": r[4],
-                "algorithm_version": r[5],
-                "state": r[6],
-                "progress": {"current": r[7], "total": r[8]} if r[7] is not None else None,
-                "fail_reason": r[9],
-                "fail_exit_code": r[10],
-                "fail_message": r[11],
-                "params": json.loads(r[12]),
-                "input_handles": json.loads(r[13]),
-                "output_handles": (
-                    output_handles_by_id.get(r[0])
-                    or (output_handles_by_id.get(r[16]) if r[16] is not None else None)
-                    or None
-                ),
-                "output_handle_states": (
-                    output_handle_states_by_id.get(r[0])
-                    or (output_handle_states_by_id.get(r[16]) if r[16] is not None else None)
-                    or {}
-                ),
-                "reused_from_job_id": r[16],
-                "started_ts": r[17],
-                "parent_job_id": r[18],
-                "shard_element_id": r[19],
-                "expected_shards": r[20],
-                "shard_element_ids": json.loads(r[21]) if r[21] else None,
-                "created_ts": r[14],
-                "updated_ts": r[15],
-            }
-            for r in rows
-        ]
+        for r in rows:
+            by_snapshot[r[22]].append(
+                {
+                    "job_id": r[0],
+                    "workflow_id": r[1],
+                    "node_id": r[2],
+                    "graph_node_id": r[3],
+                    "algorithm_name": r[4],
+                    "algorithm_version": r[5],
+                    "state": r[6],
+                    "progress": {"current": r[7], "total": r[8]} if r[7] is not None else None,
+                    "fail_reason": r[9],
+                    "fail_exit_code": r[10],
+                    "fail_message": r[11],
+                    "params": json.loads(r[12]),
+                    "input_handles": json.loads(r[13]),
+                    "output_handles": (
+                        output_handles_by_id.get(r[0])
+                        or (output_handles_by_id.get(r[16]) if r[16] is not None else None)
+                        or None
+                    ),
+                    "output_handle_states": (
+                        output_handle_states_by_id.get(r[0])
+                        or (output_handle_states_by_id.get(r[16]) if r[16] is not None else None)
+                        or {}
+                    ),
+                    "reused_from_job_id": r[16],
+                    "started_ts": r[17],
+                    "parent_job_id": r[18],
+                    "shard_element_id": r[19],
+                    "expected_shards": r[20],
+                    "shard_element_ids": json.loads(r[21]) if r[21] else None,
+                    "created_ts": r[14],
+                    "updated_ts": r[15],
+                }
+            )
+        return by_snapshot
 
 
 # -- snapshot_jobs bridge: many-to-many attribution ---------------------------

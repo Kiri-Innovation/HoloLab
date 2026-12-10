@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from collections import defaultdict
 
 from hololab.constants import is_constant
 from hololab.gateway.adoption_evidence import verified_adoptions
@@ -11,7 +12,7 @@ from hololab.gateway.preparation import (
     comparison_params,
     historical_execution,
 )
-from hololab.gateway.workflows import downstream_closure, topological_order
+from hololab.gateway.workflows import downstream_closures, topological_order
 from hololab.package_identity import same_package
 
 
@@ -103,10 +104,13 @@ def select_canvas_jobs(
     invalid_by_source = {}
     for sid, (frozen, _) in sources.items():
         dirty = changed_nodes(graph, frozen)
-        for nid in list(dirty):
-            dirty |= downstream_closure(graph, nid) | downstream_closure(frozen, nid)
+        dirty |= downstream_closures(graph, dirty) | downstream_closures(frozen, dirty)
         invalid_by_source[sid] = dirty
     nodes = {n.id: n for n in graph.nodes}
+    incoming = defaultdict(list)
+    for edge in graph.edges:
+        incoming[edge.target].append(edge)
+    parents_by_source = {}
     for nid in topological_order(graph):
         if nid not in chosen:
             continue
@@ -136,15 +140,17 @@ def select_canvas_jobs(
             adopted = (adoptions or {}).get((sid, nid))
             if adopted is None:
                 continue
-        source_parents = {
-            j["graph_node_id"]: j
-            for j in sorted(source_jobs, key=lambda j: (j.get("created_ts", 0), j["job_id"]))
-            if not j.get("parent_job_id")
-        }
+        if sid not in parents_by_source:
+            parents_by_source[sid] = {
+                j["graph_node_id"]: j
+                for j in sorted(source_jobs, key=lambda j: (j.get("created_ts", 0), j["job_id"]))
+                if not j.get("parent_job_id")
+            }
+        source_parents = parents_by_source[sid]
         valid = True
         inputs = {}
-        for edge in graph.edges:
-            if edge.target != nid or is_constant(nodes[edge.source]):
+        for edge in incoming[nid]:
+            if is_constant(nodes[edge.source]):
                 continue
             upstream = accepted.get(edge.source)
             recorded = source_parents.get(edge.source)
@@ -198,7 +204,9 @@ def select_canvas_jobs(
     return result
 
 
-async def canvas_jobs(app, workflow_id, graph, *, accepted_adoptions=None):
+async def canvas_jobs(app, workflow_id, graph, *, accepted_adoptions=None, for_display=False):
+    # Both callers use the same evidence-only projection; this keyword
+    # remains compatible with the deployed display caller.
     # Rank all history without a UI-sized window. Only hydrate snapshots that
     # supply a winning parent, not every snapshot's handles.
     async with (
@@ -219,19 +227,20 @@ async def canvas_jobs(app, workflow_id, graph, *, accepted_adoptions=None):
     ):
         rows = await cur.fetchall()
 
-    async def load_source(sid):
-        # Every candidate snapshot is independent here.  This used to load
-        # them serially (snapshot -> historical graph -> jobs for each sid),
-        # making a fork's materialization scale with the number of historical
-        # branches.  Parallel reads preserve the exact selection algorithm
-        # below while removing that artificial round-trip chain.
-        snapshot, jobs = await asyncio.gather(
-            app.state.workflows.get_snapshot(sid),
-            app.state.jobs_store.list_by_snapshot(sid),
-        )
-        return sid, (await historical_execution(app, snapshot), jobs)
+    source_ids = list(dict.fromkeys(row[0] for row in rows))
 
-    sources = dict(await asyncio.gather(*(load_source(sid) for sid in {row[0] for row in rows})))
+    snapshots, jobs = await asyncio.gather(
+        app.state.workflows.get_snapshots_for_selection(source_ids),
+        app.state.jobs_store.list_by_snapshots(source_ids),
+    )
+    # Legacy graphs can await their original job evidence. Keep those
+    # lookups independent even though the initial hydration is batched.
+    frozen = await asyncio.gather(
+        *(historical_execution(app, snapshots[sid]) for sid in source_ids)
+    )
+    sources = {
+        sid: (frozen_graph, jobs[sid]) for sid, frozen_graph in zip(source_ids, frozen, strict=True)
+    }
     candidates = []
     for sid, _nid, jid in rows:
         job = next((j for j in sources[sid][1] if j["job_id"] == jid), None)

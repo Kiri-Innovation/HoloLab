@@ -1653,7 +1653,7 @@ async def _dispatch_graph_node(
 
     started = time.monotonic()
     spans: dict[str, float] = {}
-    from hololab.gateway.workflows import WorkflowStore, downstream_closure
+    from hololab.gateway.workflows import WorkflowStore, downstream_closure, downstream_closures
 
     snapshot_jobs: SnapshotJobsStore = app.state.snapshot_jobs
     workflows_store: WorkflowStore = app.state.workflows
@@ -1691,6 +1691,14 @@ async def _dispatch_graph_node(
     frozen_base = await historical_execution(app, baseline) if baseline else None
     lineage_spans["baseline_load"] = time.monotonic() - lineage_started
     decision_started = time.monotonic()
+    decision_step_started = decision_started
+
+    def finish_decision_step(name: str) -> None:
+        nonlocal decision_step_started
+        now = time.monotonic()
+        lineage_spans[f"decision_{name}"] = now - decision_step_started
+        decision_step_started = now
+
     comparison = prepared.model_copy(deep=True)
     if frozen_base:
         old_nodes = {n.id: n for n in frozen_base.nodes}
@@ -1714,6 +1722,7 @@ async def _dispatch_graph_node(
                 node.params = old_nodes[node.id].params
     changed = changed_nodes(comparison, frozen_base) if frozen_base else set()
     graph = prepared
+    finish_decision_step("recipe_comparison")
     existing_id = (
         await snapshot_jobs.get_job_at(base_snapshot_id, graph_node_id)
         if base_snapshot_id
@@ -1731,13 +1740,16 @@ async def _dispatch_graph_node(
         existing.state in (JobState.FAILED, JobState.CANCELLED)
         and not await app.state.handles.list_by_job(existing.job_id)
     )
-    members = await jobs_store.list_by_snapshot(base_snapshot_id) if baseline else []
+    finish_decision_step("target_slot")
     # Protect every recorded attempt and its dependency facts, including failed
-    # attempts. Only untouched regions may acquire new preparation evidence.
-    protected = {j["graph_node_id"] for j in members if j.get("graph_node_id")}
+    # attempts. This predicate needs no job payloads or output handles.
+    protected = await jobs_store.protected_graph_nodes(base_snapshot_id) if baseline else set()
+    finish_decision_step("protected_membership")
     if frozen_base:
-        for nid in list(changed):
-            changed |= downstream_closure(frozen_base, nid) | downstream_closure(prepared, nid)
+        changed |= downstream_closures(frozen_base, changed) | downstream_closures(
+            prepared, changed
+        )
+    finish_decision_step("downstream_changes")
     head = await snapshot_jobs.get_latest_snapshot_for_workflow(workflow_id)
     # A Fork is not merely a boolean outcome: retain the first proven reason
     # on the child snapshot.  This makes an old run explainable without
@@ -1777,6 +1789,7 @@ async def _dispatch_graph_node(
         can_continue = False
         if baseline and fork_reason is None:
             fork_reason = {"kind": "base_run_still_orchestrating"}
+    finish_decision_step("head_and_run_policy")
     if can_continue:
         old_packs = (frozen_base.execution or {}).get("packs", [])
         new_packs = (prepared.execution or {}).get("packs", [])
@@ -1840,7 +1853,12 @@ async def _dispatch_graph_node(
                 "graph_node_id": graph_node_id,
             }
 
+    finish_decision_step("pack_and_retry_identity")
+
     from hololab.gateway.canvas_jobs import canvas_jobs
+
+    finish_decision_step("loader_setup")
+    upstream_checked = can_continue
 
     if can_continue:
         # A canvas input from a sibling branch cannot be appended over an
@@ -1852,7 +1870,9 @@ async def _dispatch_graph_node(
                 break
             upstream |= parents
         upstream.discard(graph_node_id)
+        finish_decision_step("upstream_topology")
         selected = await canvas_jobs(app, workflow_id, prepared)
+        finish_decision_step("upstream_history")
         for job in selected:
             nid = job["graph_node_id"]
             if (
@@ -1867,6 +1887,8 @@ async def _dispatch_graph_node(
                     "job_id": job["job_id"],
                 }
                 break
+
+        finish_decision_step("upstream_membership")
 
     lineage_spans["continue_fork_decision"] = time.monotonic() - decision_started
     mutation_started = time.monotonic()
@@ -1928,17 +1950,21 @@ async def _dispatch_graph_node(
             # initial Continue, not a Fork to explain.
             graph.execution["fork_reason"] = fork_reason or {"kind": "unknown"}
         accepted_adoptions = {}
+        selection_started = time.monotonic()
         selected = await canvas_jobs(app, workflow_id, graph, accepted_adoptions=accepted_adoptions)
+        lineage_spans["fork_result_selection"] = time.monotonic() - selection_started
         inherited = {
             nid: record for nid, record in accepted_adoptions.items() if nid not in cleared
         }
         if inherited:
             graph.execution["inherited_adoptions"] = inherited
+        snapshot_started = time.monotonic()
         snap = await workflows_store.create_snapshot(
             workflow_id=workflow_id,
             graph=graph,
             parent_snapshot_id=parent_snapshot_id,
         )
+        lineage_spans["fork_snapshot_commit"] = time.monotonic() - snapshot_started
         lineage_spans["create_extend_snapshot"] = time.monotonic() - mutation_started
         target_snapshot_id = snap.snapshot_id
         operation = "fork" if base_snapshot_id is not None else "continue"
@@ -2106,6 +2132,7 @@ async def _dispatch_graph_node(
         graph_node_id=graph_node_id,
         job_id=job_id,
         fork_reason=fork_reason,
+        decision_upstream_checked=upstream_checked,
         lock_wait_s=round(lock_wait_s, 4),
         total_s=round(time.monotonic() - started, 4),
         **{f"{name}_s": round(value, 4) for name, value in spans.items()},

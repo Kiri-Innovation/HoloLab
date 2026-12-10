@@ -1,3 +1,4 @@
+import { linkRunJob, reportRunTiming, runTimingEnabled, trackRunRequest, type RunOperation } from "./runTiming";
 import { readExactJSON } from "./exactIntegers";
 import { preparationBlockerText, scopeNodePreparation } from "./canvas/parameterReadiness";
 import type { EnvironmentReport } from "./canvas/EnvironmentChecks";
@@ -322,19 +323,26 @@ export const moveWorkflowFile = (
     body: JSON.stringify(body),
   }).then(json<{ id: string; path: string; rev: number }>);
 
-export const getWorkflow = (workflow_id: string) =>
-  resilientFetch(`/api/workflows/${workflow_id}`).then(
-    json<{
-      workflow_id: string;
-      name: string;
-      graph: WorkflowGraph;
-      path: string | null;
-      missing: boolean;
-      rev: number;
-      created_ts: number;
-      updated_ts: number;
-    }>,
-  );
+interface WorkflowDetail {
+  workflow_id: string;
+  name: string;
+  graph: WorkflowGraph;
+  path: string | null;
+  missing: boolean;
+  saving?: boolean;
+  rev: number;
+  created_ts: number;
+  updated_ts: number;
+}
+
+export const getWorkflow = (id: string) =>
+  resilientFetch(`/api/workflows/${encodeURIComponent(id)}`).then(json<WorkflowDetail>);
+
+export const workflowDraftUrl = (id: string) =>
+  `/api/workflows/${encodeURIComponent(id)}?canvas=true`;
+
+export const getWorkflowDraft = (id: string, signal?: AbortSignal) =>
+  resilientFetch(workflowDraftUrl(id), { signal }).then(json<WorkflowDetail>);
 
 export const getCanvasState = (workflow_id: string) =>
   resilientFetch(`/api/workflows/${workflow_id}/canvas-state`).then(
@@ -456,6 +464,58 @@ export function invalidateWorkflowPreparations(workflowId: string): void {
   for (const key of preparationInFlight.keys()) if (key.startsWith(prefix)) preparationInFlight.delete(key);
 }
 
+const preparationEvidence = new WeakMap<Preparation, {id: string; timings: Record<string, number>}>();
+
+function runResourceTiming(url: string, completedAt: number) {
+  if (typeof window === "undefined" || !window.location) return;
+  const name = new URL(url, window.location.origin).href;
+  const entry = performance.getEntriesByName(name, "resource").at(-1) as PerformanceResourceTiming | undefined;
+  if (!entry?.requestStart || !entry.responseStart) return;
+  const elapsed = (end: number, start: number) => Math.max(0, end - start);
+  const network: Record<string, number> = {
+    queueing_ms: elapsed(entry.requestStart, entry.fetchStart),
+    waiting_ttfb_ms: elapsed(entry.responseStart, entry.requestStart),
+    download_ms: elapsed(entry.responseEnd, entry.responseStart),
+    response_end_to_client_ms: elapsed(completedAt, entry.responseEnd),
+  };
+  if (entry.domainLookupStart > 0 && entry.connectStart > 0) {
+    network.before_dns_ms = elapsed(entry.domainLookupStart, entry.fetchStart);
+    network.dns_ms = elapsed(entry.domainLookupEnd, entry.domainLookupStart);
+    network.dns_to_connect_ms = elapsed(entry.connectStart, entry.domainLookupEnd);
+    network.connect_ms = elapsed(entry.connectEnd, entry.connectStart);
+    network.connect_to_request_ms = elapsed(entry.requestStart, entry.connectEnd);
+    if (entry.secureConnectionStart > 0) {
+      network.tls_ms = elapsed(entry.connectEnd, entry.secureConnectionStart);
+    }
+  }
+  return { network, gatewayMs: entry.serverTiming?.find(item => item.name === "gateway")?.duration };
+}
+
+function requestPreparation(workflowId: string, nodeId?: string, graph?: WorkflowGraph) {
+  const prepareId = nodeId && runTimingEnabled() ? newId() : undefined;
+  const path = `/api/workflows/${workflowId}/prepare`;
+  const url = prepareId ? `${path}?hl_timing=${prepareId}` : path;
+  const started = performance.now();
+  return resilientFetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...(prepareId ? { "X-HoloLab-Timing-ID": prepareId } : {}) },
+    body: preparationBody(nodeId, graph),
+  }).then(json<Preparation>).then(result => {
+    const prepared = scopeNodePreparation(result, nodeId);
+    if (prepareId) {
+      const finished = performance.now();
+      const resource = runResourceTiming(url, finished);
+      const timings: Record<string, number> = { prepare_fetch_ms: finished - started };
+      for (const [key, value] of Object.entries(resource?.network ?? {})) {
+        timings[`prepare_${key}`] = value;
+      }
+      if (resource?.gatewayMs !== undefined) timings.prepare_gateway_ms = resource.gatewayMs;
+      preparationEvidence.set(prepared, {id: prepareId, timings});
+    }
+    return prepared;
+  });
+}
+
 function preparationBody(nodeId?: string, graph?: WorkflowGraph): string {
   return JSON.stringify({
     ...(nodeId ? { node_id: nodeId } : {}),
@@ -474,10 +534,7 @@ export async function warmNodePreparation(
   if (preparationCache.has(key)) return;
   let pending = preparationInFlight.get(key);
   if (!pending) {
-    pending = resilientFetch(`/api/workflows/${workflowId}/prepare`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: preparationBody(nodeId, graph),
-    }).then(json<Preparation>).then(prepared => scopeNodePreparation(prepared, nodeId));
+    pending = requestPreparation(workflowId, nodeId, graph);
     preparationInFlight.set(key, pending);
     void pending.finally(() => {
       if (preparationInFlight.get(key) === pending) preparationInFlight.delete(key);
@@ -492,6 +549,8 @@ export async function warmNodePreparation(
 type PreparationHeaders = {
   headers: Record<string, string>;
   elapsedMs: number;
+  source: "cold" | "warm" | "inflight";
+  evidence?: {id: string; timings: Record<string, number>};
 };
 
 async function preparationHeaders(
@@ -507,6 +566,7 @@ async function preparationHeaders(
     return {
       headers: { "X-Preparation-Token": cached.token, "X-Request-ID": newId() },
       elapsedMs: performance.now() - started,
+      source: "warm", evidence: preparationEvidence.get(cached),
     };
   }
   // A click may arrive while a hover preflight is still running. Consume its
@@ -518,16 +578,15 @@ async function preparationHeaders(
     return {
       headers: { "X-Preparation-Token": prepared.token, "X-Request-ID": newId() },
       elapsedMs: performance.now() - started,
+      source: "inflight", evidence: preparationEvidence.get(prepared),
     };
   }
-  const prepared = await resilientFetch(`/api/workflows/${workflowId}/prepare`, {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: preparationBody(nodeId, graph),
-  }).then(json<Preparation>).then(prepared => scopeNodePreparation(prepared, nodeId));
+  const prepared = await requestPreparation(workflowId, nodeId, graph);
   if (prepared.run_blockers?.length) throw new Error(preparationBlockerText(prepared));
   return {
     headers: { "X-Preparation-Token": prepared.token, "X-Request-ID": newId() },
     elapsedMs: performance.now() - started,
+    source: "cold", evidence: preparationEvidence.get(prepared),
   };
 }
 
@@ -658,20 +717,27 @@ export const patchSnapshotGraphNodeCosmetic = (
 export const dispatchNode = async (
   workflow_id: string,
   graph_node_id: string,
-  opts?: { base_snapshot_id?: string; graph?: WorkflowGraph },
+  opts?: { base_snapshot_id?: string; graph?: WorkflowGraph; timing?: RunOperation },
 ) => {
-  const timingId = newId();
-  const query = new URLSearchParams({ hl_timing: timingId });
-  if (opts?.base_snapshot_id) query.set("base_snapshot_id", opts.base_snapshot_id);
-  const dispatchUrl = `/api/workflows/${workflow_id}/dispatch/${encodeURIComponent(graph_node_id)}?${query}`;
   let dispatchRequestMs = 0;
   let dispatchNetwork: Record<string, number> | undefined;
-  const submit = async (headers: Record<string, string>) => {
+  const submit = async (prepared: PreparationHeaders) => {
+    const headers = prepared.headers;
+    const requestId = headers["X-Request-ID"];
+    const timingId = newId();
+    const query = new URLSearchParams({ hl_timing: timingId });
+    if (opts?.base_snapshot_id) query.set("base_snapshot_id", opts.base_snapshot_id);
+    const dispatchUrl = `/api/workflows/${workflow_id}/dispatch/${encodeURIComponent(graph_node_id)}?${query}`;
+    trackRunRequest(timingId, opts?.timing, requestId);
     const started = performance.now();
+    let outcome = "unknown";
+    let jobId: string | undefined;
+    dispatchNetwork = undefined;
     try {
-      return await resilientFetch(
+      const result = await resilientFetch(
         dispatchUrl,
-        { method: "POST", headers: { ...headers, "X-HoloLab-Timing-ID": timingId } },
+        { method: "POST", headers: { ...headers, "X-HoloLab-Timing-ID": timingId,
+          ...(opts?.timing ? { "X-HoloLab-Run-Timing": "1" } : {}) } },
         // A lost response may already have queued a fan-out parent. Never
         // replay this POST automatically while its durable claim is pending.
         { retryNonIdempotent: false },
@@ -686,21 +752,27 @@ export const dispatchNode = async (
         parent_snapshot_id?: string;
         forked_at?: string;
       }>);
-    } finally {
-      dispatchRequestMs += performance.now() - started;
-      // Resource Timing is Chromium's network-panel timing in machine-readable
-      // form. The unique query key keeps concurrent dispatches distinct.
-      if (typeof window !== "undefined") {
-        const name = new URL(dispatchUrl, window.location.origin).href;
-        const entry = performance.getEntriesByName(name, "resource").at(-1) as PerformanceResourceTiming | undefined;
-        if (entry) {
-          dispatchNetwork = {
-            queueing_ms: Math.max(0, entry.requestStart - entry.fetchStart),
-            waiting_ttfb_ms: Math.max(0, entry.responseStart - entry.requestStart),
-            download_ms: Math.max(0, entry.responseEnd - entry.responseStart),
-          };
-        }
+      jobId = result.job_id;
+      outcome = "accepted";
+      linkRunJob(timingId, result.job_id);
+      return result;
+    } catch (error) {
+      if (error instanceof ApiError) {
+        outcome = error.status === 409 && /preparation\s+is\s+stale/i.test(error.message)
+          ? "stale" : "error";
       }
+      throw error;
+    } finally {
+      const elapsed = performance.now() - started;
+      dispatchRequestMs += elapsed;
+      const resource = runResourceTiming(dispatchUrl, started + elapsed);
+      dispatchNetwork = resource?.network;
+      reportRunTiming(opts?.timing, "attempt", {
+        request_id: requestId, timing_id: timingId, prepare_id: prepared.evidence?.id, job_id: jobId,
+        prepare_source: prepared.source, preparation_ms: prepared.elapsedMs,
+        dispatch_request_ms: elapsed, gateway_ms: resource?.gatewayMs, outcome,
+        ...prepared.evidence?.timings, ...dispatchNetwork,
+      });
     }
   };
   let preparationMs = 0;
@@ -709,7 +781,7 @@ export const dispatchNode = async (
     const prepared = await preparationHeaders(workflow_id, graph_node_id, graph);
     preparationMs += prepared.elapsedMs;
     preparationAttempts += 1;
-    return prepared.headers;
+    return prepared;
   };
   try {
     const result = await submit(await headers(opts?.graph));
