@@ -11,8 +11,10 @@ import hashlib
 import json
 import time
 import uuid
+from functools import partial
 from typing import Any, Literal
 
+from anyio import to_thread
 from pydantic import TypeAdapter
 
 from hololab.gateway.parameter_comparison import differing_parameters, parameters_equal
@@ -524,12 +526,15 @@ async def prepare_execution(
     # The registry builds fresh dictionaries; resolve_recipe independently
     # freezes only the declarations used by this graph (including providers).
     catalog = app.state.registry.catalog_json()
-    result = resolve_recipe(
-        graph,
-        catalog,
-        tolerate_parameter_errors=not strict,
-        parameter_mode="display" if for_display else "run",
-        required=required,
+    result = await to_thread.run_sync(
+        partial(
+            resolve_recipe,
+            graph,
+            catalog,
+            tolerate_parameter_errors=not strict,
+            parameter_mode="display" if for_display else "run",
+            required=required,
+        )
     )
     if required is not None and (result.execution or {}).get("array_views"):
         ancestors = set(required)

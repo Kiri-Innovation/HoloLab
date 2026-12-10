@@ -1495,9 +1495,9 @@ def _mount_routes(app: FastAPI) -> None:
             if not separator or not name or not version:
                 raise HTTPException(422, "包引用必须包含名称和版本。")
             return await _catalog_with_central(
-                app, registry.catalog_json(keys={(canonical_name(name), version)})
+                app, await registry.catalog_projection(keys={(canonical_name(name), version)})
             )
-        return await _catalog_with_central(app, registry.catalog_json())
+        return await _catalog_with_central(app, await registry.catalog_projection())
 
     async def workflow_last_run(workflow_id: str) -> dict[str, Any] | None:
         """Latest snapshot and job rollup shared by Gallery and references."""
@@ -2247,30 +2247,35 @@ def _mount_routes(app: FastAPI) -> None:
         book: HandleBook = app.state.handles
         registry: NodeRegistry = app.state.registry
         jobs_store: JobsStore = app.state.jobs_store
-        for fact in facts:
-            handle_id = fact["handle_id"]
-            if fact["status"] != "pending" or handle_id in pending:
-                continue
-            handle = await book.get(handle_id)
-            if handle is None:
-                continue
-            pending.add(handle_id)
+        limiter = getattr(app.state, "handle_facts_backfill_limiter", None)
+        if limiter is None:
+            limiter = app.state.handle_facts_backfill_limiter = asyncio.Semaphore(2)
 
-            async def backfill(h: Handle, hid: str) -> None:
-                try:
+        async def backfill(handle_id: str) -> None:
+            try:
+                async with limiter:
+                    handle = await book.get(handle_id)
+                    if handle is None:
+                        return
                     _preview, labels, _sizes, _tags = await _resolve_handle_display_meta(
-                        h,
+                        handle,
                         registry=registry,
                         jobs_store=jobs_store,
                         workflows=app.state.workflows,
                         measure_dimensions=False,
                     )
-                    await persist(app, h, labels)
-                finally:
-                    pending.discard(hid)
+                    await persist(app, handle, labels)
+            except Exception as exc:
+                log.debug("artifact facts backfill failed", error_type=type(exc).__name__)
+            finally:
+                pending.discard(handle_id)
 
-            task = asyncio.create_task(backfill(handle, handle_id))
-            task.add_done_callback(lambda _task: None)
+        for fact in facts:
+            handle_id = fact["handle_id"]
+            if fact["status"] != "pending" or handle_id in pending:
+                continue
+            pending.add(handle_id)
+            asyncio.create_task(backfill(handle_id))
         return {"facts": facts}
 
     @app.post("/api/workflows/{workflow_id}/prepare", tags=["workflows"])

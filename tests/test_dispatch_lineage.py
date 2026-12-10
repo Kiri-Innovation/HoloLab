@@ -100,9 +100,18 @@ def _fake_online_node(client: TestClient) -> None:
         protocol_v=1,
     )
     client.app.state.registry._sessions[session.node_id] = session
-    client.app.state.registry.catalog_json = lambda: [
+    client.app.state.registry.catalog_json = lambda *, keys=None: _catalog_keys([
         {"name": name, "version": "0.1.0", "inputs": {}, "outputs": {}, "params": {}}
         for name in ("demo-echo", "demo-replacement")
+    ], keys)
+
+
+def _catalog_keys(catalog, keys):
+    from hololab.package_identity import package_key
+
+    return [
+        entry for entry in catalog
+        if keys is None or package_key(entry["name"], entry["version"]) in keys
     ]
 
 
@@ -1268,10 +1277,10 @@ def test_environment_probe_timestamp_does_not_fork_or_lose_upstream(tmp_path):
         base = _seed_snapshot_with_jobs(
             client, workflow_id="probe-only", graph=graph, done_at=["A", "B"]
         )
-        client.app.state.registry.catalog_json = lambda: [
+        client.app.state.registry.catalog_json = lambda *, keys=None: _catalog_keys([
             {**pack, "environment_by_node": {"node-a": {"status": "satisfied", "checked_at": 999}}}
             for pack in catalog()
-        ]
+        ], keys)
         response = client.post(
             "/api/workflows/probe-only/dispatch/C", params={"base_snapshot_id": base}
         )

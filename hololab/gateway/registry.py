@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import aiosqlite
+from anyio import CapacityLimiter, to_thread
 from fastapi import WebSocket
 
 from hololab.package_identity import offered_identity, package_key, same_package
@@ -59,6 +62,14 @@ def _matching_environment(
     ):
         return None
     return report
+
+
+@dataclass(frozen=True)
+class CatalogSession:
+    node_id: str
+    packs: tuple[PackInventoryEntry, ...]
+    envs: dict[str, str]
+    pack_dirs: tuple[str, ...]
 
 
 @dataclass
@@ -142,6 +153,8 @@ class NodeRegistry:
         self._db = db
         self._sessions: dict[str, NodeSession] = {}  # node_id → session
         self._manifest_cache: dict[Path, tuple[tuple[int, ...], Any]] = {}
+        self._manifest_cache_lock = threading.Lock()
+        self._catalog_workers = CapacityLimiter(2)
 
     # -- session lifecycle ---------------------------------------------------
 
@@ -261,11 +274,10 @@ class NodeRegistry:
                 ),
             )
             await conn.execute("DELETE FROM packs WHERE node_id=?", (node_id,))
-            for pk in packs:
-                await conn.execute(
-                    "INSERT INTO packs (node_id, name, version, manifest_hash) VALUES (?, ?, ?, ?)",
-                    (node_id, pk.name, pk.version, pk.manifest_hash),
-                )
+            await conn.executemany(
+                "INSERT INTO packs (node_id, name, version, manifest_hash) VALUES (?, ?, ?, ?)",
+                [(node_id, pk.name, pk.version, pk.manifest_hash) for pk in packs],
+            )
 
         await self._db.write(_write)
 
@@ -348,11 +360,10 @@ class NodeRegistry:
 
         async def _write(conn: aiosqlite.Connection) -> None:
             await conn.execute("DELETE FROM packs WHERE node_id=?", (node_id,))
-            for pk in packs:
-                await conn.execute(
-                    "INSERT INTO packs (node_id, name, version, manifest_hash) VALUES (?, ?, ?, ?)",
-                    (node_id, pk.name, pk.version, pk.manifest_hash),
-                )
+            await conn.executemany(
+                "INSERT INTO packs (node_id, name, version, manifest_hash) VALUES (?, ?, ?, ?)",
+                [(node_id, pk.name, pk.version, pk.manifest_hash) for pk in packs],
+            )
 
         await self._db.write(_write)
 
@@ -464,13 +475,15 @@ class NodeRegistry:
 
         stat = path.stat()
         stamp = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
-        cached = self._manifest_cache.get(path)
+        with self._manifest_cache_lock:
+            cached = self._manifest_cache.get(path)
         if cached is not None and cached[0] == stamp:
             return cached[1].model_copy(deep=True)
         manifest, _sha = load_manifest(path)
-        if len(self._manifest_cache) >= 512 and path not in self._manifest_cache:
-            self._manifest_cache.pop(next(iter(self._manifest_cache)))
-        self._manifest_cache[path] = (stamp, manifest)
+        with self._manifest_cache_lock:
+            if len(self._manifest_cache) >= 512 and path not in self._manifest_cache:
+                self._manifest_cache.pop(next(iter(self._manifest_cache)))
+            self._manifest_cache[path] = (stamp, manifest)
         return manifest.model_copy(deep=True)
 
     def get_output_port_spec(
@@ -584,8 +597,27 @@ class NodeRegistry:
             for r in rows
         ]
 
+    async def catalog_projection(
+        self, *, keys: set[tuple[str, str]] | None = None
+    ) -> list[dict[str, Any]]:
+        """Build a palette response from one captured view of the online inventory."""
+        sessions = tuple(
+            CatalogSession(
+                session.node_id, tuple(session.packs), dict(session.envs), tuple(session.pack_dirs)
+            )
+            for session in self._sessions.values()
+        )
+        return await to_thread.run_sync(
+            partial(self.catalog_json, keys=keys, sessions=sessions), limiter=self._catalog_workers
+        )
+
     @type_read_batch
-    def catalog_json(self, *, keys: set[tuple[str, str]] | None = None) -> list[dict[str, Any]]:
+    def catalog_json(
+        self,
+        *,
+        keys: set[tuple[str, str]] | None = None,
+        sessions: tuple[CatalogSession, ...] | None = None,
+    ) -> list[dict[str, Any]]:
         """Aggregated pack catalog with full port/param signatures.
 
         Deduped by (name, version) across all connected nodes so the frontend
@@ -657,16 +689,23 @@ class NodeRegistry:
                     return m
             return None
 
-        for session in self._sessions.values():
+        for session in sessions if sessions is not None else self._sessions.values():
+            packs_by_key = {}
             for pk in session.packs:
-                if keys is not None and package_key(pk.name, pk.version) not in keys:
+                key = package_key(pk.name, pk.version)
+                if keys is None or key in keys:
+                    packs_by_key.setdefault(key, []).append(pk)
+
+            for pk in session.packs:
+                key = package_key(pk.name, pk.version)
+                offered = packs_by_key.get(key)
+                if offered is None:
                     continue
                 conflict = None
                 try:
-                    offered_identity(session.packs, pk.name, pk.version)
+                    offered_identity(offered, pk.name, pk.version)
                 except ValueError as exc:
                     conflict = str(exc)
-                key = package_key(pk.name, pk.version)
                 content = getattr(pk, "content", None)
                 if hasattr(content, "model_dump"):
                     content = content.model_dump(mode="json")
