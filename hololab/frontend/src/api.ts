@@ -113,7 +113,7 @@ export const getMetricsHistory = (since?: number) => {
 };
 
 export const getRecentJobs = () =>
-  resilientFetch("/api/jobs").then(json<Array<Record<string, unknown>>>);
+  resilientFetch("/api/jobs?include_cases=false").then(json<Array<Record<string, unknown>>>);
 
 // Job detail — used by the log viewer to enrich the RecentJobRow with the
 // bigger ``fail_message`` blob (the panel row only carries ``fail_reason``).

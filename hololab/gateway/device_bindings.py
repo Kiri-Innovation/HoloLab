@@ -93,6 +93,7 @@ async def resolve_devices(
     probe=True,
     strict=True,
     fresh=True,
+    prefer_idle=True,
 ):
     """Resolve into an execution copy only; never persist an automatic assignment.
 
@@ -113,11 +114,13 @@ async def resolve_devices(
     bindings = state["bindings"]
     sessions = []
     if any(not (bindings.get(node.device) or node.assigned_node_id) for node in tasks):
-        async with app.state.db.read() as conn:
-            loads = dict(await conn.execute_fetchall(
-                "SELECT node_id,COUNT(*) FROM jobs "
-                "WHERE state IN ('pending','assigned','running','orphaned') GROUP BY node_id"
-            ))
+        loads = {}
+        if prefer_idle:
+            async with app.state.db.read() as conn:
+                loads = dict(await conn.execute_fetchall(
+                    "SELECT node_id,COUNT(*) FROM jobs "
+                    "WHERE state IN ('pending','assigned','running','orphaned') GROUP BY node_id"
+                ))
         sessions = sorted(
             app.state.registry.all_sessions(), key=lambda session: (loads.get(session.node_id, 0), session.node_id)
         )

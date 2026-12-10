@@ -41,6 +41,7 @@ class FrontendHub:
     """Broadcast wire frames to all connected frontends, with backpressure."""
 
     def __init__(self) -> None:
+        self.case_snapshots: dict[str, str] = {}
         self._subs: set[Subscriber] = set()
 
     def add(self, ws: WebSocket) -> Subscriber:

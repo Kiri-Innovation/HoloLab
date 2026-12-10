@@ -45,6 +45,7 @@ from typing import Any
 from fastapi import FastAPI
 
 from hololab.array_positions import decode_position, encode_position, enumerate_array_entries
+from hololab.gateway.case_reuse import CaseReuse
 from hololab.gateway.handles import Handle, HandleBook
 from hololab.gateway.hub import FrontendHub
 from hololab.gateway.jobs import Job, JobState, JobStateMachine, event_from_transition
@@ -92,6 +93,7 @@ async def run_snapshot(
     job_timeout_s: float = 24 * 3600,
     skip_graph_nodes: set[str] | None = None,
     seed_outputs: dict[str, dict[str, str]] | None = None,
+    case_reuse: CaseReuse | None = None,
 ) -> list[str]:
     """Execute a snapshot end-to-end. Returns the list of job ids in order.
 
@@ -178,6 +180,12 @@ async def run_snapshot(
             outputs_by_graph_node[graph_node_id] = parent_outputs
             continue
 
+        witness = None
+        if case_reuse is not None and gnode.kind == "algorithm":
+            inherited, witness = await case_reuse.before(gnode, pack_entry, input_handles)
+            if inherited is not None:
+                outputs_by_graph_node[graph_node_id] = inherited
+                continue
         job_id = await _dispatch_job(
             registry=registry,
             store=store,
@@ -204,7 +212,10 @@ async def run_snapshot(
         # needed here — the sequential runner's downstream nodes will see
         # the attributed row + the now-DONE state via ``get_job_at`` +
         # ``jobs_store.get``.
-        outputs_by_graph_node[graph_node_id] = await _collect_output_handles(handles, job_id)
+        outputs = await _collect_output_handles(handles, job_id)
+        outputs_by_graph_node[graph_node_id] = outputs
+        if case_reuse is not None and witness is not None:
+            await case_reuse.after(gnode, pack_entry, job_id, input_handles, outputs, witness)
 
     return job_ids
 
@@ -1679,6 +1690,8 @@ async def _dispatch_graph_node(
     lineage_spans: dict[str, float] = {}
     lineage_started = time.monotonic()
     baseline = await workflows_store.get_snapshot(base_snapshot_id) if base_snapshot_id else None
+    if baseline and baseline.case_id is not None:
+        raise DispatchError("Case snapshots only support full-graph execution")
     if base_snapshot_id and (baseline is None or baseline.workflow_id != workflow_id):
         raise DispatchError("base snapshot does not belong to this workflow")
     frozen_base = await historical_execution(app, baseline, for_selection=True) if baseline else None
@@ -1755,7 +1768,14 @@ async def _dispatch_graph_node(
     # is the initial snapshot).
     fork_reason: dict[str, Any] | None = None
     if baseline:
-        if head != base_snapshot_id:
+        async with (
+            app.state.db.read() as conn,
+            conn.execute("SELECT 1 FROM case_versions WHERE version_id=?", (base_snapshot_id,)) as cur,
+        ):
+            frozen_case_version = await cur.fetchone() is not None
+        if frozen_case_version:
+            fork_reason = {"kind": "frozen_case_version"}
+        elif head != base_snapshot_id:
             fork_reason = {"kind": "run_head_changed", "head_snapshot_id": head}
         elif not retryable:
             fork_reason = {

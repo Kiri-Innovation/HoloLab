@@ -44,6 +44,7 @@ export interface RecentJobsPanelProps {
   jobs: RecentJobRow[];
   onSelectGraphNode: (graphNodeId: string) => void;
   currentWorkflowId: string | null;
+  scoped?: boolean;
 }
 
 function formatElapsed(start: number, end: number): string {
@@ -280,6 +281,7 @@ export function RecentJobsPanel({
   jobs,
   onSelectGraphNode,
   currentWorkflowId,
+  scoped = false,
 }: RecentJobsPanelProps) {
   // Scope to the currently-loaded workflow when one is selected; otherwise
   // just show the newest handful across everything. Memoised so the
@@ -423,7 +425,10 @@ export function RecentJobsPanel({
     if (!stopAllConfirm) return;
     setStopAllConfirm({ ...stopAllConfirm, running: true, error: null });
     try {
-      await cancelAllJobs();
+      if (scoped) {
+        await Promise.all(jobs.filter(job => STOPPABLE.has(job.state) && !job.parent_job_id)
+          .map(job => cancelJob(job.job_id)));
+      } else await cancelAllJobs();
       setStopAllConfirm(null);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

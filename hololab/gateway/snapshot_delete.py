@@ -154,6 +154,16 @@ async def delete_snapshot(app: FastAPI, snapshot_id: str) -> dict[str, Any]:
             snap = await app.state.workflows.get_snapshot(snapshot_id)
             if (snap.graph.execution or {}).get("result_adoption") and impact.exclusive_job_ids:
                 raise HTTPException(409, "Removing this adoption would discard a producer")
+            async with (
+                app.state.db.read() as conn,
+                conn.execute(
+                    "SELECT 1 FROM case_attempts WHERE snapshot_id=? "
+                    "AND state IN ('queued','running','recovering')",
+                    (snapshot_id,),
+                ) as cur,
+            ):
+                if await cur.fetchone():
+                    raise HTTPException(409, "Case execution is still active")
             if impact.blocked:
                 raise HTTPException(
                     409,

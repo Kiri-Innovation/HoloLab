@@ -643,6 +643,43 @@ async def prepare_execution(
     return result
 
 
+def validate_prepared_graph(registry, prepared: WorkflowGraph) -> None:
+    from fastapi import HTTPException
+
+    from hololab.gateway.workflows import (
+        ValidationIssue,
+        issues_to_json,
+        packs_by_key_from_catalog,
+        validate_snapshot,
+    )
+
+    # Build validation inputs from the catalog + connected sessions.
+    packs_by_key = packs_by_key_from_catalog(registry.catalog_json())
+    online_node_ids = {s.node_id for s in registry.all_sessions()}
+    packs_offered_by_node: dict[str, set[tuple[str, str]]] = {}
+    for session in registry.all_sessions():
+        packs_offered_by_node[session.node_id] = {(p.name, p.version) for p in session.packs}
+
+    issues = validate_snapshot(
+        prepared,
+        packs_by_key=packs_by_key,
+        online_node_ids=online_node_ids,
+        packs_offered_by_node=packs_offered_by_node,
+    )
+    for node in prepared.nodes:
+        if node.kind == "intrinsic":
+            session = registry.get_session(node.assigned_node_id)
+            if session is not None and node.operation not in session.intrinsics:
+                issues.append(
+                    ValidationIssue(
+                        where=f"node:{node.id}",
+                        message="compute node must be upgraded to support array-assemble",
+                    )
+                )
+    if issues:
+        raise HTTPException(status_code=422, detail={"issues": issues_to_json(issues)})
+
+
 async def submitted_execution(
     app,
     workflow_id: str,

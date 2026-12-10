@@ -19,13 +19,14 @@ import { CopyRefButton } from "./CopyRefButton";
 export interface SnapshotBannerProps {
   snapshot: SnapshotDetail;
   onBack: () => void;
+  onOpenSource?: (id: string) => void;
   // Fired after a successful restore so the App can reload the draft +
   // exit snapshot mode. Doing both in one place keeps the transition
   // atomic from the user's perspective.
   onRestored: () => void;
 }
 
-export function SnapshotBanner({ snapshot, onBack, onRestored }: SnapshotBannerProps) {
+export function SnapshotBanner({ snapshot, onBack, onRestored, onOpenSource }: SnapshotBannerProps) {
   const [restoring, setRestoring] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -105,6 +106,22 @@ export function SnapshotBanner({ snapshot, onBack, onRestored }: SnapshotBannerP
       >
         只读快照
       </span>
+      {snapshot.case_evidence && <span title={snapshot.case_evidence.version_id}>
+        Case 版本 {snapshot.case_evidence.version_id.slice(0, 8)}
+      </span>}
+      {!!snapshot.case_evidence?.inherited_nodes?.length && <details className="hl-case-lineage">
+        <summary>继承来源（{snapshot.case_evidence.inherited_nodes.length}）</summary>
+        <ul>{snapshot.case_evidence.inherited_nodes.map(source => <li key={source.graph_node_id}>
+          <strong>{source.graph_node_id}</strong>{" · "}
+          <button type="button" onClick={() => onOpenSource?.(source.source_snapshot_id)}
+            title={source.source_snapshot_id}>版本 {source.source_version_id.slice(0, 8)}</button>
+          {source.origin_snapshot_id !== source.source_snapshot_id && <>
+            {" · "}<button type="button" onClick={() => onOpenSource?.(source.origin_snapshot_id)}
+              title={source.origin_snapshot_id}>原生产版本 {source.origin_version_id.slice(0, 8)}</button>
+          </>}
+          {" · "}<code title={source.job_id}>作业 {source.job_id.slice(0, 8)}</code>
+        </li>)}</ul>
+      </details>}
       <span style={{ opacity: 0.85 }}>
         运行于{" "}
         <strong style={{ fontVariantNumeric: "tabular-nums" }}>
@@ -168,7 +185,7 @@ export function SnapshotBanner({ snapshot, onBack, onRestored }: SnapshotBannerP
       <div style={{ flex: 1 }} />
       {snapshot.preparation_error && <span role="alert">准备未完成，请返回草稿检查节点参数与本地能力。</span>}
       {error && <span style={{ color: "var(--error)" }}>{error}</span>}
-      <button
+      {!snapshot.case_id && <button
         type="button"
         onClick={doRestore}
         disabled={restoring}
@@ -185,7 +202,7 @@ export function SnapshotBanner({ snapshot, onBack, onRestored }: SnapshotBannerP
         }}
       >
         {restoring ? "正在恢复…" : "恢复到草稿"}
-      </button>
+      </button>}
     </div>
   );
 }

@@ -857,6 +857,25 @@ class SnapshotJobOut(BaseModel):
     updated_ts: float
 
 
+class CaseInheritedNode(BaseModel):
+    graph_node_id: str
+    job_id: str
+    source_snapshot_id: str
+    source_version_id: str
+    origin_snapshot_id: str
+    origin_version_id: str
+    witness_sha256: str
+
+
+class SnapshotCaseEvidence(BaseModel):
+    attempt_id: str
+    version_id: str
+    batch_id: str
+    revision: str
+    mode: str = "full"
+    inherited_nodes: list[CaseInheritedNode] = Field(default_factory=list)
+
+
 class SnapshotDetail(BaseModel):
     result_adoption: dict[str, Any] | None = None
     historical_input_reference: dict[str, Any] | None = None
@@ -867,6 +886,8 @@ class SnapshotDetail(BaseModel):
     """One run: frozen graph + every job attached to it."""
 
     snapshot_id: str
+    case_id: str | None = None
+    case_evidence: SnapshotCaseEvidence | None = None
     workflow_id: str
     created_ts: float
     graph: WorkflowGraphOut

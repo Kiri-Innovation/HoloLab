@@ -138,6 +138,7 @@ class Register(BaseModel):
     intrinsics: list[str] = Field(default_factory=list)
     library_wakeup: bool = False
     content_identity: bool = False
+    case_data_identity: bool = False
     environment_checks: bool = False
     registry_v1: bool = False
     pack_install_v1: bool = False
@@ -678,6 +679,7 @@ class JobUpdate(BaseModel):
     # snapshot detail fetch have no anchor to attribute updates to, so
     # WS ``job_update`` frames for those shards previously dropped.
     snapshot_id: str | None = None
+    case_id: str | None = None
     output_handles: dict[str, str] | None = None
     progress: JobProgress | None = None
     fail: JobFail | None = None
@@ -851,6 +853,16 @@ class CodeIdentityResp(BaseModel):
     req_id: str
     record: dict[str, Any] | None = None
     error: str | None = None
+
+
+class CaseDataIdentityReq(BaseModel):
+    req_id: str
+    paths: list[str] = Field(max_length=64)
+
+
+class CaseDataIdentityResp(BaseModel):
+    req_id: str
+    identities: dict[str, str] | None = None
 
 
 class CapabilityReq(BaseModel):

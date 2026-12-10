@@ -21,10 +21,11 @@ function WorkflowVariableValue({ name, type, value, browseNode, placeholder, onC
     value={text} placeholder={placeholder} onChange={event => onChange(event.target.value === "" ? null : event.target.valueAsNumber)} />;
 }
 
-export function WorkflowVariables({ variables, values, browseNodeFor, onChange }: {
+export function WorkflowVariables({ variables, values, browseNodeFor, onChange, valuesOnly = false }: {
   variables: VariableDeclarations; values: VariableValues;
   browseNodeFor: (name: string) => ComputeNode | undefined;
   onChange: ChangeVariables;
+  valuesOnly?: boolean;
 }) {
   const [type, setType] = useState<VariableDeclaration["type"]>("path");
   const [editor, setEditor] = useState<{ name: string | null; anchor: HTMLButtonElement } | null>(null);
@@ -36,7 +37,7 @@ export function WorkflowVariables({ variables, values, browseNodeFor, onChange }
     <details className="hl-evidence-panel hl-workflow-variables" onToggle={event => {
       if (!event.currentTarget.open && !adding) closeEditor();
     }}><summary>工作流变量（{Object.keys(variables).length}）</summary>
-      <p>声明与默认值随配方共享；本地值只用于本工作流。在参数行选择同类型变量即可绑定。</p>
+      <p>{valuesOnly ? "当前 Case 的值。声明、默认值与绑定由画布共享。" : "声明与默认值随配方共享。在参数行选择同类型变量即可绑定。"}</p>
       {!Object.keys(variables).length && <p>尚未声明变量。添加路径、整数或浮点数变量，供多个参数共用。</p>}
       <ul className="hl-variable-list">
         {Object.entries(variables).map(([key, variable]) => {
@@ -53,16 +54,18 @@ export function WorkflowVariables({ variables, values, browseNodeFor, onChange }
                 browseNode={variable.type === "path" ? browseNodeFor(key) : undefined}
                 onChange={value => onChange(variables, {...values, [key]: value})} />
             </div>
-            <button type="button" aria-label={`编辑变量 ${key}`} aria-haspopup="dialog" aria-expanded={expanded}
+            {valuesOnly ? <button type="button" disabled={!local} aria-label={`${key} 使用默认值`}
+              onClick={() => { const next = { ...values }; delete next[key]; onChange(variables, next); }}>使用默认值</button>
+              : <button type="button" aria-label={`编辑变量 ${key}`} aria-haspopup="dialog" aria-expanded={expanded}
               aria-controls={expanded ? dialogId : undefined}
-              onClick={event => setEditor(expanded ? null : { name: key, anchor: event.currentTarget })}>⋯</button>
+              onClick={event => setEditor(expanded ? null : { name: key, anchor: event.currentTarget })}>⋯</button>}
           </li>;
         })}
       </ul>
     </details>
-    <WorkflowAddButton label="添加变量" expanded={adding} controls={dialogId}
-      onClick={event => setEditor(adding ? null : { name: null, anchor: event.currentTarget })} />
-    {editor && (adding || declaration) && <WorkflowPopover key={editor.name ?? ""} id={dialogId}
+    {!valuesOnly && <WorkflowAddButton label="添加变量" expanded={adding} controls={dialogId}
+      onClick={event => setEditor(adding ? null : { name: null, anchor: event.currentTarget })} />}
+    {!valuesOnly && editor && (adding || declaration) && <WorkflowPopover key={editor.name ?? ""} id={dialogId}
       name={editor.name ?? "添加变量"} anchor={editor.anchor}
       closeLabel={adding ? "关闭添加变量" : "关闭变量编辑"} onClose={closeEditor}>
       {close => editor.name !== null && declaration
@@ -120,7 +123,9 @@ export function WorkflowVariableFields({ variable: key, declaration, variables, 
         setError("变量名不能为空或重复");
         return;
       }
-      const next = Object.fromEntries(Object.entries(variables).map(([k, v]) => [k === key ? to : k, v]));
+      const next = Object.fromEntries(Object.entries(variables).map(([k, v]) =>
+        k === key && to !== key ? [to, { ...v, case_value_key: v.case_value_key || key }] : [k, v],
+      ));
       const local = {...values};
       if (to !== key) {
         delete local[key];
