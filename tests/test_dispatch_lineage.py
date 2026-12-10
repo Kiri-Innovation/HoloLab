@@ -307,20 +307,19 @@ def test_changing_recorded_upstream_forks_then_blocks_stale_downstream(tmp_path:
         )
         assert response.status_code == 400, response.text
         assert "上游节点 'B' 没有可用于本次运行的产物" in response.json()["detail"]
-        runs = _run_ids(client, wid)
-        assert base in runs
-        child_ids = runs - {base}
-        assert len(child_ids) == 1
-        child = child_ids.pop()
+        assert _run_ids(client, wid) == {base}
+        original = client.get(f"/api/snapshots/{base}").json()
+        assert {job["graph_node_id"] for job in original["jobs"]} == {"A", "B"}
 
-        async def read_parent() -> str | None:
-            return (await client.app.state.workflows.get_snapshot(child)).parent_snapshot_id
-
-        assert client.portal.call(read_parent) == base
-        detail = client.get(f"/api/snapshots/{child}").json()
-        # The fork materialized no stale A/B output into the child, and C was
-        # never submitted because its direct input was unavailable.
-        assert detail["jobs"] == []
+        rerun = client.post(
+            f"/api/workflows/{wid}/dispatch/A", params={"base_snapshot_id": base}
+        )
+        assert rerun.status_code == 200, rerun.text
+        body = rerun.json()
+        assert body["operation"] == "fork"
+        assert body["parent_snapshot_id"] == base
+        detail = client.get(f"/api/snapshots/{body['snapshot_id']}").json()
+        assert {job["job_id"] for job in detail["jobs"]} == {body["job_id"]}
 
 
 def test_replacing_unrecorded_node_continues_same_run(tmp_path: Path) -> None:
