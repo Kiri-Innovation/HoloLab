@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import aiosqlite
-from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.websockets import WebSocketState
@@ -1330,19 +1330,8 @@ def _mount_routes(app: FastAPI) -> None:
         registry: NodeRegistry = app.state.registry
         return await registry.load_persisted_packs_json()
 
-    # Preview hydration may fan out across several open canvases. Limit
-    # concurrent metadata work without putting submit or status routes in
-    # the same queue. Slots remain occupied through an off-thread summary
-    # scan so a queue of scans cannot starve the gateway's SQLite callbacks.
-    preview_metadata_slots = asyncio.Semaphore(3)
-
-    async def admit_preview_metadata():
-        async with preview_metadata_slots:
-            yield
-
     @app.get(
         "/api/handles/{handle_id}",
-        dependencies=[Depends(admit_preview_metadata)],
         response_model=HandleInfoOut,
         tags=["handles"],
         summary="Resolve a handle_id to its proxy URL + metadata.",
@@ -1412,7 +1401,6 @@ def _mount_routes(app: FastAPI) -> None:
 
     @app.get(
         "/api/handles/{handle_id}/summary",
-        dependencies=[Depends(admit_preview_metadata)],
         response_model=HandleSummary,
         tags=["handles"],
         summary="Server-parsed metadata for one handle (splatv/video/image/text/dir).",
@@ -2211,6 +2199,9 @@ def _mount_routes(app: FastAPI) -> None:
     from hololab.gateway.submission import install_submission_guard
 
     install_submission_guard(app)
+    from hololab.gateway.preview_work import PreviewWorkBudget
+
+    app.add_middleware(PreviewWorkBudget)
 
     @app.post("/api/workflows/{workflow_id}/analyze", tags=["workflows"])
     async def analyze_workflow(workflow_id: str, body: dict[str, Any]) -> dict[str, Any]:
