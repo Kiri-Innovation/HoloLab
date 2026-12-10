@@ -231,6 +231,11 @@ async def canvas_jobs(app, workflow_id, graph, *, accepted_adoptions=None, for_d
     ):
         rows = await cur.fetchall()
 
+    # A removed slot cannot supply a current candidate. Keep complete
+    # membership in each retained source so provenance checks still see all
+    # of its original upstream jobs and shards.
+    live_slots = {node.id for node in graph.nodes}
+    rows = [row for row in rows if row[1] in live_slots]
     source_ids = list(dict.fromkeys(row[0] for row in rows))
 
     snapshots, jobs = await asyncio.gather(
