@@ -11,12 +11,14 @@ See ``docs/workflow-schema.md`` for the schema and semantics. This module owns:
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
 import time
 import uuid
 from collections import defaultdict, deque
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
@@ -31,6 +33,7 @@ from pydantic import (
 )
 
 from hololab.gateway.array_assemble import AssemblySlots, port_view
+from hololab.gateway.handles import Handle
 from hololab.gateway.port_type_ir import (
     Declaration,
     PortTypeIR,
@@ -44,6 +47,7 @@ from hololab.gateway.port_type_ir import (
 from hololab.logging import get_logger
 from hololab.package_identity import alias_index, package_key, validate_graph_identities
 from hololab.persistence.db import Database
+from hololab.persistence.diagnostics import phase
 from hololab.type_registry import type_read_batch
 
 log = get_logger("gateway.workflows")
@@ -1099,11 +1103,29 @@ class WorkflowStore:
 
         await self._db.write(write)
 
-    async def get_snapshot(self, snapshot_id: str) -> SnapshotRow | None:
+    async def get_snapshot(
+        self, snapshot_id: str, *, for_display: bool = False
+    ) -> SnapshotRow | None:
+        graph_column = "graph_json"
+        if for_display:
+            # Display only checks the first legacy Continue receipt when
+            # resolving adoptions (see adoption_records). Project it in the
+            # SQLite reader before Pydantic sees the frozen history. Execution
+            # and rerun callers still receive the complete immutable graph.
+            graph_column = """
+                CASE WHEN json_type(graph_json, '$.execution.continuation_evidence') = 'array'
+                THEN json_replace(graph_json, '$.execution.continuation_evidence',
+                    CASE WHEN json_array_length(graph_json, '$.execution.continuation_evidence') >= 2
+                          AND json_type(graph_json, '$.execution.continuation_evidence[0].inherited_adoptions') = 'object'
+                    THEN json_array(json_object('inherited_adoptions',
+                         json_extract(graph_json, '$.execution.continuation_evidence[0].inherited_adoptions')), NULL)
+                    ELSE json_array() END)
+                ELSE graph_json END
+            """
         async with (
             self._db.read() as conn,
             conn.execute(
-                "SELECT snapshot_id, workflow_id, graph_json, created_ts, "
+                f"SELECT snapshot_id, workflow_id, {graph_column}, created_ts, "
                 "parent_snapshot_id, favorite, note FROM snapshots WHERE snapshot_id=?",
                 (snapshot_id,),
             ) as cur,
@@ -1120,6 +1142,49 @@ class WorkflowStore:
             favorite=bool(row[5]) if row[5] is not None else False,
             note=row[6],
         )
+
+    async def get_snapshots_for_selection(self, snapshot_ids: list[str]) -> dict[str, SnapshotRow]:
+        """Read graphs for canvas result selection, which never returns frozen graphs.
+
+        Only the first historical Continue receipt can authorize an adoption.
+        Retain that receipt and its length guard, using the same projection as
+        the deployed display-only reader. Snapshot restore, extension and CAS
+        still read the complete serialized graph.
+        """
+        if not snapshot_ids:
+            return {}
+        async with (
+            self._db.read() as conn,
+            conn.execute(
+                """
+                SELECT snapshot_id, workflow_id,
+                    CASE WHEN json_type(graph_json, '$.execution.continuation_evidence') = 'array'
+                    THEN json_replace(graph_json, '$.execution.continuation_evidence',
+                        CASE WHEN json_array_length(graph_json, '$.execution.continuation_evidence') >= 2
+                              AND json_type(graph_json, '$.execution.continuation_evidence[0].inherited_adoptions') = 'object'
+                        THEN json_array(json_object('inherited_adoptions',
+                             json_extract(graph_json, '$.execution.continuation_evidence[0].inherited_adoptions')), NULL)
+                        ELSE json_array() END)
+                    ELSE graph_json END,
+                    created_ts, parent_snapshot_id, favorite, note
+                FROM snapshots WHERE snapshot_id IN (SELECT value FROM json_each(?))
+                """,
+                (json.dumps(snapshot_ids),),
+            ) as cur,
+        ):
+            rows = await cur.fetchall()
+        return {
+            row[0]: SnapshotRow(
+                snapshot_id=row[0],
+                workflow_id=row[1],
+                graph=WorkflowGraph.model_validate_json(row[2]),
+                created_ts=row[3],
+                parent_snapshot_id=row[4],
+                favorite=bool(row[5]) if row[5] is not None else False,
+                note=row[6],
+            )
+            for row in rows
+        }
 
     async def list_snapshots_for_workflow(self, workflow_id: str) -> list[SnapshotRow]:
         """Every snapshot ever taken for one workflow, newest first.
@@ -1989,15 +2054,23 @@ def downstream_closure(graph: WorkflowGraph, start_id: str) -> set[str]:
     re-executing.
     """
 
+    return downstream_closures(graph, {start_id})
+
+
+def downstream_closures(graph: WorkflowGraph, start_ids: set[str]) -> set[str]:
+    """Union of individual downstream closures using one adjacency index."""
+    if not start_ids:
+        return set()
     node_ids = {n.id for n in graph.nodes if is_algorithm_node(n)}
-    if start_id not in node_ids:
+    roots = start_ids & node_ids
+    if not roots:
         return set()
     outgoing: dict[str, list[str]] = defaultdict(list)
     for e in graph.edges:
         if e.source in node_ids and e.target in node_ids:
             outgoing[e.source].append(e.target)
     seen: set[str] = set()
-    stack: list[str] = [start_id]
+    stack = list(roots)
     while stack:
         curr = stack.pop()
         if curr in seen:
@@ -2376,41 +2449,22 @@ def agent_graph_dict(
 # ---------------------------------------------------------------------------
 
 
-async def _output_handles_for_job(
-    job_id: str,
+def _output_handle_specs(
+    handles: Iterable[Handle],
     algorithm_name: str,
     algorithm_version: str,
     graph_node_id: str | None,
     *,
-    book: Any,
     registry: Any,
-    cache: Any,
     graph: WorkflowGraph | None = None,
     packs_by_key: dict[tuple[str, str], PackHandle] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Build ``output_handles`` payload for one job.
+) -> list[tuple[str, Handle, list[str] | None]]:
+    """Resolve output port labels before computing their artifact facts.
 
-    Returns ``{port_name: {handle_id, tags, dim_labels, dim_sizes,
-    element_count, internal_count[_kind|_items], deleted}}`` — the same
-    compact shape the frontend edge chip already reads. Facts come from
-    :class:`~hololab.gateway.handle_summary.HandleSummaryCache` so a
-    repeat query for the same handle doesn't re-walk the disk.
-
-    ``dim_labels`` prefers the graph-resolved value (via
-    :func:`effective_output_dim_labels`) so a generic-utility port like
-    ``get-index.item`` — whose manifest declares ``dim_labels: []`` —
-    still reports the resolved ``["cam"]`` at runtime, and the summary
-    probe measures ``dim_sizes: [21]`` correctly. Falls back to the
-    static manifest labels when we lack the graph context (test paths
-    that call this directly).
-
-    Handles with no ``output_port_name`` (internal / synthetic rows)
-    are skipped — the payload is keyed by port name, so anonymous
-    handles have no slot to land in.
+    Graph-resolved labels preserve promoted dimensions such as the camera
+    axis on a generic get-index output. The manifest covers older callers
+    without graph context.
     """
-
-    from hololab.gateway.handle_summary import HandleSummaryCache
-
     node_by_id: dict[str, GraphNode] = {n.id: n for n in graph.nodes} if graph is not None else {}
     resolver_node = node_by_id.get(graph_node_id) if graph_node_id else None
     resolver_pack = (
@@ -2419,8 +2473,7 @@ async def _output_handles_for_job(
         else None
     )
 
-    handles = await book.list_by_job(job_id)
-    out: dict[str, dict[str, Any]] = {}
+    specs = []
     for h in handles:
         port = h.output_port_name
         if not port:
@@ -2448,7 +2501,19 @@ async def _output_handles_for_job(
         if dim_labels is None:
             port_spec = registry.get_output_port_spec(algorithm_name, algorithm_version, port)
             dim_labels = list(port_spec.dim_labels) if port_spec is not None else None
-        assert isinstance(cache, HandleSummaryCache)
+        specs.append((port, h, dim_labels))
+    return specs
+
+
+def _output_handle_facts(
+    specs: Iterable[tuple[str, Handle, list[str] | None]], cache
+) -> dict[str, dict[str, Any]]:
+    """Build the compact per-port facts used by workflow and snapshot reads."""
+    from hololab.gateway.handle_summary import HandleSummaryCache
+
+    assert isinstance(cache, HandleSummaryCache)
+    out: dict[str, dict[str, Any]] = {}
+    for port, h, dim_labels in specs:
         facts = cache.get_or_compute(h, dim_labels=dim_labels)
         entry: dict[str, Any] = {
             "handle_id": h.handle_id,
@@ -2480,7 +2545,7 @@ async def latest_runs_for_workflow(
     SQL query enumerates the newest ``(graph_node_id, job_id,
     snapshot_id, state, fail_reason, snapshot_created_ts)`` tuple per
     slot; then we hydrate the produced handles via
-    :func:`_output_handles_for_job`.
+    :func:`_output_handle_facts`.
 
     The returned dict is safe to inline into ``agent_graph_dict`` — see
     that function's ``latest_runs`` parameter.
@@ -2529,10 +2594,39 @@ async def latest_runs_for_workflow(
         JOIN jobs j ON j.job_id = l.job_id
         WHERE l.rn = 1
     """
-    rows: list[tuple[Any, ...]] = []
-    async with db.read() as conn, conn.execute(sql, (workflow_id,)) as cur:
-        rows = list(await cur.fetchall())
+    with phase("workflow_job_ranking"):
+        async with db.read() as conn, conn.execute(sql, (workflow_id,)) as cur:
+            rows = await cur.fetchall()
 
+    if graph is not None:
+        from hololab.constants import is_constant
+
+        visible_slots = {node.id for node in graph.nodes if not is_constant(node)}
+        rows = [row for row in rows if row[0] in visible_slots]
+
+    with phase("workflow_handle_lookup"):
+        handles_by_job = await book.list_by_jobs([row[1] for row in rows])
+
+    # Resolve port metadata against the event-loop-owned registry. Only the
+    # filesystem summary work uses the thread-safe cache in a worker.
+    with phase("workflow_handle_specs"):
+        specs_by_slot = {
+            row[0]: _output_handle_specs(
+                handles_by_job.get(row[1], ()),
+                row[6],
+                row[7],
+                row[0],
+                registry=registry,
+                graph=graph,
+                packs_by_key=packs_by_key,
+            )
+            for row in rows
+        }
+    with phase("workflow_handle_facts"):
+        return await asyncio.to_thread(_format_latest_runs, rows, specs_by_slot, cache)
+
+
+def _format_latest_runs(rows, specs_by_slot, cache):
     out: dict[str, dict[str, Any]] = {}
     for (
         gnid,
@@ -2545,17 +2639,6 @@ async def latest_runs_for_workflow(
         alg_version,
         job_created_ts,
     ) in rows:
-        output_handles = await _output_handles_for_job(
-            job_id,
-            alg_name,
-            alg_version,
-            gnid,
-            book=book,
-            registry=registry,
-            cache=cache,
-            graph=graph,
-            packs_by_key=packs_by_key,
-        )
         out[gnid] = {
             "job_id": job_id,
             "snapshot_id": snapshot_id,
@@ -2565,7 +2648,7 @@ async def latest_runs_for_workflow(
             "algorithm_name": alg_name,
             "algorithm_version": alg_version,
             "job_created_ts": job_created_ts,
-            "output_handles": output_handles,
+            "output_handles": _output_handle_facts(specs_by_slot[gnid], cache),
         }
     return out
 
@@ -2636,14 +2719,12 @@ async def latest_runs_for_snapshot(
 
     out: dict[str, dict[str, Any]] = {}
     for gnid, job_id, state, fail_reason, alg_name, alg_version, job_created_ts in rows:
-        output_handles = await _output_handles_for_job(
-            job_id,
+        specs = _output_handle_specs(
+            await book.list_by_job(job_id),
             alg_name,
             alg_version,
             gnid,
-            book=book,
             registry=registry,
-            cache=cache,
             graph=graph,
             packs_by_key=packs_by_key,
         )
@@ -2656,7 +2737,7 @@ async def latest_runs_for_snapshot(
             "algorithm_name": alg_name,
             "algorithm_version": alg_version,
             "job_created_ts": job_created_ts,
-            "output_handles": output_handles,
+            "output_handles": _output_handle_facts(specs, cache),
         }
     return out
 
