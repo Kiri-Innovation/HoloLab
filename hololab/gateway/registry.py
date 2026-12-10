@@ -8,6 +8,7 @@ import secrets
 import threading
 import time
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -469,7 +470,8 @@ class NodeRegistry:
         Check metadata on every lookup so edits, replacements and deletions
         remain visible even before the node sends packs_updated. Catalogs
         themselves are rebuilt from live sessions, preserving availability.
-        Return a copy: catalog callers can mutate nested tags/defaults.
+        The parsed declaration is private. Copy mutable values at the point
+        they enter a caller-visible port or catalog response.
         """
         from hololab.manifest import load_manifest
 
@@ -478,13 +480,13 @@ class NodeRegistry:
         with self._manifest_cache_lock:
             cached = self._manifest_cache.get(path)
         if cached is not None and cached[0] == stamp:
-            return cached[1].model_copy(deep=True)
+            return cached[1]
         manifest, _sha = load_manifest(path)
         with self._manifest_cache_lock:
             if len(self._manifest_cache) >= 512 and path not in self._manifest_cache:
                 self._manifest_cache.pop(next(iter(self._manifest_cache)))
             self._manifest_cache[path] = (stamp, manifest)
-        return manifest.model_copy(deep=True)
+        return manifest
 
     def get_output_port_spec(
         self, algorithm_name: str, algorithm_version: str, output_port_name: str
@@ -530,7 +532,8 @@ class NodeRegistry:
                         manifest = self._load_manifest_cached(p)
                     except Exception:
                         continue
-                    return manifest.outputs.get(output_port_name)
+                    port = manifest.outputs.get(output_port_name)
+                    return port.model_copy(deep=True) if port is not None else None
         return None
 
     def get_output_dim_labels(
@@ -803,7 +806,7 @@ class NodeRegistry:
                         entry["docs"] = manifest.docs
                         entry["source_entry"] = manifest.source_entry
                         entry["root"] = manifest.root
-                        entry["cold"] = manifest.cold
+                        entry["cold"] = list(manifest.cold)
                         entry["requires"] = (
                             manifest.requires.as_dict() if manifest.requires is not None else None
                         )
@@ -821,10 +824,10 @@ class NodeRegistry:
                         )
                         entry["inputs"] = {
                             n: {
-                                "tags": s.tags,
+                                "tags": list(s.tags),
                                 "required": s.required,
                                 "inline": s.inline,
-                                "inline_default": s.inline_default,
+                                "inline_default": deepcopy(s.inline_default),
                                 "require_axis_label_match": s.require_axis_label_match,
                                 "storage": s.storage.value,
                                 "description": s.description,
@@ -842,7 +845,7 @@ class NodeRegistry:
 
                         entry["outputs"] = {
                             n: {
-                                "tags": s.tags,
+                                "tags": list(s.tags),
                                 "storage": s.storage.value,
                                 "description": s.description,
                                 "arrayed": s.arrayed,
@@ -877,9 +880,9 @@ class NodeRegistry:
                                 "items": s.items.value if s.items else None,
                                 "min": s.min,
                                 "max": s.max,
-                                "values": s.values,
+                                "values": deepcopy(s.values),
                                 "pinned": s.pinned,
-                                "default": s.default,
+                                "default": deepcopy(s.default),
                                 "description": s.description,
                                 "optional": s.optional,
                                 "must_exist": s.must_exist,

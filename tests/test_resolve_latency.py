@@ -94,6 +94,8 @@ exec:
     # Public nested values must not mutate the cached manifest.
     first[0]["outputs"]["out"]["tags"].append("poison")
     assert registry.catalog_json()[0]["outputs"]["out"]["tags"] == ["image"]
+    returned_port = registry.get_output_port_spec("demo", "0.1.0", "out")
+    returned_port.tags.append("poison")
     assert registry.get_output_port_spec("demo", "0.1.0", "out").tags == ["image"]
     assert loader.call_count == 1
 
