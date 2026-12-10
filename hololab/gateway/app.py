@@ -3529,7 +3529,14 @@ def _mount_routes(app: FastAPI) -> None:
                 jobs = await store.list_by_snapshot(snapshot_id)
 
         registry: NodeRegistry = app.state.registry
-        packs_by_key = packs_by_key_from_catalog(registry.catalog_json())
+        graph_keys = {
+            (node.algorithm_name, node.algorithm_version)
+            for node in snap.graph.nodes
+            if node.kind == "algorithm" and node.algorithm_name and node.algorithm_version
+        }
+        packs_by_key = packs_by_key_from_catalog(
+            await registry.catalog_projection(keys=graph_keys)
+        )
         from hololab.gateway.workflows import latest_runs_for_snapshot
 
         latest_runs = await latest_runs_for_snapshot(
