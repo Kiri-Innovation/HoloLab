@@ -134,7 +134,7 @@ def test_api_content_dispatch_and_recipe_coexist(tmp_path, monkeypatch):
         snapshot = await app.state.workflows.create_snapshot(
             workflow_id=kwargs["workflow_id"], graph=kwargs["graph"]
         )
-        return {"snapshot_id": snapshot.snapshot_id}
+        return {"snapshot_id": snapshot.snapshot_id, "job_id": "test-job"}
 
     monkeypatch.setattr("hololab.gateway.app.dispatch_graph_node", dispatch)
     with TestClient(create_app(db_path=tmp_path / "db.sqlite", workflows_dir=root)) as client:

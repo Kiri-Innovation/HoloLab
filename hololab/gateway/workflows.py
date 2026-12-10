@@ -677,21 +677,20 @@ class WorkflowStore:
 
     @staticmethod
     async def _read_row(conn: aiosqlite.Connection, workflow_id: str) -> WorkflowRow | None:
-        async with conn.execute(
-            "SELECT workflow_id, name, draft_json, created_ts, updated_ts "
-            "FROM workflows WHERE workflow_id=?",
+        rows = await conn.execute_fetchall(
+            """
+            SELECT w.workflow_id, w.name, w.draft_json, w.created_ts, w.updated_ts, b.bindings_json
+            FROM workflows w LEFT JOIN workflow_bindings b USING (workflow_id)
+            WHERE w.workflow_id=?
+            """,
             (workflow_id,),
-        ) as cur:
-            row = await cur.fetchone()
-        if row is None:
+        )
+        if not rows:
             return None
+        row = rows[0]
         graph = WorkflowGraph.model_validate_json(row[2])
-        async with conn.execute(
-            "SELECT bindings_json FROM workflow_bindings WHERE workflow_id=?", (workflow_id,)
-        ) as cur:
-            binding = await cur.fetchone()
-        if binding is not None:
-            local = json.loads(binding[0])
+        if row[5] is not None:
+            local = json.loads(row[5])
             devices = local.get("devices", {}) if local.get("_format") == 2 else local
             if local.get("_format") == 2:
                 graph.variable_values = local.get("variable_values", {})

@@ -370,9 +370,10 @@ class Database:
 
             if current.get() is not None or enabled():
                 instrument_reader(conn)
-            for statement in ("PRAGMA foreign_keys=ON", "PRAGMA query_only=ON", "BEGIN"):
-                async with conn.execute(statement):
-                    pass
+            # This connection is newly opened and owns no transaction yet.
+            # Initialize the read snapshot in one worker call before yielding.
+            async with conn.executescript("PRAGMA foreign_keys=ON; PRAGMA query_only=ON; BEGIN;"):
+                pass
             yield conn
         finally:
             # Closing rolls back this read transaction and releases its cursors.
