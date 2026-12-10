@@ -2857,7 +2857,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // when no snapshot exists yet or when the draft matches (structural only —
   // position / preview_open excluded). Passed to RunsPanel to drive both the
   // sentinel row visibility and the "检查" modal content.
-  const analysisGraph = toGraph();
+  const analysisGraph = useMemo(toGraph, [toGraph, lastHydratedWireRef.current]);
   const capabilityChecks = useCapabilityChecks(analysisGraph, JSON.stringify([catalog.map(p => [p.name, p.version, p.manifest_hash]), computeNodes.map(n => n.node_id), reconnectTick, workflowDevices.state?.revision]), !viewingSnapshot, workflowId);
   const executionAnalysis = useExecutionAnalysis(workflowId, analysisGraph, {snapshotId:latestSnapshotId, snapshotGraph:latestSnapshotGraph, jobs:latestSnapshotJobs, catalog, devices:computeNodes, reconnect:reconnectTick + snapshotRefreshTick + (workflowDevices.state?.revision ?? 0)});
   useEffect(() => {

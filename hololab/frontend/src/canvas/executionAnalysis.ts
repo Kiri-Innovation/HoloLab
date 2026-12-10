@@ -27,8 +27,14 @@ export class AnalysisGeneration {
 
 export function useExecutionAnalysis(workflow: string | null, graph: WorkflowGraph, context?: AnalysisContext | null) {
   const [refresh, setRefresh] = useState(0);
-  const signatures = analysisSignatures(graph, context);
-  const key = JSON.stringify([workflow, signatures.edit, signatures.baseline]);
+  const signatures = useMemo(() => analysisSignatures(graph, context), [
+    graph, context?.snapshotId, context?.snapshotGraph, context?.jobs,
+    context?.catalog, context?.devices, context?.reconnect,
+  ]);
+  const key = useMemo(
+    () => JSON.stringify([workflow, signatures.edit, signatures.baseline]),
+    [workflow, signatures],
+  );
   const generation = useRef(new AnalysisGeneration());
   type Result = { workflow: string; key: string; edit: string; baseline: string; data?: ExecutionAnalysis; error?: string };
   const [result, setResult] = useState<Result>();
