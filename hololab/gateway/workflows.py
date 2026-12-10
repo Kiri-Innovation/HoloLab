@@ -873,9 +873,9 @@ class WorkflowStore:
         if self.file_authority and (graph.execution or {}).get("draft_updated_ts") is not None:
             await self.get_draft(workflow_id)
         graph = graph.model_copy(deep=True)
-        packs = packs_by_key_from_catalog((graph.execution or {}).get("packs", catalog or []))
         input_bindings = (graph.execution or {}).get("inline_values", {})
         if graph.execution is None:
+            packs = packs_by_key_from_catalog(catalog or [])
             for node in graph.nodes:
                 pack = packs.get((node.algorithm_name, node.algorithm_version))
                 if pack:

@@ -1,6 +1,7 @@
 """Draft evidence selection; never changes frozen run membership."""
 
 import asyncio
+import json
 import time
 from collections import defaultdict
 from functools import partial
@@ -208,7 +209,24 @@ def select_canvas_jobs(
     return result
 
 
-async def canvas_jobs(app, workflow_id, graph, *, accepted_adoptions=None, for_display=False):
+async def canvas_jobs(
+    app, workflow_id, graph, *, accepted_adoptions=None, for_display=False, required_slots=None
+):
+    graph_slots = {node.id for node in graph.nodes}
+    live_slots = graph_slots
+    if required_slots is not None:
+        # Retained results still need their exact upstream generations.
+        incoming = defaultdict(set)
+        for edge in graph.edges:
+            incoming[edge.target].add(edge.source)
+        live_slots = graph_slots & required_slots
+        pending = list(live_slots)
+        while pending:
+            upstream = (incoming[pending.pop()] & graph_slots) - live_slots
+            live_slots.update(upstream)
+            pending.extend(upstream)
+    if not live_slots:
+        return []
     # Both callers use the same evidence-only projection; this keyword
     # remains compatible with the deployed display caller.
     # Rank all history without a UI-sized window. Only hydrate snapshots that
@@ -224,9 +242,10 @@ async def canvas_jobs(app, workflow_id, graph, *, accepted_adoptions=None, for_d
           FROM snapshot_jobs sj JOIN snapshots s ON s.snapshot_id=sj.snapshot_id
           JOIN jobs j ON j.job_id=sj.job_id
           WHERE s.workflow_id=? AND j.parent_job_id IS NULL
+            AND sj.graph_node_id IN (SELECT value FROM json_each(?))
         ) SELECT snapshot_id, graph_node_id, job_id FROM ranked WHERE rn=1
     """,
-            (workflow_id,),
+            (workflow_id, json.dumps(sorted(live_slots))),
         ) as cur,
     ):
         rows = await cur.fetchall()
@@ -234,8 +253,6 @@ async def canvas_jobs(app, workflow_id, graph, *, accepted_adoptions=None, for_d
     # A removed slot cannot supply a current candidate. Keep complete
     # membership in each retained source so provenance checks still see all
     # of its original upstream jobs and shards.
-    live_slots = {node.id for node in graph.nodes}
-    rows = [row for row in rows if row[1] in live_slots]
     source_ids = list(dict.fromkeys(row[0] for row in rows))
 
     snapshots, jobs = await asyncio.gather(

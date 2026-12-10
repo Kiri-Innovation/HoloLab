@@ -1945,7 +1945,10 @@ async def _dispatch_graph_node(
             graph.execution["fork_reason"] = fork_reason or {"kind": "unknown"}
         accepted_adoptions = {}
         selection_started = time.monotonic()
-        selected = await canvas_jobs(app, workflow_id, graph, accepted_adoptions=accepted_adoptions)
+        selected = await canvas_jobs(
+            app, workflow_id, graph, accepted_adoptions=accepted_adoptions,
+            required_slots={node.id for node in graph.nodes} - cleared,
+        )
         lineage_spans["fork_result_selection"] = time.monotonic() - selection_started
         inherited = {
             nid: record for nid, record in accepted_adoptions.items() if nid not in cleared

@@ -24,11 +24,18 @@ async def check_workflow(app, graph, *, required=None, fresh=False, strict=False
     ]
     if not nodes:
         return {}
-    keys = {package_key(node.algorithm_name, node.algorithm_version) for node in nodes}
-    catalog = {
-        package_key(pack["name"], pack["version"]): pack
-        for pack in app.state.registry.catalog_json(keys=keys)
-    }
+    legacy_catalog = None
+
+    def legacy_entry(node):
+        nonlocal legacy_catalog
+        if legacy_catalog is None:
+            keys = {package_key(item.algorithm_name, item.algorithm_version) for item in nodes}
+            legacy_catalog = {
+                package_key(pack["name"], pack["version"]): pack
+                for pack in app.state.registry.catalog_json(keys=keys)
+            }
+        return legacy_catalog.get(package_key(node.algorithm_name, node.algorithm_version), {})
+
     limit = asyncio.Semaphore(8)
     check_batch_id = str(uuid.uuid4())
     checks: dict[tuple[int, int, str, str], asyncio.Task] = {}
@@ -56,7 +63,6 @@ async def check_workflow(app, graph, *, required=None, fresh=False, strict=False
 
     async def check(node):
         session = app.state.registry.get_session(node.assigned_node_id)
-        entry = catalog.get(package_key(node.algorithm_name, node.algorithm_version), {})
         matches = (
             [
                 pack
@@ -69,8 +75,13 @@ async def check_workflow(app, graph, *, required=None, fresh=False, strict=False
         )
         offered_pack = matches[0] if len(matches) == 1 else None
         if offered_pack is not None and getattr(session, "environment_checks", False):
-            # Catalog combines machines. A selected node's own contract wins.
-            entry = {**entry, "requires": offered_pack.requires}
+            # The selected modern node's inventory supplies the contract and
+            # the fresh RPC still verifies its identity and environment.
+            entry = {"requires": offered_pack.requires}
+        elif session is not None and offered_pack is None:
+            entry = {}
+        else:
+            entry = legacy_entry(node)
         declared = entry.get("requires") is not None
         report = {
             "status": "undeclared",

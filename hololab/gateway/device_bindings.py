@@ -155,8 +155,8 @@ async def resolve_devices(
                 except ValueError as exc:
                     failures.append(f"{session.node_id}: {exc}")
                     continue
-            candidate = node.model_copy(update={"assigned_node_id": session.node_id})
             if needed and probe and node.kind == "algorithm" and not target:
+                candidate = node.model_copy(update={"assigned_node_id": session.node_id})
                 checked = await check_workflow(app, WorkflowGraph(nodes=[candidate]), fresh=fresh)
                 report = checked[node.id]
                 if report["status"] in ("missing", "unknown"):
