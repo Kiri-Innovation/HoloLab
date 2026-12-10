@@ -914,11 +914,15 @@ class Manifest(BaseModel):
         return self
 
 
-def load_manifest(path: Path) -> tuple[Manifest, str]:
+def load_manifest(
+    path: Path, *, previous: tuple[Manifest, str] | None = None
+) -> tuple[Manifest, str]:
     """Load and validate a ``manifest.yaml``.
 
     Args:
         path: Path to a ``manifest.yaml`` file.
+        previous: A parsed manifest and raw SHA256 from the same installed pack.
+            It is reused only if a fresh read has the exact same bytes by digest.
 
     Returns:
         A tuple of ``(manifest, sha256_hex)`` where the hash covers the raw
@@ -939,6 +943,8 @@ def load_manifest(path: Path) -> tuple[Manifest, str]:
 
     raw = path.read_bytes()
     manifest_hash = hashlib.sha256(raw).hexdigest()
+    if previous is not None and manifest_hash == previous[1]:
+        return previous
 
     try:
         data = yaml.safe_load(raw)

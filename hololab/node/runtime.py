@@ -871,7 +871,9 @@ class NodeRuntime:
         changed: list[EnvironmentEvidenceEntry] = []
         config = self._config
         for key, pack in list(self._packs.items()):
-            manifest, manifest_hash = await asyncio.to_thread(load_manifest, pack.manifest_path)
+            manifest, manifest_hash = await asyncio.to_thread(
+                load_manifest, pack.manifest_path, previous=(pack.manifest, pack.manifest_hash)
+            )
             if manifest_hash != pack.manifest_hash:
                 continue
             report = (
@@ -1453,7 +1455,9 @@ class NodeRuntime:
             key = installed_key(self._packs, request.algorithm_name, request.algorithm_version)
             pack = self._packs[key]
             config = self._config
-            manifest, manifest_hash = await asyncio.to_thread(load_manifest, pack.manifest_path)
+            manifest, manifest_hash = await asyncio.to_thread(
+                load_manifest, pack.manifest_path, previous=(pack.manifest, pack.manifest_hash)
+            )
             manifest_ready = time.monotonic()
             if manifest_hash != pack.manifest_hash:
                 raise ValueError("package inventory changed; retry environment check")
