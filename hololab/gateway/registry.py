@@ -8,6 +8,7 @@ import secrets
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
@@ -1892,14 +1893,14 @@ class JobsStore:
         ):
             return {row[0] for row in await cur.fetchall() if row[0]}
 
-    async def list_by_snapshots(self, snapshot_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+    async def list_by_snapshots(self, snapshot_ids: list[str], *, connection: aiosqlite.Connection | None = None) -> dict[str, list[dict[str, Any]]]:
         """Hydrate candidate memberships and shared handles in one read transaction."""
         by_snapshot = {sid: [] for sid in snapshot_ids}
         if not by_snapshot:
             return by_snapshot
 
         encoded_ids = json.dumps(list(by_snapshot))
-        async with self._db.read() as conn:
+        async with (self._db.read() if connection is None else nullcontext(connection)) as conn:
             async with conn.execute(
                 """
                 SELECT j.job_id, j.workflow_id, j.node_id, sj.graph_node_id,

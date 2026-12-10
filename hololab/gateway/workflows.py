@@ -20,7 +20,7 @@ import uuid
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
-from typing import Any, Literal
+from typing import Any, Awaitable, Callable, Literal
 
 import aiosqlite
 from anyio import to_thread
@@ -482,6 +482,7 @@ class SnapshotRow:
     # V12 user annotations — safe defaults so callers never see None on old rows.
     favorite: bool = False
     note: str | None = None
+    stored_graph_json: str | None = field(default=None, repr=False, compare=False)
 
 
 def draft_graph(graph: WorkflowGraph) -> WorkflowGraph:
@@ -853,6 +854,7 @@ class WorkflowStore:
         expected_attempts: dict[str, str] | None = None,
         inherited_members: list[tuple[str, str]] | None = None,
         inherited_write_span: dict[str, float] | None = None,
+        check_fork_parent: Callable[[aiosqlite.Connection], Awaitable[None]] | None = None,
     ) -> SnapshotRow:
         """Create a new snapshot row.
 
@@ -896,6 +898,8 @@ class WorkflowStore:
                     raise HTTPException(
                         status_code=409, detail="Draft changed before snapshot commit"
                     )
+            if check_fork_parent is not None:
+                await check_fork_parent(conn)
             await conn.execute(
                 "INSERT INTO snapshots (snapshot_id, workflow_id, graph_json, "
                 "created_ts, parent_snapshot_id) VALUES (?, ?, ?, ?, ?)",
@@ -1153,6 +1157,7 @@ class WorkflowStore:
             parent_snapshot_id=row[4],
             favorite=bool(row[5]) if row[5] is not None else False,
             note=row[6],
+            stored_graph_json=None if for_display else row[2],
         )
 
     async def get_snapshot_preview_graph(self, snapshot_id: str) -> WorkflowGraph | None:

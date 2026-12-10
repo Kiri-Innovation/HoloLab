@@ -1,6 +1,7 @@
 """Read and verify cross-version attribution recorded by zero-execution runs."""
 
 import json
+from contextlib import nullcontext
 
 from hololab.package_identity import package_key
 
@@ -81,7 +82,7 @@ def _matches(graph, target, job, record):
     )
 
 
-async def verified_adoptions(app, workflow_id, graph, candidates, sources):
+async def verified_adoptions(app, workflow_id, graph, candidates, sources, *, connection=None):
     """Require an extant, matching authorization and real producer membership.
 
     A copied receipt in a snapshot is only a reference to authority. Deleting
@@ -108,7 +109,7 @@ async def verified_adoptions(app, workflow_id, graph, candidates, sources):
     # Its adoption still requires the currently installed target identity.
     live_catalog = app.state.registry.catalog_json()
     verified = {}
-    async with app.state.db.read() as conn:
+    async with (app.state.db.read() if connection is None else nullcontext(connection)) as conn:
         # An operator adoption carries the submitted draft CAS timestamp and
         # originates no jobs. Legacy rerun clones may carry result_adoption,
         # but historical_execution removes the CAS timestamp before cloning.

@@ -1195,8 +1195,8 @@ def test_continue_preserves_normalized_upstream_paths(tmp_path):
         assert client.portal.call(read).graph.nodes[0].params == {"path": "/workspace/input"}
 
 
-def test_sibling_input_requires_new_membership_snapshot(tmp_path):
-    """Keep 4778241's ability to bring a valid sibling result into a new run."""
+def test_fork_does_not_automatically_import_sibling_input(tmp_path):
+    """Missing parent input fails before publishing a snapshot or dispatching."""
     with TestClient(create_app(db_path=tmp_path / "sibling.sqlite")) as client:
         _fake_online_node(client)
         wid = "sibling"
@@ -1215,17 +1215,25 @@ def test_sibling_input_requires_new_membership_snapshot(tmp_path):
         response = client.post(
             f"/api/workflows/{wid}/dispatch/C", params={"base_snapshot_id": active}
         )
-        assert response.status_code == 200, response.text
-        body = response.json()
-        assert body["operation"] == "fork"
-        assert body["parent_snapshot_id"] == active
-        detail = client.get(f"/api/snapshots/{body['snapshot_id']}").json()
-        assert {j["job_id"] for j in detail["jobs"]} == {
+        assert response.status_code == 400, response.text
+        assert "指定父快照" in response.json()["detail"]
+        assert {j["job_id"] for j in client.get(f"/api/snapshots/{active}").json()["jobs"]} == {
             f"{base[:8]}-A",
-            f"{base[:8]}-B",
-            body["job_id"],
         }
-        assert len(client.get(f"/api/snapshots/{active}").json()["jobs"]) == 1
+        assert {j["job_id"] for j in client.get(f"/api/snapshots/{base}").json()["jobs"]} == {
+            f"{base[:8]}-A", f"{base[:8]}-B",
+        }
+        assert set(_run_ids(client, wid)) == {active, base}
+        explicit = client.post(
+            f"/api/workflows/{wid}/dispatch/C", params={"base_snapshot_id": base}
+        )
+        assert explicit.status_code == 200, explicit.text
+        body = explicit.json()
+        assert body["operation"] == "fork"
+        assert body["parent_snapshot_id"] == base
+        assert {j["job_id"] for j in client.get(f"/api/snapshots/{body['snapshot_id']}").json()["jobs"]} == {
+            f"{base[:8]}-A", f"{base[:8]}-B", body["job_id"],
+        }
 
 
 def test_continue_does_not_compete_with_whole_graph_runner(tmp_path):

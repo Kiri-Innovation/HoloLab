@@ -1943,32 +1943,53 @@ async def _dispatch_graph_node(
             # field on child snapshots only; a first snapshot is a normal
             # initial Continue, not a Fork to explain.
             graph.execution["fork_reason"] = fork_reason or {"kind": "unknown"}
-        accepted_adoptions = {}
         selection_started = time.monotonic()
-        selected = await canvas_jobs(
-            app, workflow_id, graph, accepted_adoptions=accepted_adoptions,
-            required_slots={node.id for node in graph.nodes} - cleared,
-        )
-        lineage_spans["fork_result_selection"] = time.monotonic() - selection_started
-        inherited = {
-            nid: record for nid, record in accepted_adoptions.items() if nid not in cleared
-        }
+        check_parent = None
+        if baseline is not None:
+            from hololab.gateway.canvas_jobs import fork_parent_members
+
+            members, inherited, ready_slots, check_parent = await fork_parent_members(
+                app, workflow_id, graph, baseline, frozen_base, cleared,
+                changed if comparison is graph else None,
+            )
+            lineage_spans["fork_result_selection"] = time.monotonic() - selection_started
+            for edge in graph.edges:
+                if (
+                    edge.target == graph_node_id
+                    and edge.source not in ready_slots
+                    and not is_constant(node_by_id[edge.source])
+                ):
+                    raise DispatchError(
+                        f"上游节点 {edge.source!r} 没有可用于本次运行的产物。"
+                        "指定父快照中没有可用结果。"
+                        "请选择包含该上游结果的快照，或先运行上游节点。"
+                    )
+        else:
+            from hololab.gateway.canvas_jobs import materialization_members
+
+            accepted_adoptions = {}
+            selected = await canvas_jobs(
+                app, workflow_id, graph, accepted_adoptions=accepted_adoptions,
+                required_slots={node.id for node in graph.nodes} - cleared,
+            )
+            lineage_spans["fork_result_selection"] = time.monotonic() - selection_started
+            inherited = {
+                nid: record for nid, record in accepted_adoptions.items() if nid not in cleared
+            }
+            materialize_started = time.monotonic()
+            materialized = await materialization_members(app, selected, cleared)
+            members = [(job["job_id"], job["graph_node_id"]) for job in materialized]
+            materialize_s = time.monotonic() - materialize_started
         if inherited:
             graph.execution["inherited_adoptions"] = inherited
-        from hololab.gateway.canvas_jobs import materialization_members
-
-        # No concurrent reader should see a new head before it has inherited
-        # its producer memberships. Keep validation and insert in one write.
-        materialize_started = time.monotonic()
-        members = await materialization_members(app, selected, cleared)
-        materialize_s = time.monotonic() - materialize_started
 
         snapshot_started = time.monotonic()
         snap = await workflows_store.create_snapshot(
             workflow_id=workflow_id,
             graph=graph,
             parent_snapshot_id=parent_snapshot_id,
-            inherited_members=[(job["job_id"], job["graph_node_id"]) for job in members],
+            inherited_members=members,
+            check_fork_parent=check_parent,
             inherited_write_span=lineage_spans,
         )
         lineage_spans["fork_snapshot_commit"] = time.monotonic() - snapshot_started
