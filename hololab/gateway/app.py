@@ -4932,7 +4932,24 @@ async def _resolve_derived_dim_labels(
     if graph_node is None:
         return None
 
-    packs_by_key = packs_by_key_from_catalog(registry.catalog_json())
+    # Dimension derivations only follow incoming edges from this output.
+    # Avoid statting and loading every online pack for every preview read.
+    incoming: dict[str, list[str]] = {}
+    for edge in graph.edges:
+        incoming.setdefault(edge.target, []).append(edge.source)
+    related = {graph_node.id}
+    pending = [graph_node.id]
+    while pending:
+        for parent in incoming.get(pending.pop(), ()):
+            if parent not in related:
+                related.add(parent)
+                pending.append(parent)
+    keys = {
+        (node.algorithm_name, node.algorithm_version)
+        for node in graph.nodes
+        if node.id in related and node.kind == "algorithm" and node.algorithm_name
+    }
+    packs_by_key = packs_by_key_from_catalog(registry.catalog_json(keys=keys))
     from hololab.gateway.array_assemble import port_view
 
     pack = port_view(graph_node, packs_by_key)
