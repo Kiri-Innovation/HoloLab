@@ -3225,11 +3225,13 @@ class NodeRuntime:
     # -- wire helpers --------------------------------------------------------
 
     async def _send(self, kind: str, payload: Any) -> None:
-        if self._ws is None:
-            raise RuntimeError("no gateway connection")
-        frame = encode(kind, payload, v=self._protocol_v)
         async with self._send_lock:
-            await self._ws.send(frame)
+            ws = self._ws
+            if ws is None:
+                raise RuntimeError("no gateway connection")
+            if kind != "register" and not self._ws_ready.is_set():
+                raise RuntimeError("gateway registration is not complete")
+            await ws.send(encode(kind, payload, v=self._protocol_v))
 
     async def _safe_send(self, kind: str, payload: Any) -> None:
         """Like ``_send`` but swallows connection errors (mid-shutdown)."""

@@ -443,3 +443,28 @@ async def test_pack_inventory_does_not_block_registration_event_loop(tmp_path, m
     assert len(packed_on) == 1 and packed_on[0] != event_loop
     assert node._ws_ready.is_set()
     assert node._send.await_args.args[0] == "register"
+
+
+@pytest.mark.asyncio
+async def test_register_stays_first_frame_while_inventory_yields(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from hololab.node.config import NodeConfig
+    from hololab.protocol.envelope import decode, encode
+    from hololab.protocol.messages import GpuInfo, Heartbeat, RegisterOk
+
+    node = NodeRuntime(NodeConfig(workspace_root=tmp_path / "workspace", node_id="node"))
+    node._ws = SimpleNamespace(send=AsyncMock(), recv=AsyncMock(
+        return_value=encode("register_ok", RegisterOk(node_id="node", session_id="session", protocol_v=1)),
+    ))
+    monkeypatch.setattr(runtime_mod, "_probe_gpu", GpuInfo)
+    node._pack_inventory = lambda: []
+    task = asyncio.create_task(node._handshake())
+    await asyncio.sleep(0)
+    await node._safe_send("heartbeat", Heartbeat())
+    await task
+    await node._send("heartbeat", Heartbeat())
+    assert [decode(call.args[0])[0].kind for call in node._ws.send.await_args_list] == [
+        "register", "heartbeat",
+    ]

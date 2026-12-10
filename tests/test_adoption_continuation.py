@@ -133,7 +133,15 @@ def instance(tmp_path):
                 for p in packs
             ],
         )
-        app.state.registry.catalog_json = lambda: packs
+        from hololab.package_identity import package_key
+
+        def catalog_for_keys(*, keys=None):
+            return [
+                pack for pack in packs
+                if keys is None or package_key(pack["name"], pack["version"]) in keys
+            ]
+
+        app.state.registry.catalog_json = catalog_for_keys
         yield client, app, ws, packs
 
 

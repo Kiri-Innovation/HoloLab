@@ -23,6 +23,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 import aiosqlite
+from anyio import to_thread
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -2533,6 +2534,21 @@ def _output_handle_facts(
     return out
 
 
+def _output_handle_facts_by_slot(specs_by_slot, cache) -> dict[str, dict[str, Any]]:
+    return {
+        slot: _output_handle_facts(specs, cache)
+        for slot, specs in specs_by_slot.items()
+    }
+
+
+async def _preview_facts(specs_by_slot, cache) -> dict[str, dict[str, Any]]:
+    if not any(specs_by_slot.values()):
+        return {slot: {} for slot in specs_by_slot}
+    return await to_thread.run_sync(
+        _output_handle_facts_by_slot, specs_by_slot, cache, limiter=cache.preview_workers
+    )
+
+
 async def latest_runs_for_workflow(
     workflow_id: str,
     *,
@@ -2629,10 +2645,11 @@ async def latest_runs_for_workflow(
             for row in rows
         }
     with phase("workflow_handle_facts"):
-        return await asyncio.to_thread(_format_latest_runs, rows, specs_by_slot, cache)
+        facts_by_slot = await _preview_facts(specs_by_slot, cache)
+    return _format_latest_runs(rows, facts_by_slot)
 
 
-def _format_latest_runs(rows, specs_by_slot, cache):
+def _format_latest_runs(rows, facts_by_slot):
     out: dict[str, dict[str, Any]] = {}
     for (
         gnid,
@@ -2654,7 +2671,7 @@ def _format_latest_runs(rows, specs_by_slot, cache):
             "algorithm_name": alg_name,
             "algorithm_version": alg_version,
             "job_created_ts": job_created_ts,
-            "output_handles": _output_handle_facts(specs_by_slot[gnid], cache),
+            "output_handles": facts_by_slot[gnid],
         }
     return out
 
@@ -2724,9 +2741,11 @@ async def latest_runs_for_snapshot(
             snap_created_ts = r[0]
 
     out: dict[str, dict[str, Any]] = {}
-    for gnid, job_id, state, fail_reason, alg_name, alg_version, job_created_ts in rows:
-        specs = _output_handle_specs(
-            await book.list_by_job(job_id),
+    handles_by_job = await book.list_by_jobs([row[1] for row in rows])
+    specs_by_slot = {}
+    for gnid, job_id, _, _, alg_name, alg_version, _ in rows:
+        specs_by_slot[gnid] = _output_handle_specs(
+            handles_by_job.get(job_id, ()),
             alg_name,
             alg_version,
             gnid,
@@ -2734,6 +2753,8 @@ async def latest_runs_for_snapshot(
             graph=graph,
             packs_by_key=packs_by_key,
         )
+    facts_by_slot = await _preview_facts(specs_by_slot, cache)
+    for gnid, job_id, state, fail_reason, alg_name, alg_version, job_created_ts in rows:
         out[gnid] = {
             "job_id": job_id,
             "snapshot_id": snapshot_id,
@@ -2743,7 +2764,7 @@ async def latest_runs_for_snapshot(
             "algorithm_name": alg_name,
             "algorithm_version": alg_version,
             "job_created_ts": job_created_ts,
-            "output_handles": _output_handle_facts(specs, cache),
+            "output_handles": facts_by_slot[gnid],
         }
     return out
 
