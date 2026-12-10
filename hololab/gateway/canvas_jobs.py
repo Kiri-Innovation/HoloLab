@@ -3,6 +3,9 @@
 import asyncio
 import time
 from collections import defaultdict
+from functools import partial
+
+from anyio import to_thread
 
 from hololab.constants import is_constant
 from hololab.gateway.adoption_evidence import verified_adoptions
@@ -248,8 +251,17 @@ async def canvas_jobs(app, workflow_id, graph, *, accepted_adoptions=None, for_d
         if job:
             candidates.append((sid, job))
     adoptions = await verified_adoptions(app, workflow_id, graph, candidates, sources)
-    return select_canvas_jobs(
-        graph, candidates, sources, adoptions=adoptions, accepted_adoptions=accepted_adoptions
+    # Only immutable history and request-local projections enter the worker.
+    # Registration, adoption verification and snapshot commits stay on the loop.
+    return await to_thread.run_sync(
+        partial(
+            select_canvas_jobs,
+            graph,
+            candidates,
+            sources,
+            adoptions=adoptions,
+            accepted_adoptions=accepted_adoptions,
+        )
     )
 
 
