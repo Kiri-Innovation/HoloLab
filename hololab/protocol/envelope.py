@@ -61,6 +61,7 @@ _KIND_REGISTRY: dict[str, type[BaseModel]] = {
     "handle_locate_req": messages.HandleLocateReq,
     "handle_locate_resp": messages.HandleLocateResp,
     "job_update": messages.JobUpdate,
+    "run_timing_link": messages.RunTimingLink,
     "log_chunk": messages.LogChunk,
     "preview_ready": messages.PreviewReady,
     "node_online": messages.NodeOnline,

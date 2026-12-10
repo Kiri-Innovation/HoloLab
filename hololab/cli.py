@@ -454,9 +454,12 @@ async def _run_all_in_one_async(
 
     from hololab.gateway.app import create_app
 
+    from hololab.gateway.ws_guard import NodeReadPauseWebSocket
+
     gateway_app = create_app(workflow_config_path=node_config_path)
     config = uvicorn.Config(
         gateway_app,
+        ws=NodeReadPauseWebSocket,
         host=host,
         port=port,
         log_level="info",

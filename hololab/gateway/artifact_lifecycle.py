@@ -13,6 +13,7 @@ import json
 import posixpath
 import time
 from collections import defaultdict, deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from fastapi import HTTPException
@@ -250,6 +251,47 @@ class ArtifactIndex:
         result.extend(
             self.handles[h] for s, h in self.constant_refs if s == snapshot_id and h in self.handles
         )
+        return result
+
+    def snapshot_artifact_counts(self, snapshot_ids: Iterable[str]) -> dict[str, dict[str, int]]:
+        """Count logical artifacts across snapshots with one provenance index."""
+        roots_by_snapshot = defaultdict(set)
+        attributed = set()
+        for sid, job_id in self.refs:
+            if job_id in self.family:
+                root = self.family[job_id]
+                roots_by_snapshot[sid].add(root)
+                attributed.add(root)
+        for job in self.jobs.values():
+            root = self.family[job.job_id]
+            if job.snapshot_id and (job.state != "done" or root not in attributed):
+                roots_by_snapshot[job.snapshot_id].add(root)
+
+        constants_by_snapshot = defaultdict(list)
+        for sid, handle_id in self.constant_refs:
+            if handle_id in self.handles:
+                constants_by_snapshot[sid].append(self.handles[handle_id])
+
+        # All snapshots share this immutable survey. Resolve each handle in
+        # its job family once, including input-view filtering and tombstones.
+        canonical = {}
+        result = {}
+        for sid in snapshot_ids:
+            handles = constants_by_snapshot[sid] + [
+                h for root in roots_by_snapshot[sid] for h in self.outputs[root]
+            ]
+            unique = {}
+            for handle in handles:
+                if handle.handle_id not in canonical:
+                    rows = self.logical([handle])
+                    canonical[handle.handle_id] = rows[0] if rows else None
+                representative = canonical[handle.handle_id]
+                if representative is not None:
+                    unique[representative.handle_id] = representative
+            result[sid] = {
+                "total": len(unique),
+                "deleted": sum(h.deleted_ts is not None for h in unique.values()),
+            }
         return result
 
     def retained(
