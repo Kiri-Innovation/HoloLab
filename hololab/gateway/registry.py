@@ -1087,6 +1087,13 @@ class JobsStore:
         return json.loads(row[0]) if row else None
 
     async def create(self, job: Job) -> None:
+        async def write(conn):
+            await self._create_in_transaction(conn, job)
+
+        await self._db.write(write)
+
+    @staticmethod
+    async def _create_in_transaction(conn, job: Job) -> None:
         from hololab.gateway.jobs import Job, JobState  # local import to avoid cycle
 
         assert isinstance(job, Job)
@@ -1104,69 +1111,66 @@ class JobsStore:
             and job.graph_node_id is not None
         )
 
-        async def _write(conn: aiosqlite.Connection) -> None:
-            from hololab.gateway.artifact_lifecycle import (
-                validate_input_references,
-                validate_job_references,
-                validate_snapshot_writable,
-            )
+        from hololab.gateway.artifact_lifecycle import (
+            validate_input_references,
+            validate_job_references,
+            validate_snapshot_writable,
+        )
 
-            await validate_snapshot_writable(conn, job.snapshot_id)
-            await validate_input_references(conn, job.input_handles.values())
-            if job.reused_from_job_id or job.parent_job_id:
-                await validate_job_references(conn, [job.reused_from_job_id or job.parent_job_id])
+        await validate_snapshot_writable(conn, job.snapshot_id)
+        await validate_input_references(conn, job.input_handles.values())
+        if job.reused_from_job_id or job.parent_job_id:
+            await validate_job_references(conn, [job.reused_from_job_id or job.parent_job_id])
+        await conn.execute(
+            """
+            INSERT INTO jobs
+                (job_id, snapshot_id, workflow_id, node_id, graph_node_id,
+                 algorithm_name, algorithm_version, params_json, input_handles_json,
+                 state, progress_current, progress_total, fail_reason, fail_exit_code,
+                 fail_message, created_ts, updated_ts, reused_from_job_id,
+                 parent_job_id, shard_element_id, started_ts, expected_shards,
+                 shard_element_ids_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                job.job_id,
+                job.snapshot_id,
+                job.workflow_id,
+                job.node_id,
+                job.graph_node_id,
+                job.algorithm_name,
+                job.algorithm_version,
+                json.dumps(job.params),
+                json.dumps(job.input_handles),
+                job.state.value,
+                job.progress_current,
+                job.progress_total,
+                job.fail_reason.value if job.fail_reason else None,
+                job.fail_exit_code,
+                job.fail_message,
+                job.created_ts,
+                job.updated_ts,
+                job.reused_from_job_id,
+                job.parent_job_id,
+                job.shard_element_id,
+                job.started_ts,
+                job.expected_shards,
+                json.dumps(job.shard_element_ids) if job.shard_element_ids else None,
+            ),
+        )
+        await conn.execute(
+            "INSERT INTO job_events (job_id, kind, payload_json, ts) VALUES (?, ?, ?, ?)",
+            (job.job_id, "created", json.dumps({"state": job.state.value}), job.created_ts),
+        )
+        if also_attribute:
             await conn.execute(
                 """
-                INSERT INTO jobs
-                    (job_id, snapshot_id, workflow_id, node_id, graph_node_id,
-                     algorithm_name, algorithm_version, params_json, input_handles_json,
-                     state, progress_current, progress_total, fail_reason, fail_exit_code,
-                     fail_message, created_ts, updated_ts, reused_from_job_id,
-                     parent_job_id, shard_element_id, started_ts, expected_shards,
-                     shard_element_ids_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT OR IGNORE INTO snapshot_jobs
+                    (snapshot_id, job_id, graph_node_id)
+                VALUES (?, ?, ?)
                 """,
-                (
-                    job.job_id,
-                    job.snapshot_id,
-                    job.workflow_id,
-                    job.node_id,
-                    job.graph_node_id,
-                    job.algorithm_name,
-                    job.algorithm_version,
-                    json.dumps(job.params),
-                    json.dumps(job.input_handles),
-                    job.state.value,
-                    job.progress_current,
-                    job.progress_total,
-                    job.fail_reason.value if job.fail_reason else None,
-                    job.fail_exit_code,
-                    job.fail_message,
-                    job.created_ts,
-                    job.updated_ts,
-                    job.reused_from_job_id,
-                    job.parent_job_id,
-                    job.shard_element_id,
-                    job.started_ts,
-                    job.expected_shards,
-                    json.dumps(job.shard_element_ids) if job.shard_element_ids else None,
-                ),
+                (job.snapshot_id, job.job_id, job.graph_node_id),
             )
-            await conn.execute(
-                "INSERT INTO job_events (job_id, kind, payload_json, ts) VALUES (?, ?, ?, ?)",
-                (job.job_id, "created", json.dumps({"state": job.state.value}), job.created_ts),
-            )
-            if also_attribute:
-                await conn.execute(
-                    """
-                    INSERT OR IGNORE INTO snapshot_jobs
-                        (snapshot_id, job_id, graph_node_id)
-                    VALUES (?, ?, ?)
-                    """,
-                    (job.snapshot_id, job.job_id, job.graph_node_id),
-                )
-
-        await self._db.write(_write)
 
     async def create_many(self, jobs: list[Job]) -> None:
         """Insert N jobs + their ``created`` events under one SQLite transaction.
@@ -1290,6 +1294,25 @@ class JobsStore:
         await self._db.write(_write)
 
     async def update(self, job: Job, event_kind: str, event_payload_json: str) -> None:
+        async def write(conn):
+            await self._update_in_transaction(conn, job, event_kind, event_payload_json)
+
+        await self._db.write(write)
+
+        # After the commit lands, notify anyone awaiting this job's terminal
+        # transition. Non-terminal updates (progress ticks, RUNNING flip)
+        # are ignored — waiters only care about DONE / FAILED / CANCELLED
+        # / INTERRUPTED. Notifying pre-commit would let a subscriber's
+        # ``store.get(job_id)`` race the writer and see the pre-transition
+        # row; running it post-commit guarantees the terminal state is
+        # visible on the reader connection.
+        if job.state.value in self._TERMINAL_STATES:
+            self._notify_terminal(job)
+
+    @staticmethod
+    async def _update_in_transaction(
+        conn, job: Job, event_kind: str, event_payload_json: str
+    ) -> None:
         # V8 attribution: when a job transitions INTO done and has both
         # snapshot_id + graph_node_id, we also insert the snapshot_jobs
         # row here. The WS ``job_done`` handler also writes it (belt-and-
@@ -1304,67 +1327,78 @@ class JobsStore:
             and job.graph_node_id is not None
         )
 
-        async def _write(conn: aiosqlite.Connection) -> None:
-            if also_attribute:
-                from hololab.gateway.artifact_lifecycle import (
-                    validate_job_references,
-                    validate_snapshot_writable,
-                )
+        if also_attribute:
+            from hololab.gateway.artifact_lifecycle import (
+                validate_job_references,
+                validate_snapshot_writable,
+            )
 
-                await validate_snapshot_writable(conn, job.snapshot_id)
-                await validate_job_references(conn, [job.job_id])
+            await validate_snapshot_writable(conn, job.snapshot_id)
+            await validate_job_references(conn, [job.job_id])
+        await conn.execute(
+            """
+            UPDATE jobs SET
+                node_id=?,
+                state=?,
+                progress_current=?,
+                progress_total=?,
+                fail_reason=?,
+                fail_exit_code=?,
+                fail_message=?,
+                updated_ts=?,
+                started_ts=COALESCE(started_ts, ?)
+            WHERE job_id=?
+            """,
+            (
+                job.node_id,
+                job.state.value,
+                job.progress_current,
+                job.progress_total,
+                job.fail_reason.value if job.fail_reason else None,
+                job.fail_exit_code,
+                job.fail_message,
+                job.updated_ts,
+                job.started_ts,
+                job.job_id,
+            ),
+        )
+        await conn.execute(
+            "INSERT INTO job_events (job_id, kind, payload_json, ts) VALUES (?, ?, ?, ?)",
+            (job.job_id, event_kind, event_payload_json, job.updated_ts),
+        )
+        if also_attribute:
             await conn.execute(
                 """
-                UPDATE jobs SET
-                    node_id=?,
-                    state=?,
-                    progress_current=?,
-                    progress_total=?,
-                    fail_reason=?,
-                    fail_exit_code=?,
-                    fail_message=?,
-                    updated_ts=?,
-                    started_ts=COALESCE(started_ts, ?)
-                WHERE job_id=?
+                INSERT OR IGNORE INTO snapshot_jobs
+                    (snapshot_id, job_id, graph_node_id)
+                VALUES (?, ?, ?)
                 """,
-                (
-                    job.node_id,
-                    job.state.value,
-                    job.progress_current,
-                    job.progress_total,
-                    job.fail_reason.value if job.fail_reason else None,
-                    job.fail_exit_code,
-                    job.fail_message,
-                    job.updated_ts,
-                    job.started_ts,
-                    job.job_id,
-                ),
+                (job.snapshot_id, job.job_id, job.graph_node_id),
             )
-            await conn.execute(
-                "INSERT INTO job_events (job_id, kind, payload_json, ts) VALUES (?, ?, ?, ?)",
-                (job.job_id, event_kind, event_payload_json, job.updated_ts),
-            )
-            if also_attribute:
+
+    async def create_assigned(
+        self, job: Job, *, node_id: str, code_identity: dict | None, attribute: bool
+    ) -> Job:
+        """Commit creation, immutable evidence and assignment before the node can see it."""
+        from hololab.gateway.jobs import JobState, JobStateMachine, event_from_transition
+
+        async def write(conn):
+            await self._create_in_transaction(conn, job)
+            if code_identity is not None:
                 await conn.execute(
-                    """
-                    INSERT OR IGNORE INTO snapshot_jobs
-                        (snapshot_id, job_id, graph_node_id)
-                    VALUES (?, ?, ?)
-                    """,
-                    (job.snapshot_id, job.job_id, job.graph_node_id),
+                    "INSERT INTO job_code_identities VALUES (?, ?)",
+                    (job.job_id, json.dumps(code_identity, sort_keys=True)),
                 )
+            if attribute:
+                await SnapshotJobsStore.attribute_in_transaction(
+                    conn, job.snapshot_id, [(job.job_id, job.graph_node_id)]
+                )
+            assigned = JobStateMachine.transition(job, JobState.ASSIGNED, node_id=node_id)
+            kind, payload = event_from_transition(job, assigned)
+            await self._update_in_transaction(conn, assigned, kind, payload)
+            return assigned
 
-        await self._db.write(_write)
-
-        # After the commit lands, notify anyone awaiting this job's terminal
-        # transition. Non-terminal updates (progress ticks, RUNNING flip)
-        # are ignored — waiters only care about DONE / FAILED / CANCELLED
-        # / INTERRUPTED. Notifying pre-commit would let a subscriber's
-        # ``store.get(job_id)`` race the writer and see the pre-transition
-        # row; running it post-commit guarantees the terminal state is
-        # visible on the reader connection.
-        if job.state.value in self._TERMINAL_STATES:
-            self._notify_terminal(job)
+        return await self._db.write(write)
 
     async def record_event(
         self, job_id: str, kind: str, payload: dict[str, Any] | None = None

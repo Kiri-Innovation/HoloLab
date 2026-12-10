@@ -1456,18 +1456,11 @@ async def _dispatch_job(
         input_handles=input_handles,
         graph_node_id=gnode.id,
     )
-    await store.create(job)
-    await store.set_code_identity(job.job_id, gnode.code_identity)
-    # Attribute at creation, not at DONE (see the block comment on the
-    # ``snapshot_jobs`` parameter above). Skipped when the caller didn't
-    # pass a store — ad-hoc jobs typically don't belong to a snapshot.
-    if snapshot_jobs is not None:
-        await snapshot_jobs.attribute(snapshot_id, job.job_id, gnode.id)
+    assigned = await store.create_assigned(
+        job, node_id=session.node_id, code_identity=gnode.code_identity,
+        attribute=snapshot_jobs is not None,
+    )
     _push_update(hub, job)
-
-    assigned = JobStateMachine.transition(job, JobState.ASSIGNED, node_id=session.node_id)
-    kind, payload = event_from_transition(job, assigned)
-    await store.update(assigned, kind, payload)
     _push_update(hub, assigned)
 
     assign_msg = JobAssign(
