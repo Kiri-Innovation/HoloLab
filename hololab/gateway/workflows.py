@@ -1132,10 +1132,14 @@ class WorkflowStore:
             row = await cur.fetchone()
         if row is None:
             return None
+        graph = (
+            await asyncio.to_thread(WorkflowGraph.model_validate_json, row[2])
+            if len(row[2]) >= 64 * 1024 else WorkflowGraph.model_validate_json(row[2])
+        )
         return SnapshotRow(
             snapshot_id=row[0],
             workflow_id=row[1],
-            graph=WorkflowGraph.model_validate_json(row[2]),
+            graph=graph,
             created_ts=row[3],
             parent_snapshot_id=row[4],
             favorite=bool(row[5]) if row[5] is not None else False,
@@ -1172,18 +1176,21 @@ class WorkflowStore:
             ) as cur,
         ):
             rows = await cur.fetchall()
-        return {
-            row[0]: SnapshotRow(
-                snapshot_id=row[0],
-                workflow_id=row[1],
-                graph=WorkflowGraph.model_validate_json(row[2]),
-                created_ts=row[3],
-                parent_snapshot_id=row[4],
-                favorite=bool(row[5]) if row[5] is not None else False,
-                note=row[6],
-            )
-            for row in rows
-        }
+        def decode():
+            return {
+                row[0]: SnapshotRow(
+                    snapshot_id=row[0],
+                    workflow_id=row[1],
+                    graph=WorkflowGraph.model_validate_json(row[2]),
+                    created_ts=row[3],
+                    parent_snapshot_id=row[4],
+                    favorite=bool(row[5]) if row[5] is not None else False,
+                    note=row[6],
+                )
+                for row in rows
+            }
+
+        return await asyncio.to_thread(decode)
 
     async def list_snapshots_for_workflow(self, workflow_id: str) -> list[SnapshotRow]:
         """Every snapshot ever taken for one workflow, newest first.

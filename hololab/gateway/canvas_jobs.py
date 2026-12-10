@@ -237,7 +237,7 @@ async def canvas_jobs(app, workflow_id, graph, *, accepted_adoptions=None, for_d
     # Legacy graphs can await their original job evidence. Keep those
     # lookups independent even though the initial hydration is batched.
     frozen = await asyncio.gather(
-        *(historical_execution(app, snapshots[sid]) for sid in source_ids)
+        *(historical_execution(app, snapshots[sid], for_selection=True) for sid in source_ids)
     )
     sources = {
         sid: (frozen_graph, jobs[sid]) for sid, frozen_graph in zip(source_ids, frozen, strict=True)

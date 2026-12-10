@@ -1447,7 +1447,7 @@ class NodeRuntime:
             key = installed_key(self._packs, request.algorithm_name, request.algorithm_version)
             pack = self._packs[key]
             config = self._config
-            manifest, manifest_hash = load_manifest(pack.manifest_path)
+            manifest, manifest_hash = await asyncio.to_thread(load_manifest, pack.manifest_path)
             manifest_ready = time.monotonic()
             if manifest_hash != pack.manifest_hash:
                 raise ValueError("package inventory changed; retry environment check")
@@ -1510,7 +1510,9 @@ class NodeRuntime:
             from hololab.manifest import load_manifest
             from hololab.node.capabilities import enforce
 
-            manifest, checked_manifest_hash = load_manifest(pack.manifest_path)
+            manifest, checked_manifest_hash = await asyncio.to_thread(
+                load_manifest, pack.manifest_path
+            )
             environment = await self._environment_report(manifest)
             if not request.refresh_cold:
                 enforce(environment)
@@ -1518,8 +1520,9 @@ class NodeRuntime:
             # witness.  It still stats every included entry and validates all
             # controls before an identity is accepted (option b), while a
             # changed witness forces a full capture below.
+            package_root = await asyncio.to_thread(lambda: pack.package_root)
             identity_key = json.dumps(
-                {"pack_root": str(pack.package_root), "manifest_sha256": checked_manifest_hash},
+                {"pack_root": str(package_root), "manifest_sha256": checked_manifest_hash},
                 sort_keys=True,
             )
             prior = await asyncio.to_thread(self._persistent_cache.get_any, "code_identity", identity_key)
@@ -1566,7 +1569,7 @@ class NodeRuntime:
             try:
                 from hololab.manifest import load_manifest
 
-                manifest, _ = load_manifest(pack.manifest_path)
+                manifest, _ = await asyncio.to_thread(load_manifest, pack.manifest_path)
                 await self._environment_report(manifest)
                 from hololab.content_scope import Baselines, capture, verification_fingerprint
 
@@ -1576,9 +1579,10 @@ class NodeRuntime:
                 witness = await asyncio.to_thread(
                     verification_fingerprint, pack.manifest_path, record
                 )
+                package_root = await asyncio.to_thread(lambda: pack.package_root)
                 key = json.dumps(
                     {
-                        "pack_root": str(pack.package_root),
+                        "pack_root": str(package_root),
                         "manifest_sha256": record["controls"]["manifest_sha256"],
                     },
                     sort_keys=True,

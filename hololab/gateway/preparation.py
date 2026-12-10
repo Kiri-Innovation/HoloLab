@@ -714,27 +714,25 @@ async def submitted_execution(
     return prepared
 
 
-async def historical_execution(app, snapshot) -> WorkflowGraph:
-    """Old records use recorded jobs, never today's parameter defaults."""
-    # Older snapshots froze the entire catalog. Copy only the packs used by
-    # this graph, just as resolve_recipe does for newly prepared executions.
+async def historical_execution(app, snapshot, *, for_selection=False) -> WorkflowGraph:
+    """Project frozen evidence. Selection callers only inspect their private read."""
     source = snapshot.graph
-    graph = source.model_copy(update={"execution": None}).model_copy(deep=True)
     if source.execution:
+        # Older snapshots included packs unused by the frozen recipe.
         used = {package_key(n.algorithm_name, n.algorithm_version) for n in source.nodes}
-        graph.execution = copy.deepcopy(
-            {
-                **source.execution,
-                "packs": [
-                    p
-                    for p in source.execution.get("packs", [])
-                    if package_key(p["name"], p["version"]) in used
-                ],
-            }
-        )
-    if graph.execution:
-        graph.execution.pop("draft_updated_ts", None)
-        return graph
+        evidence = {
+            **source.execution,
+            "packs": [
+                pack for pack in source.execution.get("packs", [])
+                if package_key(pack["name"], pack["version"]) in used
+            ],
+        }
+        evidence.pop("draft_updated_ts", None)
+        graph = source.model_copy(update={"execution": evidence})
+        # Dispatch and rerun can modify their frozen execution copy. Selection
+        # can reuse the graph and nested evidence just hydrated for that read.
+        return graph if for_selection else graph.model_copy(deep=True)
+    graph = source.model_copy(update={"execution": None}).model_copy(deep=True)
     recorded = {}
     for node in graph.nodes:
         jid = await app.state.snapshot_jobs.get_job_at(snapshot.snapshot_id, node.id)
@@ -835,7 +833,7 @@ async def analyze_execution(
     )
     sid = await app.state.snapshot_jobs.get_latest_snapshot_for_workflow(workflow_id)
     snapshot = await app.state.workflows.get_snapshot(sid, for_display=True) if sid else None
-    baseline = await historical_execution(app, snapshot) if snapshot else None
+    baseline = await historical_execution(app, snapshot, for_selection=True) if snapshot else None
     from hololab.gateway.canvas_jobs import canvas_jobs
 
     jobs = await canvas_jobs(app, workflow_id, prepared, for_display=True)

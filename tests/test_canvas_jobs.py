@@ -21,7 +21,12 @@ async def test_historical_execution_copies_only_used_frozen_packs():
         ],
     )
     before = source.model_dump()
-    result = await historical_execution(None, SimpleNamespace(graph=source))
+    snapshot = SimpleNamespace(graph=source)
+    result = await historical_execution(None, snapshot)
+    projection = await historical_execution(None, snapshot, for_selection=True)
+    assert projection.model_dump() == result.model_dump()
+    assert projection.nodes is source.nodes
+    assert "draft_updated_ts" in source.execution
     assert [p["name"] for p in result.execution["packs"]] == ["test"]
     assert "draft_updated_ts" not in result.execution
     result.execution["packs"][0]["params"]["value"] = 9
