@@ -187,7 +187,7 @@ class WorkflowFiles:
                 return {"loaded": 0, "duplicates": []}
             for path in sorted(paths):
                 try:
-                    document = read_document(path)
+                    document = await asyncio.to_thread(read_document, path)
                     if document.id in found:
                         duplicates.add(document.id)
                         log.warning(
@@ -233,19 +233,31 @@ class WorkflowFiles:
                         task.cancel()
                     if self.on_missing:
                         await self.on_missing(wid, self.revisions[wid])
+            async with self.store._db.read() as conn:
+                registered = {
+                    wid: (path, mtime, cached is not None)
+                    for wid, path, mtime, cached in await conn.execute_fetchall(
+                        """SELECT f.id, f.path, f.mtime_seen, w.workflow_id
+                           FROM workflow_files f LEFT JOIN workflows w ON w.workflow_id = f.id"""
+                    )
+                }
             loaded = 0
             for wid, (document, path) in found.items():
                 if wid not in duplicates:
                     try:
-                        await self.register(document, path)
-                        await self.resolve(wid)
                         old = self.documents.get(wid)
-                        disk = serialize(document)
-                        if (
+                        disk = await asyncio.to_thread(serialize, document)
+                        unchanged = (
                             self.disk_bytes.get(wid) == disk
                             and old is not None
                             and wid not in self.missing_ids
-                        ):
+                        )
+                        if unchanged and registered.get(wid) == (str(path), path.stat().st_mtime, True):
+                            loaded += 1
+                            continue
+                        await self.register(document, path)
+                        await self.resolve(wid)
+                        if unchanged:
                             loaded += 1
                             continue
                         task = self._save_tasks.pop(wid, None)
@@ -255,7 +267,7 @@ class WorkflowFiles:
                         # not echo our own atomic write: it already updated
                         # this cache before scheduling the write.
                         if old is not None and (
-                            serialize(old) != serialize(document) or wid in self.missing_ids
+                            await asyncio.to_thread(serialize, old) != disk or wid in self.missing_ids
                         ):
                             self.revisions[wid] = self.revisions.get(wid, 0) + 1
                             if self.on_changed:

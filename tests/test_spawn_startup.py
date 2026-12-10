@@ -34,3 +34,25 @@ async def test_spawn_validation_rechecks_fingerprint_without_reprobing_environme
     # The second call reaches CapabilityChecker (so it validates the cached
     # fingerprint) but does not launch a fresh environment probe when unchanged.
     assert fresh_flags == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_empty_environment_contract_avoids_durable_cache(tmp_path):
+    from types import SimpleNamespace
+
+    from hololab.manifest.requirements import Requirements
+
+    node = NodeRuntime(NodeConfig(workspace_root=tmp_path / "workspace", envs={"kiri": "/opt/kiri"}))
+    manifest = SimpleNamespace(
+        name="sleep-test", version="1.0", runtime=SimpleNamespace(mode="conda", env="kiri"),
+        requires=Requirements(),
+    )
+
+    def fail(*_args):
+        pytest.fail("Empty contract must not read or write the durable environment cache")
+
+    node._persistent_cache = SimpleNamespace(get=fail, put=fail)
+    report = await node._environment_report(manifest, fresh=True)
+    assert report["status"] == "satisfied"
+    assert report["issues"] == []
+    assert report["prefix"] == "/opt/kiri"

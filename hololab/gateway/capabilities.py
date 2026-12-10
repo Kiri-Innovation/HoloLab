@@ -1,13 +1,18 @@
 """Read-only workflow capability checks, also used by authoritative preparation."""
 
 import asyncio
+import time
 import uuid
 
 from fastapi import HTTPException
 
+from hololab.logging import get_logger
 from hololab.node.capabilities import BOUNDARY, enforce
 from hololab.package_identity import offered_identity, package_key
 from hololab.protocol.messages import CapabilityReq, EnvironmentEvidenceEntry
+
+
+log = get_logger("gateway.capabilities")
 
 
 async def check_workflow(app, graph, *, required=None, fresh=False, strict=False):
@@ -78,16 +83,26 @@ async def check_workflow(app, graph, *, required=None, fresh=False, strict=False
                     fresh=fresh,
                     check_batch_id=check_batch_id,
                 )
+                queued = time.monotonic()
                 async with limit:
-                    reply = await _await_node_reply(
-                        app,
-                        session,
-                        "capability_req",
-                        request,
-                        request.req_id,
-                        pending_key="pending_capabilities",
-                        timeout_s=90,
-                    )
+                    sent = time.monotonic()
+                    try:
+                        reply = await _await_node_reply(
+                            app,
+                            session,
+                            "capability_req",
+                            request,
+                            request.req_id,
+                            pending_key="pending_capabilities",
+                            timeout_s=90,
+                        )
+                    finally:
+                        elapsed = time.monotonic() - sent
+                        if elapsed >= 0.5:
+                            log.info(
+                                "capability reply wait", req_id=request.req_id, graph_node_id=node.id,
+                                semaphore_s=round(sent - queued, 4), rpc_s=round(elapsed, 4),
+                            )
                 if reply.get("error") or not reply.get("report"):
                     raise ValueError(reply.get("error") or "节点未返回环境检查结果")
                 if app.state.registry.get_session(session.node_id) is not session:

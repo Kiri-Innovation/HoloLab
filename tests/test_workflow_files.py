@@ -529,3 +529,21 @@ def test_explicit_missing_root_create(tmp_path):
         response = client.post("/api/workflow-files", json={"parent_dir": str(root), "name": "custom"})
         assert response.status_code == 200, response.text
         assert Path(response.json()["path"]) == root / "custom.workflow"
+
+
+@pytest.mark.asyncio
+async def test_unchanged_scan_does_not_rewrite_workflow_registry(tmp_path, monkeypatch):
+    db = await open_database(tmp_path / "db.sqlite")
+    try:
+        files = WorkflowFiles(WorkflowStore(db), tmp_path)
+        path = tmp_path / "test.workflow"
+        write_document(path, WorkflowDocument(id="test", name="test", graph=WorkflowGraph()))
+        assert (await files.scan())["loaded"] == 1
+
+        async def fail(*_args):
+            pytest.fail("An unchanged file must not write the workflow registry")
+
+        monkeypatch.setattr(db, "write", fail)
+        assert (await files.scan([path]))["loaded"] == 1
+    finally:
+        await db.close()

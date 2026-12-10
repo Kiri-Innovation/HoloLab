@@ -1319,6 +1319,16 @@ class NodeRuntime:
         config = config_snapshot if config_snapshot is not None else self._config
         env_cache = env_cache_snapshot if env_cache_snapshot is not None else self._env_cache
         prefix = config.envs.get(manifest.runtime.env)
+        contract = getattr(manifest, "requires", None)
+        if contract is not None and getattr(contract, "is_empty", lambda: False)():
+            # An explicit empty contract has no environment probe or durable
+            # state to validate. The checker returns the same evidence for
+            # fresh and cached calls without accessing the filesystem.
+            report = self._capability_checker.check(manifest, config.envs, config.conda_bin)
+            report["prefix"] = (
+                str(prefix) if manifest.runtime.mode != "host" and prefix is not None else None
+            )
+            return report
 
         def cache_value(value):
             if value is None:
@@ -1380,11 +1390,16 @@ class NodeRuntime:
         ):
             return json.loads(json.dumps(cached[1]))
         if not fresh and not validate_cached:
-            persisted = self._persistent_cache.get(
-                "environment_report", durable_key, durable_fingerprint
+            persisted = await asyncio.to_thread(
+                self._persistent_cache.get, "environment_report", durable_key, durable_fingerprint
             )
+            if config_snapshot is None and self._config is not config:
+                return await self._environment_report(
+                    manifest, fresh=fresh, check_batch_id=check_batch_id, validate_cached=validate_cached
+                )
             if isinstance(persisted, dict):
-                self._environment_report_cache[cache_key] = (now, persisted)
+                if self._config is config:
+                    self._environment_report_cache[cache_key] = (now, persisted)
                 return json.loads(json.dumps(persisted))
         report = await asyncio.to_thread(
             self._capability_checker.check,
@@ -1417,23 +1432,29 @@ class NodeRuntime:
             time.monotonic(),
             json.loads(json.dumps(report)),
         )
-        self._persistent_cache.put("environment_report", durable_key, durable_fingerprint, report)
+        await asyncio.to_thread(
+            self._persistent_cache.put, "environment_report", durable_key, durable_fingerprint, report
+        )
         return report
 
     async def _capability_reply(self, request) -> None:
         from hololab.manifest import load_manifest
         from hololab.protocol.messages import CapabilityResp
 
+        started = time.monotonic()
+        manifest_ready = report_ready = None
         try:
             key = installed_key(self._packs, request.algorithm_name, request.algorithm_version)
             pack = self._packs[key]
             config = self._config
             manifest, manifest_hash = load_manifest(pack.manifest_path)
+            manifest_ready = time.monotonic()
             if manifest_hash != pack.manifest_hash:
                 raise ValueError("package inventory changed; retry environment check")
             report = await self._environment_report(
                 manifest, fresh=request.fresh, check_batch_id=request.check_batch_id
             )
+            report_ready = time.monotonic()
             if self._packs.get(key) is not pack or self._config is not config:
                 raise ValueError("package inventory or environment changed during check")
             evidence, materially_changed = self._finalize_environment_evidence(
@@ -1468,6 +1489,15 @@ class NodeRuntime:
         except Exception as exc:
             response = CapabilityResp(req_id=request.req_id, error=str(exc))
         await self._safe_send("capability_resp", response)
+        sent = time.monotonic()
+        if sent - started >= 0.5:
+            log.info(
+                "capability request profile", req_id=request.req_id,
+                manifest_s=round(manifest_ready - started, 4) if manifest_ready else None,
+                report_s=round(report_ready - manifest_ready, 4) if report_ready else None,
+                send_and_publish_s=round(sent - report_ready, 4) if report_ready else None,
+                total_s=round(sent - started, 4),
+            )
 
     async def _code_identity_reply(self, request) -> None:
         from hololab.content_scope import Baselines, capture
@@ -1492,7 +1522,7 @@ class NodeRuntime:
                 {"pack_root": str(pack.package_root), "manifest_sha256": checked_manifest_hash},
                 sort_keys=True,
             )
-            prior = self._persistent_cache.get_any("code_identity", identity_key)
+            prior = await asyncio.to_thread(self._persistent_cache.get_any, "code_identity", identity_key)
             record = None
             if isinstance(prior, dict) and not request.refresh_cold:
                 try:
@@ -1501,7 +1531,9 @@ class NodeRuntime:
                     witness = await asyncio.to_thread(
                         verification_fingerprint, pack.manifest_path, prior
                     )
-                    record = self._persistent_cache.get("code_identity", identity_key, witness)
+                    record = await asyncio.to_thread(
+                        self._persistent_cache.get, "code_identity", identity_key, witness
+                    )
                 except Exception:
                     record = None
             if record is None:
@@ -1516,7 +1548,9 @@ class NodeRuntime:
                 witness = await asyncio.to_thread(
                     verification_fingerprint, pack.manifest_path, record
                 )
-                self._persistent_cache.put("code_identity", identity_key, witness, record)
+                await asyncio.to_thread(
+                    self._persistent_cache.put, "code_identity", identity_key, witness, record
+                )
             if record["controls"]["manifest_sha256"] != checked_manifest_hash:
                 raise ValueError("环境检查期间 manifest 已变化, 请重新提交")
             record["environment"] = environment  # Evidence only, never included in sha256.
@@ -1549,7 +1583,7 @@ class NodeRuntime:
                     },
                     sort_keys=True,
                 )
-                self._persistent_cache.put("code_identity", key, witness, record)
+                await asyncio.to_thread(self._persistent_cache.put, "code_identity", key, witness, record)
             except Exception:
                 log.debug("persistent cache revalidation skipped", pack=str(pack.manifest_path))
 

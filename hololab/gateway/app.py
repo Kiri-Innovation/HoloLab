@@ -342,6 +342,12 @@ def create_app(
 
         if enabled():
             app.state.latency_task = asyncio.create_task(monitor_loop(), name="latency-monitor")
+        elif os.environ.get("HOLOLAB_LOOP_SAMPLES") == "1":
+            async def sample_loop():
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(monitor_loop(), timeout=900)
+
+            app.state.latency_task = asyncio.create_task(sample_loop(), name="latency-monitor")
 
         app.state.db = db
         try:
