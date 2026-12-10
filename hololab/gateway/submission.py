@@ -12,6 +12,12 @@ from contextvars import ContextVar
 
 from starlette.responses import JSONResponse, Response
 
+from hololab.gateway.run_timing import browser_timing_id, valid_uuid
+from hololab.logging import get_logger
+from hololab.persistence.diagnostics import current
+
+log = get_logger("gateway.submission")
+
 preparation_token: ContextVar[str | None] = ContextVar("preparation_token", default=None)
 
 
@@ -26,6 +32,37 @@ def install_submission_guard(app):
         # idempotency keys (and requests without a key). Base selection happens
         # inside this lock, so competing first submissions cannot both see None.
         parts = request.url.path.split("/")
+        kind = (
+            "prepare" if len(parts) == 5 and parts[4] == "prepare"
+            else "dispatch" if len(parts) == 6 and parts[4] == "dispatch"
+            else None
+        )
+        timing_id = (
+            browser_timing_id(app, request)
+            if request.method == "POST" and parts[1:3] == ["api", "workflows"] and kind
+            else None
+        )
+        if timing_id is None:
+            return await serialize(request, call_next, parts)
+
+        metrics = {}
+        token = current.set(metrics)
+        started = time.monotonic()
+        try:
+            return await serialize(request, call_next, parts, metrics)
+        finally:
+            current.reset(token)
+            request_id = request.headers.get("X-Request-ID")
+            log.info(
+                "run HTTP wait profile",
+                kind=kind, timing_id=timing_id,
+                request_id=request_id if valid_uuid(request_id) else None,
+                total_ms=round((time.monotonic() - started) * 1000, 1),
+                **{key: round(value, 1) for key, value in metrics.items()
+                   if isinstance(value, (int, float))},
+            )
+
+    async def serialize(request, call_next, parts, metrics=None):
         applies = request.method == "POST" and (
             request.url.path.endswith("/run")
             or "/dispatch/" in request.url.path
@@ -34,7 +71,10 @@ def install_submission_guard(app):
         binding_edit = request.method == "PATCH" and request.url.path.endswith("/device-bindings")
         adoption = request.method == "POST" and request.url.path.endswith("/adopt-run")
         if (applies or binding_edit or adoption) and len(parts) > 3 and parts[2] == "workflows":
+            queued_at = time.monotonic() if metrics is not None else 0
             async with workflow_locks.setdefault(parts[3], asyncio.Lock()):
+                if metrics is not None:
+                    metrics["submission_lock_ms"] = (time.monotonic() - queued_at) * 1000
                 return await guard(request, call_next)
         return await guard(request, call_next)
 

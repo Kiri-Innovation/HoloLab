@@ -10,10 +10,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from hololab.manifest.schema import ParamSpec, ParamType
-from hololab.package_identity import canonical_name, same_package
+from hololab.package_identity import canonical_name, package_key, same_package
 
 
 def strict_value_equal(left: Any, right: Any) -> bool:
@@ -33,24 +35,58 @@ def strict_value_equal(left: Any, right: Any) -> bool:
     return left == right
 
 
+_catalogs: ContextVar[dict | None] = ContextVar("comparison_catalogs", default=None)
+
+
+@contextmanager
+def parameter_comparison_batch():
+    """Reuse catalog evidence only within a synchronous graph comparison."""
+    token = _catalogs.set({})
+    try:
+        yield
+    finally:
+        _catalogs.reset(token)
+
+
+def _choose_declaration(matches):
+    if not matches:
+        return False, None
+    first = matches[0]
+    return True, first if all(strict_value_equal(first, pack) for pack in matches) else None
+
+
+def _catalog_declaration(graph, node):
+    packs = (graph.execution or {}).get("packs") or []
+    cache = _catalogs.get()
+    key = package_key(node.algorithm_name, node.algorithm_version)
+    if cache is None:
+        return _choose_declaration([
+            pack for pack in packs if isinstance(pack, dict)
+            and package_key(pack.get("name"), pack.get("version")) == key
+        ])
+    if id(graph) not in cache:
+        by_package = {}
+        for pack in packs:
+            if isinstance(pack, dict):
+                pack_key = package_key(pack.get("name"), pack.get("version"))
+                if all(value is None or isinstance(value, str) for value in pack_key):
+                    by_package.setdefault(pack_key, []).append(pack)
+        # Retain the graph for the scope so an object ID cannot be reused.
+        cache[id(graph)] = graph, by_package, {}
+    _, by_package, resolved = cache[id(graph)]
+    if key not in resolved:
+        resolved[key] = _choose_declaration(by_package.get(key, []))
+    return resolved[key]
+
+
 def _declaration(graph, node) -> dict | None:
     execution = graph.execution or {}
     # historical_execution marks catalog backfills as legacy. They are not
     # evidence of the declaration under which the old job actually ran.
     if not execution.get("legacy"):
-        matches = [
-            pack
-            for pack in (execution.get("packs") or [])
-            if isinstance(pack, dict)
-            and same_package(
-                pack.get("name"),
-                pack.get("version"),
-                node.algorithm_name,
-                node.algorithm_version,
-            )
-        ]
-        if matches:
-            return matches[0] if all(strict_value_equal(matches[0], p) for p in matches) else None
+        present, declaration = _catalog_declaration(graph, node)
+        if present:
+            return declaration  # Conflicting catalog evidence precludes fallback.
 
     evidence = node.interface_snapshot or {}
     raw = evidence.get("declaration_json")

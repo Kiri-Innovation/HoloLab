@@ -408,7 +408,7 @@ async def verified_submissions(app, rows):
 
 
 def browser_timing_id(app, request):
-    if not app.state.run_timing_enabled:
+    if not getattr(app.state, "run_timing_enabled", False):
         return None
     value = request.headers.get("x-hololab-timing-id")
     return value if valid_uuid(value) and same_origin(request) else None

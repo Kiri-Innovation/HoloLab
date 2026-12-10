@@ -245,17 +245,25 @@ async def test_sql_history_query_has_no_window_and_keeps_running(tmp_path, monke
 
     g = graph()
     g.execution = {"version": 1, "revision": "test", "environment_params": {}, "issues": []}
-    workflows = SimpleNamespace(get_snapshot=AsyncMock(return_value=SimpleNamespace(graph=g)))
+    workflows = SimpleNamespace(
+        get_snapshot=AsyncMock(return_value=SimpleNamespace(graph=g)),
+        get_snapshots_for_selection=AsyncMock(
+            side_effect=lambda ids: {sid: SimpleNamespace(graph=g) for sid in ids}
+        )
+    )
     store = SimpleNamespace(
-        list_by_snapshot=AsyncMock(
-            side_effect=lambda sid: [job("a" if sid == "0" else "b", suffix=sid)]
+        list_by_snapshot=AsyncMock(return_value=[job("b", suffix="11")]),
+        list_by_snapshots=AsyncMock(
+            side_effect=lambda ids: {
+                sid: [job("a" if sid == "0" else "b", suffix=sid)] for sid in ids
+            }
         )
     )
     app = SimpleNamespace(state=SimpleNamespace(db=DB(), workflows=workflows, jobs_store=store))
     result = await canvas_jobs(app, "w", g)
     assert {j["job_id"] for j in result} == {"a0", "b11"}
     assert all(j["state"] == "running" for j in result)
-    assert workflows.get_snapshot.await_count == 2
+    assert set(workflows.get_snapshots_for_selection.call_args.args[0]) == {"0", "11"}
 
     from hololab.gateway.preparation import analyze_execution
 

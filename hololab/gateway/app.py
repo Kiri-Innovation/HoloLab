@@ -2276,6 +2276,8 @@ def _mount_routes(app: FastAPI) -> None:
         row = await app.state.workflows.get_draft(workflow_id)
         if row is None:
             raise HTTPException(status_code=404, detail="workflow not found")
+        draft_ready = time.monotonic()
+        timing_id = browser_timing_id(app, request)
         graph = WorkflowGraph.model_validate(body["graph"]) if "graph" in body else row.graph
         required = (
             {body["node_id"]}
@@ -2289,10 +2291,11 @@ def _mount_routes(app: FastAPI) -> None:
                 required=required,
                 strict=bool(body.get("node_id")),
                 workflow_id=workflow_id,
-                timing_id=browser_timing_id(app, request),
+                timing_id=timing_id,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        prepared_at = time.monotonic()
         from hololab.gateway.capabilities import environment_errors
 
         errors = environment_errors(prepared.execution["environment_checks"])
@@ -2302,6 +2305,8 @@ def _mount_routes(app: FastAPI) -> None:
             if not issue.get("node_id") or issue["node_id"] in required
         )
         token = str(uuid.uuid4())
+        prepared_json = prepared.model_dump_json()
+        queued_at = time.monotonic()
 
         async def write(conn):
             await conn.execute(
@@ -2310,23 +2315,43 @@ def _mount_routes(app: FastAPI) -> None:
                     token,
                     workflow_id,
                     prepared.execution["revision"],
-                    prepared.model_dump_json(),
+                    prepared_json,
                     time.time(),
                 ),
             )
 
         await app.state.db.write(write)
-        response.headers["Server-Timing"] = f"gateway;dur={(time.monotonic() - started) * 1000:.1f}"
-        return {
+        committed_at = time.monotonic()
+        compact = bool(body.get("node_id")) and (
+            request.headers.get("X-HoloLab-Preparation-Response") == "dispatch"
+        )
+        result = {
             "token": token,
             "run_blockers": errors,
             "environment_checks": prepared.execution["environment_checks"],
             "revision": prepared.execution["revision"],
-            "graph": prepared.model_dump(),
-            "environment_params": prepared.execution["environment_params"],
-            "sources": prepared.execution["sources"],
-            "issues": prepared.execution["issues"],
         }
+        if not compact:
+            result.update(
+                graph=prepared.model_dump(),
+                environment_params=prepared.execution["environment_params"],
+                sources=prepared.execution["sources"],
+                issues=prepared.execution["issues"],
+            )
+        finished = time.monotonic()
+        response.headers["Server-Timing"] = f"gateway;dur={(finished - started) * 1000:.1f}"
+        if timing_id:
+            log.info(
+                "preparation HTTP profile",
+                timing_id=timing_id, workflow_id=workflow_id, compact=compact,
+                draft_s=round(draft_ready - started, 4),
+                prepare_execution_s=round(prepared_at - draft_ready, 4),
+                serialize_s=round(queued_at - prepared_at, 4),
+                persist_s=round(committed_at - queued_at, 4),
+                response_projection_s=round(finished - committed_at, 4),
+                total_s=round(finished - started, 4),
+            )
+        return result
 
     @app.get("/api/workflows/{workflow_id}/viewer-view", tags=["workflows"])
     async def get_workflow_viewer_view(workflow_id: str) -> dict[str, Any]:

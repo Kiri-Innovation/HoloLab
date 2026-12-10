@@ -1723,27 +1723,25 @@ async def _dispatch_graph_node(
     changed = changed_nodes(comparison, frozen_base) if frozen_base else set()
     graph = prepared
     finish_decision_step("recipe_comparison")
-    existing_id = (
-        await snapshot_jobs.get_job_at(base_snapshot_id, graph_node_id)
+    existing_id, existing_state, retryable = (
+        await snapshot_jobs.dispatch_slot(base_snapshot_id, graph_node_id)
         if base_snapshot_id
-        else None
+        else (None, None, True)
     )
-    existing = await jobs_store.get(existing_id) if existing_id else None
-    if existing and existing.state in (
+    if existing_state in (
         JobState.PENDING,
         JobState.ASSIGNED,
         JobState.RUNNING,
         JobState.ORPHANED,
     ):
-        raise DispatchError(f"node {graph_node_id!r} already has an active job {existing.job_id}")
-    retryable = existing is None or (
-        existing.state in (JobState.FAILED, JobState.CANCELLED)
-        and not await app.state.handles.list_by_job(existing.job_id)
-    )
+        raise DispatchError(f"node {graph_node_id!r} already has an active job {existing_id}")
     finish_decision_step("target_slot")
-    # Protect every recorded attempt and its dependency facts, including failed
-    # attempts. This predicate needs no job payloads or output handles.
-    protected = await jobs_store.protected_graph_nodes(base_snapshot_id) if baseline else set()
+    # A non-retryable slot already forces a fork. Protected membership cannot
+    # change that decision or the fork's inherited-result selection.
+    protected = (
+        await jobs_store.protected_graph_nodes(base_snapshot_id)
+        if baseline and retryable else set()
+    )
     finish_decision_step("protected_membership")
     if frozen_base:
         changed |= downstream_closures(frozen_base, changed) | downstream_closures(
@@ -1764,7 +1762,7 @@ async def _dispatch_graph_node(
             fork_reason = {
                 "kind": "target_slot_not_retryable",
                 "graph_node_id": graph_node_id,
-                "state": existing.state.value if existing else None,
+                "state": existing_state.value if existing_state else None,
             }
         elif changed & protected:
             fork_reason = {
@@ -1841,7 +1839,7 @@ async def _dispatch_graph_node(
     # identity evidence in this preparation (for example a legacy/unverified
     # node).  It must not turn unrelated protected nodes into a fork.  A real
     # newly captured identity remains a strict comparison against the record.
-    if existing and retryable and frozen_base:
+    if existing_id and retryable and frozen_base:
         old_node = next(n for n in frozen_base.nodes if n.id == graph_node_id)
         new_node = next(n for n in prepared.nodes if n.id == graph_node_id)
         if new_node.code_identity is not None and _code_declaration(

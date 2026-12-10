@@ -51,6 +51,9 @@ _ENVIRONMENT_REPORT_METADATA = frozenset(
 )
 
 
+_JSON_VALUE = TypeAdapter(Any)
+
+
 def digest(value: Any) -> str:
     """Hash the JSON wire representation, not Python model instances.
 
@@ -59,7 +62,7 @@ def digest(value: Any) -> str:
     JSON-mode dump converts those values recursively and makes the revision
     stable across the API, persistence, and wire boundaries.
     """
-    json_value = TypeAdapter(Any).dump_python(value, mode="json")
+    json_value = _JSON_VALUE.dump_python(value, mode="json")
     return hashlib.sha256(
         json.dumps(
             json_value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False

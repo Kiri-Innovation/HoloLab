@@ -149,3 +149,33 @@ it("gives up after four failed attempts and preserves its bounded queue", async 
   expect(fetch).toHaveBeenCalledTimes(5);
   expect(window.dispatchEvent.mock.calls.at(-1)?.[0].detail).toMatchObject({ status: 503, attempt: 4, lost: 1 });
 });
+
+it("keeps gateway timing when Chromium has no resource entry for the run", async () => {
+  const { operation, fetch } = await setup();
+  const { dispatchNode } = await import("./api");
+  vi.spyOn(performance, "getEntriesByName").mockReturnValue([]);
+  fetch.mockImplementation(async (url, init) => {
+    if (url.includes("/prepare?")) {
+      expect(new Headers(init.headers).get("X-HoloLab-Preparation-Response")).toBe("dispatch");
+      return new Response(JSON.stringify({ token: "prepare-token" }), {
+        headers: {"Server-Timing": "other;dur=50, gateway;dur=12.7"},
+      });
+    }
+    if (url.includes("/dispatch/")) return new Response(JSON.stringify({ job_id: "test-job" }), {
+      headers: {"Server-Timing": "gateway;dur=31.1"},
+    });
+    return new Response(null, { status: 204 });
+  });
+  try {
+    await dispatchNode("workflow", "node", { timing: operation });
+    await vi.advanceTimersByTimeAsync(1500);
+    const [, upload] = fetch.mock.calls.find(([url]) => url.endsWith("/run-timing"))!;
+    const attempt = JSON.parse(String(upload.body)).find((row: {event: string}) => row.event === "attempt");
+    expect(attempt).toMatchObject({ gateway_ms: 31.1, prepare_gateway_ms: 12.7 });
+    expect(attempt.queueing_ms).toBeUndefined();
+    expect(attempt.prepare_queueing_ms).toBeUndefined();
+    expect(fetch.mock.calls.filter(([url]) => url.includes("/dispatch/"))).toHaveLength(1);
+  } finally {
+    vi.restoreAllMocks();
+  }
+});

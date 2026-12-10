@@ -395,3 +395,22 @@ def test_incomplete_historical_metadata_fails_closed(manifest):
     old.nodes[0].code_identity = {"sha256": "old", "manifest": manifest}
     assert not equal(current, old)
     assert not parameters_equal(current, current.nodes[0], old, old.nodes[0], None, {})
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_batch_preserves_duplicate_catalog_evidence(conflicting):
+    from hololab.gateway.parameter_comparison import parameter_comparison_batch
+
+    current, old = pair()
+    duplicate = deepcopy(old.execution["packs"][0])
+    if conflicting:
+        duplicate["params"]["threshold"]["type"] = "int"
+    old.execution["packs"].append(duplicate)
+    assert equal(current, old) is not conflicting
+    with parameter_comparison_batch():
+        assert equal(current, old) is not conflicting
+        assert equal(current, old) is not conflicting
+    # A later operation must read the current evidence.
+    old.execution["packs"].pop()
+    with parameter_comparison_batch():
+        assert equal(current, old)

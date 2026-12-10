@@ -6,7 +6,7 @@ from collections import defaultdict
 
 from hololab.constants import is_constant
 from hololab.gateway.adoption_evidence import verified_adoptions
-from hololab.gateway.parameter_comparison import parameters_equal
+from hololab.gateway.parameter_comparison import parameter_comparison_batch, parameters_equal
 from hololab.gateway.preparation import (
     changed_nodes,
     comparison_params,
@@ -82,6 +82,7 @@ async def canvas_state(app, workflow_id, row):
     return await asyncio.shield(flight[1])
 
 
+@parameter_comparison_batch()
 def select_canvas_jobs(
     graph,
     candidates,

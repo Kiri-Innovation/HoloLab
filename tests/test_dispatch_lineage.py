@@ -1327,3 +1327,41 @@ def test_retry_uses_code_content_not_probe_time_or_environment(tmp_path, monkeyp
         assert response.json()["operation"] == expected
         if change == "metadata":
             assert response.json()["snapshot_id"] == base
+
+
+def test_compact_prepare_keeps_token_blockers_and_dispatch_receipt(tmp_path, monkeypatch):
+    import uuid
+
+    monkeypatch.setenv("HOLOLAB_RUN_TIMING", "1")
+    app = create_app(db_path=tmp_path / "compact.sqlite")
+    with TestClient(app) as client:
+        _fake_online_node(client)
+        wid = "compact-preparation"
+        _save_draft(client, wid, _linear_graph())
+        body = {"node_id": "A"}
+        route = f"/api/workflows/{wid}/prepare"
+        full = client.post(route, json=body)
+        timing = str(uuid.uuid4())
+        run_headers = {"Origin": "http://testserver", "X-HoloLab-Timing-ID": timing}
+        compact = client.post(
+            route, json=body,
+            headers={**run_headers, "X-HoloLab-Preparation-Response": "dispatch"},
+        )
+        assert full.status_code == compact.status_code == 200
+        projected = compact.json()
+        assert set(projected) == {"token", "revision", "run_blockers", "environment_checks"}
+        assert "graph" in full.json()
+        assert "gateway;dur=" in compact.headers["Server-Timing"]
+        for key in set(projected) - {"token"}:
+            assert projected[key] == full.json()[key]
+        headers = {
+            **run_headers, "X-Preparation-Token": projected["token"],
+            "X-Request-ID": str(uuid.uuid4()), "X-HoloLab-Run-Timing": "1",
+        }
+        dispatch = f"/api/workflows/{wid}/dispatch/A?hl_timing={timing}"
+        accepted = client.post(dispatch, headers=headers)
+        assert accepted.status_code == 200, accepted.text
+        replay = client.post(dispatch, headers=headers)
+        assert replay.status_code == 200
+        assert replay.json() == accepted.json()
+        assert len(_run_ids(client, wid)) == 1

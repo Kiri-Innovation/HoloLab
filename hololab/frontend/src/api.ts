@@ -466,10 +466,54 @@ export function invalidateWorkflowPreparations(workflowId: string): void {
 
 const preparationEvidence = new WeakMap<Preparation, {id: string; timings: Record<string, number>}>();
 
-function runResourceTiming(url: string, completedAt: number) {
+function gatewayResponseTiming(response: Response): number | undefined {
+  const duration = response.headers.get("Server-Timing")
+    ?.match(/(?:^|,)\s*gateway\s*;\s*dur=(\d+(?:\.\d+)?)(?=\s*(?:[,;]|$))/i)?.[1];
+  if (duration === undefined) return;
+  const value = Number(duration);
+  return Number.isFinite(value) ? value : undefined;
+}
+
+const watchedRunResources = new Map<string, PerformanceResourceTiming | undefined>();
+let runResourceObserver: PerformanceObserver | undefined;
+
+function rememberRunResources(entries: PerformanceEntry[]) {
+  for (const entry of entries) {
+    if (entry.entryType === "resource" && watchedRunResources.has(entry.name)) {
+      watchedRunResources.set(entry.name, entry as PerformanceResourceTiming);
+    }
+  }
+}
+
+function watchRunResource(url: string): (() => PerformanceResourceTiming | undefined) | undefined {
+  if (typeof window === "undefined" || typeof PerformanceObserver === "undefined"
+      || !PerformanceObserver.supportedEntryTypes?.includes("resource")
+      || watchedRunResources.size >= 32) return;
+  const name = new URL(url, window.location.origin).href;
+  if (!runResourceObserver) {
+    runResourceObserver = new PerformanceObserver(list => rememberRunResources(list.getEntries()));
+    runResourceObserver.observe({ type: "resource" });
+  }
+  watchedRunResources.set(name, undefined);
+  return () => {
+    if (!runResourceObserver || !watchedRunResources.has(name)) return;
+    rememberRunResources(runResourceObserver.takeRecords());
+    const entry = watchedRunResources.get(name);
+    watchedRunResources.delete(name);
+    if (watchedRunResources.size === 0) {
+      runResourceObserver.disconnect();
+      runResourceObserver = undefined;
+    }
+    return entry;
+  };
+}
+
+function runResourceTiming(
+  url: string, completedAt: number, observed?: PerformanceResourceTiming,
+) {
   if (typeof window === "undefined" || !window.location) return;
   const name = new URL(url, window.location.origin).href;
-  const entry = performance.getEntriesByName(name, "resource").at(-1) as PerformanceResourceTiming | undefined;
+  const entry = observed ?? performance.getEntriesByName(name, "resource").at(-1) as PerformanceResourceTiming | undefined;
   if (!entry?.requestStart || !entry.responseStart) return;
   const elapsed = (end: number, start: number) => Math.max(0, end - start);
   const network: Record<string, number> = {
@@ -496,24 +540,34 @@ function requestPreparation(workflowId: string, nodeId?: string, graph?: Workflo
   const path = `/api/workflows/${workflowId}/prepare`;
   const url = prepareId ? `${path}?hl_timing=${prepareId}` : path;
   const started = performance.now();
+  let gatewayMs: number | undefined;
+  const takeResource = prepareId ? watchRunResource(url) : undefined;
   return resilientFetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...(prepareId ? { "X-HoloLab-Timing-ID": prepareId } : {}) },
+    headers: {
+      "Content-Type": "application/json",
+      ...(nodeId ? { "X-HoloLab-Preparation-Response": "dispatch" } : {}),
+      ...(prepareId ? { "X-HoloLab-Timing-ID": prepareId } : {}),
+    },
     body: preparationBody(nodeId, graph),
-  }).then(json<Preparation>).then(result => {
+  }).then(response => {
+    if (prepareId) gatewayMs = gatewayResponseTiming(response);
+    return json<Preparation>(response);
+  }).then(result => {
     const prepared = scopeNodePreparation(result, nodeId);
     if (prepareId) {
       const finished = performance.now();
-      const resource = runResourceTiming(url, finished);
+      const resource = runResourceTiming(url, finished, takeResource?.());
       const timings: Record<string, number> = { prepare_fetch_ms: finished - started };
       for (const [key, value] of Object.entries(resource?.network ?? {})) {
         timings[`prepare_${key}`] = value;
       }
-      if (resource?.gatewayMs !== undefined) timings.prepare_gateway_ms = resource.gatewayMs;
+      const prepareGatewayMs = gatewayMs ?? resource?.gatewayMs;
+      if (prepareGatewayMs !== undefined) timings.prepare_gateway_ms = prepareGatewayMs;
       preparationEvidence.set(prepared, {id: prepareId, timings});
     }
     return prepared;
-  });
+  }).finally(() => { takeResource?.(); });
 }
 
 function preparationBody(nodeId?: string, graph?: WorkflowGraph): string {
@@ -729,9 +783,11 @@ export const dispatchNode = async (
     if (opts?.base_snapshot_id) query.set("base_snapshot_id", opts.base_snapshot_id);
     const dispatchUrl = `/api/workflows/${workflow_id}/dispatch/${encodeURIComponent(graph_node_id)}?${query}`;
     trackRunRequest(timingId, opts?.timing, requestId);
+    const takeResource = opts?.timing ? watchRunResource(dispatchUrl) : undefined;
     const started = performance.now();
     let outcome = "unknown";
     let jobId: string | undefined;
+    let gatewayMs: number | undefined;
     dispatchNetwork = undefined;
     try {
       const result = await resilientFetch(
@@ -741,17 +797,20 @@ export const dispatchNode = async (
         // A lost response may already have queued a fan-out parent. Never
         // replay this POST automatically while its durable claim is pending.
         { retryNonIdempotent: false },
-      ).then(json<{
-        snapshot_id: string;
-        job_id: string;
-        state: string;
-        graph_node_id: string;
-        algorithm_name: string;
-        algorithm_version: string;
-        operation: "continue" | "fork";
-        parent_snapshot_id?: string;
-        forked_at?: string;
-      }>);
+      ).then(response => {
+        if (opts?.timing) gatewayMs = gatewayResponseTiming(response);
+        return json<{
+            snapshot_id: string;
+            job_id: string;
+            state: string;
+            graph_node_id: string;
+            algorithm_name: string;
+            algorithm_version: string;
+            operation: "continue" | "fork";
+            parent_snapshot_id?: string;
+            forked_at?: string;
+          }>(response);
+      });
       jobId = result.job_id;
       outcome = "accepted";
       linkRunJob(timingId, result.job_id);
@@ -765,12 +824,12 @@ export const dispatchNode = async (
     } finally {
       const elapsed = performance.now() - started;
       dispatchRequestMs += elapsed;
-      const resource = runResourceTiming(dispatchUrl, started + elapsed);
+      const resource = runResourceTiming(dispatchUrl, started + elapsed, takeResource?.());
       dispatchNetwork = resource?.network;
       reportRunTiming(opts?.timing, "attempt", {
         request_id: requestId, timing_id: timingId, prepare_id: prepared.evidence?.id, job_id: jobId,
         prepare_source: prepared.source, preparation_ms: prepared.elapsedMs,
-        dispatch_request_ms: elapsed, gateway_ms: resource?.gatewayMs, outcome,
+        dispatch_request_ms: elapsed, gateway_ms: gatewayMs ?? resource?.gatewayMs, outcome,
         ...prepared.evidence?.timings, ...dispatchNetwork,
       });
     }

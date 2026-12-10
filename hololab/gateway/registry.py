@@ -20,7 +20,7 @@ from hololab.protocol.messages import EnvironmentEvidenceEntry, GpuInfo, PackInv
 from hololab.type_registry import type_read_batch
 
 if TYPE_CHECKING:
-    from hololab.gateway.jobs import Job
+    from hololab.gateway.jobs import Job, JobState
 
 
 class NodeAuthError(Exception):
@@ -2047,39 +2047,68 @@ class SnapshotJobsStore:
              DB, only the bridge row was missing.
         """
 
-        async with (
-            self._db.read() as conn,
-            conn.execute(
+        async with self._db.read() as conn:
+            return await self._job_at(conn, snapshot_id, graph_node_id)
+
+    async def dispatch_slot(
+        self, snapshot_id: str, graph_node_id: str,
+    ) -> tuple[str | None, JobState | None, bool]:
+        """Read the attributed producer's state and retry eligibility together."""
+        from hololab.gateway.jobs import JobState
+
+        async with self._db.read() as conn:
+            job_id = await self._job_at(conn, snapshot_id, graph_node_id)
+            if job_id is None:
+                return None, None, True
+            async with conn.execute(
                 """
-                WITH candidates AS (
-                    SELECT j.job_id, j.parent_job_id, j.created_ts
-                    FROM snapshot_jobs sj
-                    JOIN jobs j ON j.job_id = sj.job_id
-                    WHERE sj.snapshot_id = ? AND sj.graph_node_id = ?
-                )
-                SELECT COALESCE(
-                    (
-                        SELECT job_id FROM candidates
-                        WHERE parent_job_id IS NULL
-                        ORDER BY created_ts DESC LIMIT 1
-                    ),
-                    (
-                        SELECT parent_job_id FROM candidates
-                        WHERE parent_job_id IS NOT NULL
-                        ORDER BY created_ts DESC LIMIT 1
-                    )
-                )
+                SELECT state, CASE WHEN state IN ('failed', 'cancelled')
+                    THEN EXISTS (SELECT 1 FROM handles WHERE job_id = jobs.job_id)
+                    ELSE 0 END
+                FROM jobs WHERE job_id = ?
                 """,
-                (snapshot_id, graph_node_id),
-            ) as cur,
-        ):
+                (job_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None:
+                return None, None, True
+            state = JobState(row[0])
+            retryable = state in (JobState.FAILED, JobState.CANCELLED) and not row[1]
+            return job_id, state, retryable
+
+    @staticmethod
+    async def _job_at(
+        conn: aiosqlite.Connection, snapshot_id: str, graph_node_id: str,
+    ) -> str | None:
+        async with conn.execute(
+            """
+            WITH candidates AS (
+                SELECT j.job_id, j.parent_job_id, j.created_ts
+                FROM snapshot_jobs sj
+                JOIN jobs j ON j.job_id = sj.job_id
+                WHERE sj.snapshot_id = ? AND sj.graph_node_id = ?
+            )
+            SELECT COALESCE(
+                (
+                    SELECT job_id FROM candidates
+                    WHERE parent_job_id IS NULL
+                    ORDER BY created_ts DESC LIMIT 1
+                ),
+                (
+                    SELECT parent_job_id FROM candidates
+                    WHERE parent_job_id IS NOT NULL
+                    ORDER BY created_ts DESC LIMIT 1
+                )
+            )
+            """,
+            (snapshot_id, graph_node_id),
+        ) as cur:
             row = await cur.fetchone()
         if not row or row[0] is None:
             return None
         from hololab.gateway.artifact_lifecycle import resolve_job_origin
 
-        async with self._db.read() as conn:
-            return await resolve_job_origin(conn, row[0])
+        return await resolve_job_origin(conn, row[0])
 
     async def list_attributions(self, snapshot_id: str) -> list[dict[str, str]]:
         """Return ``[{job_id, graph_node_id}]`` for one snapshot."""
