@@ -5435,7 +5435,7 @@ async def _dispatch_node_frame(
         # path — GET /api/handles/{id}, /summary, artifacts — then sees the
         # concrete class without recomputing. Skipped for concrete tags.
         resolved_tags = payload.tags
-        if payload.job_id and payload.output_port_name:
+        if "any" in payload.tags and payload.job_id and payload.output_port_name:
             job_row = await store.get(payload.job_id)
             if job_row is not None:
                 catalog_json = registry.catalog_json()
