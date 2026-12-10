@@ -310,3 +310,34 @@ def test_node_restart_keeps_same_id_via_config_roundtrip(tmp_path: Path) -> None
         p2 = reply2["payload"]
         assert p2["node_id"] == first_id  # <-- the regression assertion
         assert p2.get("node_token") is None  # steady-state reclaim doesn't rotate
+
+
+def test_socket_closed_during_node_frame_does_not_read_again(tmp_path, monkeypatch):
+    import threading
+    from unittest.mock import patch
+
+    from hololab.gateway import app as gateway
+    from hololab.protocol.envelope import encode
+    from hololab.protocol.messages import Heartbeat
+
+    async def close_in_dispatch(_kind, _payload, session, *_):
+        await session.ws.close()
+
+    offline = threading.Event()
+    original_mark_offline = NodeRegistry.mark_offline
+
+    async def mark_offline(registry, *args, **kwargs):
+        await original_mark_offline(registry, *args, **kwargs)
+        offline.set()
+
+    monkeypatch.setattr(gateway, "_dispatch_node_frame", close_in_dispatch)
+    monkeypatch.setattr(NodeRegistry, "mark_offline", mark_offline)
+    app = create_app(db_path=tmp_path / "disconnect.sqlite")
+    with patch.object(gateway.log, "warning") as warning:
+        with TestClient(app) as client, client.websocket_connect("/ws/node") as ws:
+            ws.send_text(_register_frame())
+            assert json.loads(ws.receive_text())["kind"] == "register_ok"
+            ws.send_text(encode("heartbeat", Heartbeat()))
+            assert ws.receive()["type"] == "websocket.close"
+            assert offline.wait(3)
+        assert not any(call.args[0] == "node socket error" for call in warning.call_args_list)

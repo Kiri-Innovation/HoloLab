@@ -24,6 +24,7 @@ import aiosqlite
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.websockets import WebSocketState
 
 from hololab import PROTOCOL_V_MAX, PROTOCOL_V_MIN
 from hololab.gateway.derived_cache import DerivedPreviewCache
@@ -4612,9 +4613,15 @@ async def _handle_node_socket(app: FastAPI, ws: WebSocket) -> None:
         await asyncio.to_thread(_reload_gateway_types)
         await _reconcile_orphaned_on_register(store, hub, session, payload.running_jobs)
 
-        # Step 2: process subsequent frames until disconnect.
-        while True:
-            raw = await ws.receive_text()
+        # A concurrent sender can observe the close before the receive
+        # loop. In that case Starlette rejects another receive_text call.
+        while ws.application_state is WebSocketState.CONNECTED:
+            try:
+                raw = await ws.receive_text()
+            except RuntimeError:
+                if ws.application_state is WebSocketState.DISCONNECTED:
+                    break
+                raise
             if registry.get_session(session.node_id) is not session:
                 await ws.close()
                 break

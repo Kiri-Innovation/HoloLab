@@ -996,7 +996,13 @@ class NodeRuntime:
 
         assert self._ws is not None
 
-        inventory = self._pack_inventory()
+        # Inventory computes each pack's provenance and disk witness. Leave
+        # the shared Gateway loop available while the node registers.
+        while True:
+            packs, config = self._packs, self._config
+            inventory = await asyncio.to_thread(self._pack_inventory)
+            if packs is self._packs and config is self._config:
+                break
 
         reg = Register(
             intrinsics=["array-assemble", "constant-v1", "literal-v3"],
