@@ -265,26 +265,9 @@ async def canvas_jobs(app, workflow_id, graph, *, accepted_adoptions=None, for_d
     )
 
 
-async def materialize_current_results(
-    app,
-    workflow_id,
-    graph,
-    snapshot_id,
-    *,
-    cleared,
-    selected=None,
-    include_outputs: bool = True,
-):
-    """Make one new snapshot's membership match the canvas result set.
-
-    ``canvas_jobs`` is the pre-existing authority for a node's *current
-    effective result*.  A run clears its requested topology region; every
-    other completed effective result, including one selected from a sibling
-    branch, is attributed to the new snapshot by original job id.
-    """
+async def materialization_members(app, selected, cleared):
+    """Resolve inherited membership to original producer IDs."""
     cleared = set(cleared)
-    if selected is None:
-        selected = await canvas_jobs(app, workflow_id, graph)
     parents = [
         job
         for job in selected
@@ -333,6 +316,30 @@ async def materialize_current_results(
                 break
             origin_id = related
         materialized.append({**job, "job_id": origin_id})
+    return materialized
+
+
+async def materialize_current_results(
+    app,
+    workflow_id,
+    graph,
+    snapshot_id,
+    *,
+    cleared,
+    selected=None,
+    include_outputs: bool = True,
+):
+    """Make one new snapshot's membership match the canvas result set.
+
+    ``canvas_jobs`` is the pre-existing authority for a node's *current
+    effective result*.  A run clears its requested topology region; every
+    other completed effective result, including one selected from a sibling
+    branch, is attributed to the new snapshot by original job id.
+    """
+    if selected is None:
+        selected = await canvas_jobs(app, workflow_id, graph)
+    materialized = await materialization_members(app, selected, cleared)
+    db = getattr(app.state, "db", None)
     await app.state.snapshot_jobs.attribute_many(
         snapshot_id,
         [(job["job_id"], job["graph_node_id"]) for job in materialized],

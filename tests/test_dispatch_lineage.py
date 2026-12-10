@@ -1374,3 +1374,33 @@ def test_compact_prepare_keeps_token_blockers_and_dispatch_receipt(tmp_path, mon
         assert replay.status_code == 200
         assert replay.json() == accepted.json()
         assert len(_run_ids(client, wid)) == 1
+
+
+@pytest.mark.asyncio
+async def test_fork_rolls_back_snapshot_if_producer_is_missing(tmp_path):
+    from fastapi import HTTPException
+
+    from hololab.gateway.workflows import WorkflowStore
+    from hololab.persistence.db import Database
+
+    database = Database(tmp_path / "atomic-fork.sqlite")
+    await database.open()
+    try:
+        store = WorkflowStore(database)
+        graph = WorkflowGraph()
+        draft = await store.save_draft(workflow_id=None, name="fork", graph=graph)
+        base = await store.create_snapshot(workflow_id=draft.workflow_id, graph=graph)
+        with pytest.raises(HTTPException, match="artifact producer was removed"):
+            await store.create_snapshot(
+                workflow_id=draft.workflow_id,
+                graph=graph,
+                parent_snapshot_id=base.snapshot_id,
+                inherited_members=[("missing-job", "A")],
+            )
+        async with database.read() as connection:
+            rows = await connection.execute_fetchall(
+                "SELECT snapshot_id FROM snapshots WHERE workflow_id=?", (draft.workflow_id,)
+            )
+        assert rows == [(base.snapshot_id,)]
+    finally:
+        await database.close()

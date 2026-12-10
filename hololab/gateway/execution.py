@@ -1956,31 +1956,26 @@ async def _dispatch_graph_node(
         }
         if inherited:
             graph.execution["inherited_adoptions"] = inherited
+        from hololab.gateway.canvas_jobs import materialization_members
+
+        # No concurrent reader should see a new head before it has inherited
+        # its producer memberships. Keep validation and insert in one write.
+        materialize_started = time.monotonic()
+        members = await materialization_members(app, selected, cleared)
+        materialize_s = time.monotonic() - materialize_started
+
         snapshot_started = time.monotonic()
         snap = await workflows_store.create_snapshot(
             workflow_id=workflow_id,
             graph=graph,
             parent_snapshot_id=parent_snapshot_id,
+            inherited_members=[(job["job_id"], job["graph_node_id"]) for job in members],
+            inherited_write_span=lineage_spans,
         )
         lineage_spans["fork_snapshot_commit"] = time.monotonic() - snapshot_started
         lineage_spans["create_extend_snapshot"] = time.monotonic() - mutation_started
         target_snapshot_id = snap.snapshot_id
         operation = "fork" if base_snapshot_id is not None else "continue"
-        from hololab.gateway.canvas_jobs import materialize_current_results
-
-        # This helper is intentionally only used for NEW snapshots. Existing
-        # membership must never gain a different generation from another branch.
-        materialize_started = time.monotonic()
-        await materialize_current_results(
-            app,
-            workflow_id,
-            graph,
-            target_snapshot_id,
-            cleared=cleared,
-            selected=selected,
-            include_outputs=False,
-        )
-        materialize_s = time.monotonic() - materialize_started
     lineage_spans["materialize"] = materialize_s
     spans["snapshot_and_lineage"] = time.monotonic() - started - spans["submitted_execution"]
 

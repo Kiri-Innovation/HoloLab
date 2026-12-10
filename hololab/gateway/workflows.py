@@ -852,6 +852,8 @@ class WorkflowStore:
         catalog: list[dict[str, Any]] | None = None,
         adopted_members: dict[str, str] | None = None,
         expected_attempts: dict[str, str] | None = None,
+        inherited_members: list[tuple[str, str]] | None = None,
+        inherited_write_span: dict[str, float] | None = None,
     ) -> SnapshotRow:
         """Create a new snapshot row.
 
@@ -905,29 +907,31 @@ class WorkflowStore:
                     "INSERT INTO snapshot_input_values SELECT ?, graph_node_id, input_port, digest FROM snapshot_input_values WHERE snapshot_id=?",
                     (snapshot_id, parent_snapshot_id),
                 )
-            for node_id, bindings in input_bindings.items():
-                for port, (digest, value) in bindings.items():
-                    await conn.execute(
-                        "INSERT OR IGNORE INTO constant_values VALUES (?, ?)",
-                        (digest, json.dumps(value)),
-                    )
-                    await conn.execute(
-                        "INSERT INTO snapshot_input_values VALUES (?, ?, ?, ?)",
-                        (snapshot_id, node_id, port, digest),
-                    )
             from hololab.constants import OPERATIONS, constant_value, is_constant
 
+            values = []
+            input_rows = []
+            constant_rows = []
+            for node_id, bindings in input_bindings.items():
+                for port, (digest, value) in bindings.items():
+                    values.append((digest, json.dumps(value)))
+                    input_rows.append((snapshot_id, node_id, port, digest))
             for node in graph.nodes:
                 if is_constant(node):
                     digest, value = constant_value(node.operation, node.params)
-                    await conn.execute(
-                        "INSERT OR IGNORE INTO constant_values VALUES (?, ?)",
-                        (digest, json.dumps(value)),
-                    )
-                    await conn.execute(
-                        "INSERT INTO snapshot_constants VALUES (?, ?, ?, ?)",
-                        (snapshot_id, node.id, OPERATIONS[node.operation][2], digest),
-                    )
+                    values.append((digest, json.dumps(value)))
+                    constant_rows.append((snapshot_id, node.id, OPERATIONS[node.operation][2], digest))
+
+            if values:
+                await conn.executemany("INSERT OR IGNORE INTO constant_values VALUES (?, ?)", values)
+            if input_rows:
+                await conn.executemany(
+                    "INSERT INTO snapshot_input_values VALUES (?, ?, ?, ?)", input_rows
+                )
+            if constant_rows:
+                await conn.executemany(
+                    "INSERT INTO snapshot_constants VALUES (?, ?, ?, ?)", constant_rows
+                )
             from hololab.gateway.artifact_lifecycle import validate_value_references
 
             async with conn.execute(
@@ -937,6 +941,13 @@ class WorkflowStore:
             # Runs in the same writer transaction as binding creation. A
             # pending cleanup cannot acquire a new literal reference via Fork.
             await validate_value_references(conn, digests)
+            if inherited_members:
+                from hololab.gateway.registry import SnapshotJobsStore
+
+                started = time.monotonic()
+                await SnapshotJobsStore.attribute_in_transaction(conn, snapshot_id, inherited_members)
+                if inherited_write_span is not None:
+                    inherited_write_span["fork_members_in_transaction"] = time.monotonic() - started
             if adopted_members is not None:
                 from fastapi import HTTPException
 
