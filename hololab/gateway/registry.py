@@ -2165,7 +2165,7 @@ class SnapshotJobsStore:
 
     async def dispatch_slot_with_head(
         self, workflow_id: str, snapshot_id: str, graph_node_id: str,
-    ) -> tuple[str | None, JobState | None, bool, str | None]:
+    ) -> tuple[str | None, JobState | None, bool, str | None, bool]:
         """Read the head and the attributed producer from the same DB view."""
         from hololab.gateway.artifact_lifecycle import resolve_job_origin
         from hololab.gateway.jobs import JobState
@@ -2177,29 +2177,31 @@ class SnapshotJobsStore:
         async with self._db.read() as conn:
             rows = await conn.execute_fetchall(
                 f"""
-                SELECT {fields}, head.snapshot_id FROM (SELECT 1)
+                SELECT {fields}, head.snapshot_id,
+                       EXISTS (SELECT 1 FROM case_versions WHERE version_id=?)
+                FROM (SELECT 1)
                 LEFT JOIN jobs ON jobs.job_id=({_ATTRIBUTED_JOB})
                 LEFT JOIN (
-                    SELECT snapshot_id FROM snapshots WHERE workflow_id=?
+                    SELECT snapshot_id FROM snapshots WHERE workflow_id=? AND case_id IS NULL
                     ORDER BY created_ts DESC LIMIT 1
                 ) AS head ON 1
                 """,
-                (snapshot_id, graph_node_id, workflow_id),
+                (snapshot_id, snapshot_id, graph_node_id, workflow_id),
             )
-            job_id, state_name, parent, reused, has_handle, head = rows[0]
+            job_id, state_name, parent, reused, has_handle, head, frozen_case_version = rows[0]
             if job_id is None:
-                return None, None, True, head
+                return None, None, True, head, bool(frozen_case_version)
             if parent or reused:
                 origin = await resolve_job_origin(conn, job_id)
                 rows = await conn.execute_fetchall(
                     f"SELECT {fields} FROM jobs WHERE job_id=?", (origin,)
                 )
                 if not rows:
-                    return None, None, True, head
+                    return None, None, True, head, bool(frozen_case_version)
                 job_id, state_name, _, _, has_handle = rows[0]
             state = JobState(state_name)
             retryable = state in (JobState.FAILED, JobState.CANCELLED) and not has_handle
-            return job_id, state, retryable, head
+            return job_id, state, retryable, head, bool(frozen_case_version)
 
     @staticmethod
     async def _job_at(

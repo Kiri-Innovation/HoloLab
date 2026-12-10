@@ -1705,10 +1705,10 @@ async def _dispatch_graph_node(
         lineage_spans[f"decision_{name}"] = now - decision_step_started
         decision_step_started = now
 
-    existing_id, existing_state, retryable, head = (
+    existing_id, existing_state, retryable, head, frozen_case_version = (
         await snapshot_jobs.dispatch_slot_with_head(workflow_id, base_snapshot_id, graph_node_id)
         if base_snapshot_id
-        else (None, None, True, None)
+        else (None, None, True, None, False)
     )
     if existing_state in (
         JobState.PENDING,
@@ -1752,7 +1752,7 @@ async def _dispatch_graph_node(
     # change that decision or the fork's inherited-result selection.
     protected = (
         await jobs_store.protected_graph_nodes(base_snapshot_id)
-        if baseline and retryable and head == base_snapshot_id
+        if baseline and retryable and head == base_snapshot_id and not frozen_case_version
         and not (frozen_base.execution or {}).get("result_adoption") else set()
     )
     finish_decision_step("protected_membership")
@@ -1768,11 +1768,6 @@ async def _dispatch_graph_node(
     # is the initial snapshot).
     fork_reason: dict[str, Any] | None = None
     if baseline:
-        async with (
-            app.state.db.read() as conn,
-            conn.execute("SELECT 1 FROM case_versions WHERE version_id=?", (base_snapshot_id,)) as cur,
-        ):
-            frozen_case_version = await cur.fetchone() is not None
         if frozen_case_version:
             fork_reason = {"kind": "frozen_case_version"}
         elif head != base_snapshot_id:

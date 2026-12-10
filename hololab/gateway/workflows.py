@@ -968,7 +968,7 @@ class WorkflowStore:
                 from hololab.gateway.registry import SnapshotJobsStore
 
                 async with conn.execute(
-                    "SELECT snapshot_id FROM snapshots WHERE workflow_id=? AND snapshot_id!=? ORDER BY created_ts DESC LIMIT 1",
+                    "SELECT snapshot_id FROM snapshots WHERE workflow_id=? AND case_id IS NULL AND snapshot_id!=? ORDER BY created_ts DESC LIMIT 1",
                     (workflow_id, snapshot_id),
                 ) as cur:
                     head = await cur.fetchone()
@@ -976,7 +976,10 @@ class WorkflowStore:
                     raise HTTPException(409, "Run head changed")
                 for nid, expected_job in (expected_attempts or {}).items():
                     async with conn.execute(
-                        "SELECT job_id,state FROM jobs WHERE workflow_id=? AND graph_node_id=? AND parent_job_id IS NULL ORDER BY created_ts DESC,job_id DESC LIMIT 1",
+                        "SELECT job_id,state FROM jobs WHERE workflow_id=? AND graph_node_id=? "
+                        "AND parent_job_id IS NULL AND NOT EXISTS "
+                        "(SELECT 1 FROM snapshots s WHERE s.snapshot_id=jobs.snapshot_id "
+                        "AND s.case_id IS NOT NULL) ORDER BY created_ts DESC,job_id DESC LIMIT 1",
                         (workflow_id, nid),
                     ) as cur:
                         attempt = await cur.fetchone()

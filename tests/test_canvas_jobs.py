@@ -229,17 +229,20 @@ async def test_sql_history_query_has_no_window_and_keeps_running(tmp_path, monke
     path = tmp_path / "history.sqlite"
     async with aiosqlite.connect(path) as conn:
         await conn.executescript("""
-          CREATE TABLE snapshots(snapshot_id TEXT, workflow_id TEXT, created_ts REAL);
+          CREATE TABLE snapshots(snapshot_id TEXT, workflow_id TEXT, created_ts REAL, case_id TEXT);
           CREATE TABLE jobs(job_id TEXT, parent_job_id TEXT, created_ts REAL);
           CREATE TABLE snapshot_jobs(snapshot_id TEXT, graph_node_id TEXT, job_id TEXT);
         """)
         for i in range(12):
-            await conn.execute("INSERT INTO snapshots VALUES (?, ?, ?)", (str(i), "w", i))
+            await conn.execute("INSERT INTO snapshots VALUES (?, ?, ?, NULL)", (str(i), "w", i))
             nid = "a" if i == 0 else "b"
             await conn.execute("INSERT INTO jobs VALUES (?, NULL, ?)", (nid + str(i), i))
             await conn.execute(
                 "INSERT INTO snapshot_jobs VALUES (?, ?, ?)", (str(i), nid, nid + str(i))
             )
+        await conn.execute("INSERT INTO snapshots VALUES ('case', 'w', 99, 'other-case')")
+        await conn.execute("INSERT INTO jobs VALUES ('a-case', NULL, 99)")
+        await conn.execute("INSERT INTO snapshot_jobs VALUES ('case', 'a', 'a-case')")
         await conn.commit()
 
     class DB:
