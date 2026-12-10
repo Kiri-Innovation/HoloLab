@@ -1,3 +1,4 @@
+import { initRunTiming, linkRunJob, reportRunTiming, reportRunningTiming, reportVisualTiming, startRunTiming } from "./runTiming";
 import { parseExactJSON } from "./exactIntegers";
 import { listWorkflowRuns } from "./api";
 import { capturePersistedInterface, readInterface, recoverHistoricalInterface } from "./canvas/interfaceSnapshot";
@@ -75,7 +76,6 @@ import {
   dispatchNode,
   getComputeNodes,
   getJob,
-  getCanvasState,
   getHandle,
   invalidateTypeMetadata,
   getHandleFacts,
@@ -83,7 +83,7 @@ import {
   getPackCatalog,
   getRecentJobs,
   getSnapshot,
-  getWorkflow,
+  getWorkflowDraft,
   getWorkflowViewerView,
   rerunFromNode,
   runWorkflow,
@@ -581,7 +581,9 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // placeholder during that window instead of the flicker sequence
   // "尚未运行 → 产物已被清理 → 蓝色 loading" the persisted
   // ``preview_open`` slot produced on every cold load.
-  const [hydrating, setHydrating] = useState<boolean>(false);
+  const [hydratingPreviews, setHydrating] = useState(false);
+  const [awaitingInitialEvidence, setAwaitingInitialEvidence] = useState(false);
+  const hydrating = awaitingInitialEvidence || hydratingPreviews;
   // Initial REST and the first WS ``node_online`` often arrive together.
   // Coalesce their catalog refreshes so the second result cannot restart the
   // workflow hydrator while its first request is still in flight.
@@ -732,6 +734,9 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
               : next;
           return { ...prev, [nid]: trimmed };
         });
+      } else if (env.kind === "run_timing_link") {
+        const link = env.payload as { timing_id: string; job_id: string };
+        linkRunJob(link.timing_id, link.job_id);
       } else if (env.kind === "job_update") {
         analysisMetrics.ws++;
         const p = env.payload as JobUpdatePayload;
@@ -859,6 +864,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         }
         if (p.state === "running" && p.graph_node_id) {
           const wsReceivedAt = performance.now();
+          reportRunningTiming(p.job_id, wsReceivedAt);
           const responseAt = dispatchResponseAtByJobIdRef.current[p.job_id];
           const inputAt =
             dispatchInputAtByJobIdRef.current[p.job_id]
@@ -874,15 +880,17 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
               ).find((element) => element.dataset.graphNodeId === p.graph_node_id);
               if (card?.dataset.state === "running") {
                 const paintedAt = performance.now();
-                console.info("[hololab job visual timing]", {
-                  graph_node_id: p.graph_node_id,
-                  job_id: p.job_id,
+                const visualTiming = {
                   rest_response_to_ws_running_ms: responseAt == null ? null : wsReceivedAt - responseAt,
                   ws_running_to_dom_ms: paintedAt - wsReceivedAt,
                   rest_response_to_dom_running_ms: responseAt == null ? null : paintedAt - responseAt,
                   input_to_ws_running_ms: inputAt == null ? null : wsReceivedAt - inputAt,
                   input_to_dom_running_ms: inputAt == null ? null : paintedAt - inputAt,
+                };
+                console.info("[hololab job visual timing]", {
+                  graph_node_id: p.graph_node_id, job_id: p.job_id, ...visualTiming,
                 });
+                reportVisualTiming(p.job_id, { wsAt: wsReceivedAt, paintAt: paintedAt, responseAt });
                 delete dispatchResponseAtByJobIdRef.current[p.job_id];
                 delete dispatchInputAtByJobIdRef.current[p.job_id];
               } else if (framesLeft > 0) {
@@ -930,7 +938,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   const workflowDevices = useWorkflowDevices(workflowId, reconnectTick);
   const [addedDevices, setAddedDevices] = useState<string[]>([]);
   useEffect(() => { setAddedDevices([]); }, [workflowId]);
-  const workflowLoadRef = useRef<{ id: string; promise: Promise<void> } | null>(null);
+  const workflowLoadRef = useRef<{ id: string; abort: AbortController; promise: Promise<void> } | null>(null);
   const [viewerView, setViewerView] = useState<WorkflowViewerView | null>(null);
   const [viewerViewLoaded, setViewerViewLoaded] = useState(false);
   const [viewerViewManaged, setViewerViewManaged] = useState(false);
@@ -1638,6 +1646,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // palette drop, no save yet) we reject so the placeholder can show
   // an error instead of silently doing nothing.
   useEffect(() => {
+    initRunTiming();
     const onRun = (evt: Event) => {
       const detail = (evt as CustomEvent<RunNodeDetail>).detail;
       // Ack the event synchronously so ``dispatchRunNode`` can tell "no
@@ -1668,6 +1677,12 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         return;
       }
       dispatchInFlightByGraphNodeRef.current.add(graph_node_id);
+      const timingOperation = startRunTiming(wid, graph_node_id, input_at);
+      if (timingOperation) {
+        detail.onTimeout = () => reportRunTiming(timingOperation, "timeout", {
+          ui_timeout_ms: performance.now() - input_at,
+        });
+      }
       // The browser owns this acknowledgement, so render it before starting
       // any save/prepare work. It is intentionally not a canvas runtime job.
       optimisticJobByGraphNodeRef.current[graph_node_id] = optimistic_job_id;
@@ -1706,7 +1721,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         const saveStartedAt = performance.now();
         saveRecipeRef.current().then(async () => {
           const saveCompletedAt = performance.now();
-          const result = await dispatchNode(wid, graph_node_id);
+          const result = await dispatchNode(wid, graph_node_id, { timing: timingOperation });
           const dispatchedAt = performance.now();
           // Chromium DevTools exposes this as a DOM event and console record.
           // It intentionally has no workflow content or input paths, only
@@ -1720,6 +1735,17 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             ...result.client_timing,
             click_to_dispatch_response_ms: dispatchedAt - clickedAt,
           };
+          reportRunTiming(timingOperation, "summary", {
+            job_id: result.job_id, outcome: "accepted",
+            input_delay_ms: timing.input_delay_ms,
+            click_to_save_ms: timing.click_to_save_ms,
+            save_duration_ms: timing.save_duration_ms,
+            preparation_ms: timing.preparation_ms,
+            attempts: timing.preparation_attempts,
+            dispatch_request_ms: timing.dispatch_request_ms,
+            stale_retry: timing.stale_retry,
+            click_to_dispatch_response_ms: timing.click_to_dispatch_response_ms,
+          });
           console.info("[hololab dispatch timing]", timing);
           window.dispatchEvent(new CustomEvent("hololab-dispatch-timing", { detail: timing }));
           return result;
@@ -1809,6 +1835,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             resolve();
           },
           async (err: Error) => {
+            reportRunTiming(timingOperation, "summary", { outcome: "unknown" });
             dispatchInFlightByGraphNodeRef.current.delete(graph_node_id);
             delete pendingDispatchInputAtByGraphNodeRef.current[graph_node_id];
             const optimistic = optimisticJobByGraphNodeRef.current[graph_node_id];
@@ -2836,7 +2863,6 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   useEffect(() => {
     if (executionAnalysis.data) setEdgeIssues(executionAnalysis.data.issues ?? []);
   }, [executionAnalysis.data]);
-  const [firstPaintStaleness, setFirstPaintStaleness] = useState<Record<string, NodeStaleness | null>>({});
   const resolvedCanvasContext = useMemo(() => ({...canvasContextValue,
     effectiveParamsByNode: Object.fromEntries((executionAnalysis.isCurrent ? executionAnalysis.data?.graph.nodes ?? [] : []).map(n => [n.id, n.params])),
   }), [canvasContextValue, executionAnalysis.data, executionAnalysis.isCurrent]);
@@ -2849,11 +2875,13 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       setCanvasJobs((current) =>
         retainLiveCanvasJobs(analysed, current, latestSnapshotIdRef.current),
       );
+      setAwaitingInitialEvidence(false);
     }
   }, [executionAnalysis.data, executionAnalysis.isCurrent]);
 
   useEffect(() => {
     if (executionAnalysis.status === "error") {
+      setAwaitingInitialEvidence(false);
       setHydrating(false);
     }
   }, [executionAnalysis.status]);
@@ -3056,7 +3084,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     return () => { cancelled = true; };
   }, [JSON.stringify(canvasJobs.map(j => [j.job_id, j.output_handles])), typeGeneration]);
 
-  const stalenessByGraphNode = executionAnalysis.data?.staleness ?? firstPaintStaleness ?? EMPTY_STALENESS;
+  const stalenessByGraphNode = executionAnalysis.data?.staleness ?? EMPTY_STALENESS;
   useEffect(() => {
     setNodes(current => applyStaleness(current, stalenessByGraphNode));
   }, [stalenessByGraphNode, setNodes]);
@@ -3186,57 +3214,64 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   const onLoad = useCallback(
     async (id: string) => {
       const existing = workflowLoadRef.current;
-      if (existing?.id === id) return existing.promise;
-      let promise: Promise<void>;
-      promise = (async () => {
-      // Flip hydrating BEFORE fromGraph so the very first render that
-      // opens persisted ``preview_open`` drawers sees the flag set —
-      // otherwise the initial paint (with empty runtime/previews) would
-      // still flash the terminal placeholders for one frame.
-      setHydrating(true);
+      if (existing?.id === id && !existing.abort.signal.aborted) return existing.promise;
+      existing?.abort.abort();
+      const abort = new AbortController();
       setWorkflowFileError("");
-      const [w, state] = await Promise.all([getWorkflow(id), getCanvasState(id)]).catch(error => {
-        setWorkflowFileError(String(error));
-        if (error instanceof ApiError && error.status === 422 && error.message.includes("id does not match")) setWorkflowMissing(true);
-        setHydrating(false);
-        throw error;
-      });
-      // Pin the file editor to the loaded document/revision before
-      // hydrating ReactFlow; hydration itself must not emit patches.
-      autosave.load(w);
-      setWorkflowMissing(w.missing);
-      setWorkflowId(w.workflow_id);
-      setWorkflowName(w.name);
-      fromGraph(w.graph);
-      setLatestSnapshotGraph(null);
-      setLatestSnapshotId(null); // both reset until hydration fills them in
-      setFirstPaintStaleness(state.staleness ?? {});
-      setEdgeIssues(state.issues ?? []);
-      const firstPaintJobs = state.canvas_jobs ?? [];
-      setCanvasJobs(firstPaintJobs);
-      // An empty result is a completed selection, not an absent response.
-      // React bails out on [] -> [] so the canvasJobs-driven preview effect
-      // cannot otherwise clear hydrating; that left every no-runtime node
-      // permanently painted as the blue "读取中" placeholder.
-      if (firstPaintJobs.length === 0) setHydrating(false);
-      window.history.replaceState(null, "", `/w/${encodeURIComponent(w.workflow_id)}`);
+      const promise = (async () => {
+        try {
+          const w = await getWorkflowDraft(id, abort.signal);
+          if (abort.signal.aborted) return;
 
-      // RunsPanel fetches history independently.  It remains automatic, but
-      // cannot delay canvas evidence or compete through a duplicate request.
+          // Adopt the server revision before the first graph render so the
+          // editor treats that render as its baseline, not a local edit.
+          autosave.load(w);
+          setWorkflowMissing(w.missing);
+          setWorkflowId(w.workflow_id);
+          setWorkflowName(w.name);
+          setAwaitingInitialEvidence(true);
+          setHydrating(true);
+          if (workflowIdRef.current !== w.workflow_id) {
+            setViewingSnapshot(null);
+            setSnapshotSelectedGraphNodeId(null);
+            setSnapshotSelectedEdgeId(null);
+            setCanvasJobs([]);
+            setEdgeIssues([]);
+            resetAllNodeViewersForWorkflowRun();
+            setPreviewShardsByGraphNode({});
+            setPreviewLoadingByGraphNode({});
+            setPreviewFactsPendingByGraphNode({});
+            setPreviewFactsFailedByGraphNode({});
+            setPreviewFactsByGraphNode({});
+            setPreviewLoadErrorsByGraphNode({});
+          }
+          setLatestSnapshotGraph(null);
+          setLatestSnapshotId(null);
+          setSnapshotRefreshTick(tick => tick + 1);
+          fromGraph(w.graph);
+          window.history.replaceState(null, "", `/w/${encodeURIComponent(w.workflow_id)}`);
+        } catch (error) {
+          if (abort.signal.aborted) return;
+          setWorkflowFileError(String(error));
+          if (error instanceof ApiError && error.status === 422 && error.message.includes("id does not match")) {
+            setWorkflowMissing(true);
+          }
+          throw error;
+        }
       })();
-      workflowLoadRef.current = { id, promise };
+      workflowLoadRef.current = { id, abort, promise };
       try {
         await promise;
       } finally {
         if (workflowLoadRef.current?.promise === promise) workflowLoadRef.current = null;
       }
     },
-    [fromGraph, autosave],
+    [fromGraph, autosave, resetAllNodeViewersForWorkflowRun],
   );
 
-  // Start state + graph reads immediately; ``fromGraph`` can render safe
-  // unresolved pack placeholders, and the catalog effect upgrades them in
-  // place. This removes catalog parsing from the first-paint critical path.
+  // Load only the draft here. The revision-scoped analysis hook fetches
+  // evidence for the mounted graph, and the catalogue upgrades placeholders.
+  useEffect(() => () => workflowLoadRef.current?.abort.abort(), []);
   useEffect(() => {
     if (initialWorkflowId === workflowId) return;
     void onLoad(initialWorkflowId).catch((err) => {
@@ -3267,8 +3302,8 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         if (autosave.status !== "saved" && autosave.status !== "idle" && !window.confirm("当前草稿尚未保存，离开后未保存的编辑可能丢失。仍打开 Pack Manager？")) return;
         pushPath("/packs");
       }}
-      onRecipeOpen={id => { void onLoad(id); }}
-      onRecipeReload={async () => { if (!workflowId) return; const response = await fetch(`/api/workflows/${workflowId}/reload`, {method:"POST"}); if (!response.ok) throw Error(await response.text()); await onLoad(workflowId); }}
+      onRecipeOpen={navigateToCanvas}
+      onRecipeReload={async () => { if (!workflowId) return; const response = await fetch(`/api/workflows/${encodeURIComponent(workflowId)}/reload?canvas=true`, {method:"POST"}); if (!response.ok) throw Error(await response.text()); await onLoad(workflowId); }}
       staleCount={staleTotal}
       onLocateEarliestStale={onLocateEarliestStale}
     />

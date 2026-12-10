@@ -2,6 +2,7 @@ import { parseExactJSON, readExactJSON } from "../exactIntegers";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { applyOps, diffDocument, type DocumentState } from "./workflowPatch";
 import type { SaveStatus } from "./useDraftAutosave";
+import { workflowDraftUrl } from "../api";
 import { newId } from "../newId";
 
 type WorkflowRead = DocumentState & {
@@ -127,7 +128,7 @@ export function useWorkflowFile(opts: {
         // Reconnect always obtains the new gateway's revision and rebases
         // unsent local fields; revisions are scoped to one gateway lifetime.
         if (s.pending) s.pending = null;
-        fetch(`/api/workflows/${encodeURIComponent(options.current.id!)}`)
+        fetch(workflowDraftUrl(options.current.id!))
           .then((r) => readExactJSON<WorkflowRead>(r))
           .then((d) => {
             if (disposed || s.ws !== ws || !d.graph) return;
@@ -277,7 +278,7 @@ export function useWorkflowFile(opts: {
         if (!cancelled) timer = setTimeout(check, 3000);
         return;
       }
-      fetch(`/api/workflows/${encodeURIComponent(options.current.id)}`)
+      fetch(workflowDraftUrl(options.current.id))
         .then((r) => (r.ok ? readExactJSON<WorkflowRead>(r) : null))
         .then((d) => {
           if (cancelled || !d?.graph) return;

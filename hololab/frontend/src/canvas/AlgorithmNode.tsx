@@ -358,6 +358,7 @@ export interface RunNodeDetail {
   // useEffect that registers ``onRun`` runs would leave the button
   // pinned in "…" forever because resolve/reject would never fire.
   handled?: boolean;
+  onTimeout?: () => void;
   onPhase?: (phase: string) => void;
 }
 
@@ -396,10 +397,10 @@ export function dispatchRunNode(
       onPhase,
     };
     timer = window.setTimeout(
-      () =>
-        settle(() =>
-          reject(new Error(`dispatch timed out after ${DISPATCH_TIMEOUT_MS / 1000}s`)),
-        ),
+      () => settle(() => {
+        reject(new Error(`dispatch timed out after ${DISPATCH_TIMEOUT_MS / 1000}s`));
+        detail.onTimeout?.();
+      }),
       DISPATCH_TIMEOUT_MS,
     );
     window.dispatchEvent(new CustomEvent<RunNodeDetail>(RUN_NODE_EVENT, { detail }));
