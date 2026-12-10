@@ -28,6 +28,41 @@ async def test_concrete_handle_tags_skip_database_and_catalog():
     assert result is not tags
 
 
+async def test_legacy_tags_follow_source_packages_from_the_producer_snapshot():
+    from hololab.gateway.workflows import GraphEdge, GraphNode, WorkflowGraph
+
+    graph = WorkflowGraph(
+        nodes=[
+            GraphNode(id="source", algorithm_name="demo/source", algorithm_version="1.0.0"),
+            GraphNode(id="relay", algorithm_name="demo/relay", algorithm_version="1.0.0"),
+            GraphNode(id="unrelated", algorithm_name="demo/unrelated", algorithm_version="1.0.0"),
+        ],
+        edges=[GraphEdge(
+            id="wire", source="source", sourceHandle="out", target="relay", targetHandle="in"
+        )],
+    )
+    job = SimpleNamespace(snapshot_id="snapshot", workflow_id="flow", graph_node_id="relay")
+    jobs = SimpleNamespace(get=AsyncMock(return_value=job))
+    workflows = SimpleNamespace(
+        get_snapshot=AsyncMock(return_value=SimpleNamespace(graph=graph)),
+        get_draft=AsyncMock(side_effect=AssertionError("live draft read")),
+    )
+    registry = SimpleNamespace(catalog_json=Mock(return_value=[
+        {"name": "demo/source", "version": "1.0.0", "outputs": {"out": {"tags": ["text"]}}},
+        {"name": "demo/relay", "version": "1.0.0", "outputs": {
+            "out": {"tags": ["any"], "tags_from": "in"}
+        }},
+    ]))
+    handle = SimpleNamespace(tags=["any"], job_id="job", output_port_name="out")
+    assert await _resolve_handle_tags(
+        handle, registry=registry, jobs_store=jobs, workflows=workflows,
+    ) == ["text"]
+    registry.catalog_json.assert_called_once_with(
+        keys={("demo/source", "1.0.0"), ("demo/relay", "1.0.0")},
+    )
+
+
+
 def test_manifest_cache_reuses_parse_but_observes_edits_and_live_sessions(tmp_path, monkeypatch):
     path = tmp_path / "manifest.yaml"
     source = """apiVersion: hololab.dev/v1

@@ -4789,16 +4789,23 @@ async def _resolve_handle_tags(
     job = await jobs_store.get(handle.job_id)
     if job is None:
         return list(handle.tags)
-    packs_by_key = packs_by_key_from_catalog(registry.catalog_json())
-    return await resolve_handle_output_tags(
-        workflows,
-        packs_by_key,
-        snapshot_id=job.snapshot_id,
-        workflow_id=job.workflow_id,
-        graph_node_id=job.graph_node_id,
-        port_name=handle.output_port_name,
-        raw_tags=list(handle.tags),
-    )
+    graph = await _handle_producer_graph(job, workflows)
+    if graph is None or job.graph_node_id is None:
+        return list(handle.tags)
+    node_by_id = {node.id: node for node in graph.nodes}
+    node = node_by_id.get(job.graph_node_id)
+    if node is None:
+        return list(handle.tags)
+    from hololab.gateway.array_assemble import port_view
+    from hololab.gateway.workflows import effective_output_tags
+
+    keys = _upstream_output_pack_keys(graph, node.id)
+    packs_by_key = packs_by_key_from_catalog(registry.catalog_json(keys=keys))
+    pack = port_view(node, packs_by_key)
+    if pack is None:
+        return list(handle.tags)
+    resolved = effective_output_tags(node, pack, handle.output_port_name, graph, node_by_id, packs_by_key)
+    return resolved or list(handle.tags)
 
 
 async def _resolve_handle_display_meta(
@@ -4927,15 +4934,7 @@ async def _resolve_derived_dim_labels(
         packs_by_key_from_catalog,
     )
 
-    graph = None
-    if job.snapshot_id:
-        snap = await workflows.get_snapshot(job.snapshot_id)
-        if snap is not None:
-            graph = snap.graph
-    if graph is None and job.workflow_id:
-        draft = await workflows.get_draft(job.workflow_id)
-        if draft is not None:
-            graph = draft.graph
+    graph = await _handle_producer_graph(job, workflows)
     if graph is None or job.graph_node_id is None:
         return None
 
@@ -4944,23 +4943,7 @@ async def _resolve_derived_dim_labels(
     if graph_node is None:
         return None
 
-    # Dimension derivations only follow incoming edges from this output.
-    # Avoid statting and loading every online pack for every preview read.
-    incoming: dict[str, list[str]] = {}
-    for edge in graph.edges:
-        incoming.setdefault(edge.target, []).append(edge.source)
-    related = {graph_node.id}
-    pending = [graph_node.id]
-    while pending:
-        for parent in incoming.get(pending.pop(), ()):
-            if parent not in related:
-                related.add(parent)
-                pending.append(parent)
-    keys = {
-        (node.algorithm_name, node.algorithm_version)
-        for node in graph.nodes
-        if node.id in related and node.kind == "algorithm" and node.algorithm_name
-    }
+    keys = _upstream_output_pack_keys(graph, graph_node.id)
     packs_by_key = packs_by_key_from_catalog(registry.catalog_json(keys=keys))
     from hololab.gateway.array_assemble import port_view
 
@@ -4980,6 +4963,37 @@ async def _resolve_derived_dim_labels(
     return effective_output_dim_labels(
         graph_node, pack, output_port_name, graph, node_by_id, packs_by_key
     )
+
+
+async def _handle_producer_graph(job: Job, workflows: WorkflowStore) -> WorkflowGraph | None:
+    if job.snapshot_id:
+        snapshot = await workflows.get_snapshot(job.snapshot_id)
+        if snapshot is not None:
+            return snapshot.graph
+    if job.workflow_id:
+        draft = await workflows.get_draft(job.workflow_id)
+        if draft is not None:
+            return draft.graph
+    return None
+
+
+def _upstream_output_pack_keys(graph: WorkflowGraph, graph_node_id: str) -> set[tuple[str, str]]:
+    """Tags and labels only follow incoming wires from the producing node."""
+    incoming: dict[str, list[str]] = {}
+    for edge in graph.edges:
+        incoming.setdefault(edge.target, []).append(edge.source)
+    related = {graph_node_id}
+    pending = [graph_node_id]
+    while pending:
+        for parent in incoming.get(pending.pop(), ()):
+            if parent not in related:
+                related.add(parent)
+                pending.append(parent)
+    return {
+        (node.algorithm_name, node.algorithm_version)
+        for node in graph.nodes
+        if node.id in related and node.kind == "algorithm" and node.algorithm_name
+    }
 
 
 def _artifact_row_to_json(row: Any) -> dict[str, Any]:

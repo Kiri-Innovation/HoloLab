@@ -556,7 +556,7 @@ async def test_api_measurement_distinguishes_invocation_and_parent(tmp_path, agg
     )
     registry = SimpleNamespace(
         get_output_port_spec=lambda *a: m.outputs["images"],
-        catalog_json=lambda: [m.model_dump(mode="json")],
+        catalog_json=lambda *, keys=None: [m.model_dump(mode="json")],
     )
     workflows = SimpleNamespace(get_snapshot=AsyncMock(return_value=SimpleNamespace(graph=graph)))
     _, dims, sizes, tags = await _resolve_handle_display_meta(
