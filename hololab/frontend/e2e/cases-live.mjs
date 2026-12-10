@@ -76,12 +76,16 @@ try {
 
   const passes = page.getByLabel("passes 当前值");
   await passes.fill("9");
+  const originalVariableInput = await passes.elementHandle();
+  const originalCanvasNode = await page.locator('.react-flow__node[data-id="read"]').elementHandle();
   await page.getByRole("combobox", { name: "calibration 当前值", exact: true }).fill(secondPath);
   for (let repeat = 0; repeat < 3; repeat++) {
     await selector.selectOption("default");
     await expect(passes).toHaveValue("2");
     await selector.selectOption(second);
     await expect(passes).toHaveValue("9");
+    expect(await passes.evaluate((current, original) => current === original, originalVariableInput)).toBe(true);
+    expect(await page.locator('.react-flow__node[data-id="read"]').evaluate((current, original) => current === original, originalCanvasNode)).toBe(true);
   }
   expect((await api(cases)).attempts).toEqual([]);
   await page.getByRole("button", { name: "保存 Case 值" }).click();
@@ -97,7 +101,16 @@ try {
 
   await page.getByRole("button", { name: "快照 × Cases", exact: true }).click();
   const matrix = page.getByRole("region", { name: "快照 × Cases" });
-  await expect(matrix.getByRole("columnheader")).toHaveCount(3);
+  const orderedColumns = () => matrix.locator("thead th[title]").evaluateAll(columns => columns.map(column => column.title));
+  await expect.poll(orderedColumns).toEqual(initialVersions);
+  await matrix.getByRole("button", { name: `取消星标 ${ordinary.snapshot_id.slice(0, 8)}` }).click();
+  await expect.poll(orderedColumns).toEqual([secondOrdinary.snapshot_id]);
+  await matrix.getByLabel("显示全部版本").check();
+  await expect.poll(orderedColumns).toEqual(initialVersions);
+  await matrix.getByRole("button", { name: `星标 ${ordinary.snapshot_id.slice(0, 8)}` }).click();
+  await expect(matrix.getByRole("button", { name: `取消星标 ${ordinary.snapshot_id.slice(0, 8)}` })).toBeVisible();
+  await matrix.getByLabel("显示全部版本").uncheck();
+  await expect.poll(orderedColumns).toEqual(initialVersions);
   await matrix.getByLabel("选择 Default 批测").check();
   await matrix.getByLabel("选择 Second calibration 批测").check();
   await matrix.getByRole("combobox", { name: "批测版本" }).selectOption(ordinary.snapshot_id);

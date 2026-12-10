@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, getSnapshot, patchRun } from "../api";
+import { readExactJSON } from "../exactIntegers";
 import { newId } from "../newId";
 import type { SnapshotDetail } from "../wire";
 import "./cases.css";
@@ -37,7 +38,7 @@ async function caseApi<T>(wid: string, suffix = "", method = "GET", body?: unkno
     const payload = await response.json().catch(() => ({}));
     throw new ApiError(response.status, payload.detail ?? response.statusText);
   }
-  return response.json();
+  return readExactJSON<T>(response);
 }
 
 export function useCases(wid: string | null, refreshSignal: number) {
