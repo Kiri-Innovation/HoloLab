@@ -3027,6 +3027,7 @@ class NodeRuntime:
             return
 
         assert result is not None
+        subprocess_drained_ts = time.time()
         if result.cancelled:
             await self._send(
                 "job_fail",
@@ -3091,13 +3092,18 @@ class NodeRuntime:
         # level registration is per-element bookkeeping that the
         # Artifacts page groups by ``output_port_name``.
         output_handles: dict[str, str] = {}
+        validation_finished_ts = time.time()
         for _elem_id, _elem_inputs, elem_outputs in batch:
             # Every element's outputs passed the batch contract check before the marker.
             per_elem_handles = await self._register_output_handles(
                 pack, assign.job_id, elem_outputs, validated=True
             )
             output_handles.update(per_elem_handles)
+        terminal_send_started_ts = time.time()
         await self._send("job_done", JobDone(job_id=assign.job_id, output_handles=output_handles))
+        log.info("job terminal sent", job_id=assign.job_id,
+                 subprocess_drained_ts=subprocess_drained_ts, validation_finished_ts=validation_finished_ts,
+                 terminal_send_started_ts=terminal_send_started_ts, terminal_sent_ts=time.time())
 
         # Successful job → immediately reclaim scratch. Bytes there served
         # their purpose (outputs are registered, marker is written) and

@@ -717,11 +717,10 @@ class WorkflowStore:
         critical-path work on every Continue/Fork.
         """
 
-        async with conn.execute(
+        rows = await conn.execute_fetchall(
             "SELECT updated_ts FROM workflows WHERE workflow_id=?", (workflow_id,)
-        ) as cur:
-            row = await cur.fetchone()
-        return row[0] if row is not None else None
+        )
+        return rows[0][0] if rows else None
 
     async def _get_cached(self, workflow_id: str) -> WorkflowRow | None:
         async with self._db.read() as conn:
@@ -1133,17 +1132,15 @@ class WorkflowStore:
                     ELSE json_array() END)
                 ELSE graph_json END
             """
-        async with (
-            self._db.read() as conn,
-            conn.execute(
+        async with self._db.read() as conn:
+            rows = await conn.execute_fetchall(
                 f"SELECT snapshot_id, workflow_id, {graph_column}, created_ts, "
                 "parent_snapshot_id, favorite, note FROM snapshots WHERE snapshot_id=?",
                 (snapshot_id,),
-            ) as cur,
-        ):
-            row = await cur.fetchone()
-        if row is None:
+            )
+        if not rows:
             return None
+        row = rows[0]
         graph = (
             await asyncio.to_thread(WorkflowGraph.model_validate_json, row[2])
             if len(row[2]) >= 64 * 1024 else WorkflowGraph.model_validate_json(row[2])

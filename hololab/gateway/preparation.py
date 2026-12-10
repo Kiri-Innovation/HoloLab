@@ -658,14 +658,12 @@ async def submitted_execution(
 
     token = token or preparation_token.get()
     if token:
-        async with (
-            app.state.db.read() as conn,
-            conn.execute(
+        async with app.state.db.read() as conn:
+            rows = await conn.execute_fetchall(
                 "SELECT revision,graph_json FROM execution_preparations WHERE token=? AND workflow_id=?",
                 (token, workflow_id),
-            ) as cur,
-        ):
-            row = await cur.fetchone()
+            )
+        row = rows[0] if rows else None
         if row is None or row[0] != context_revision(graph, app.state.registry.catalog_json()):
             raise HTTPException(
                 status_code=409,

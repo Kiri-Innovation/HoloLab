@@ -99,14 +99,12 @@ def install_submission_guard(app):
             ).hexdigest()
             lock = locks.setdefault(key, asyncio.Lock())
             async with lock:
-                async with (
-                    app.state.db.read() as conn,
-                    conn.execute(
+                async with app.state.db.read() as conn:
+                    rows = await conn.execute_fetchall(
                         "SELECT request_fingerprint,response_json FROM execution_submissions WHERE request_id=?",
                         (key,),
-                    ) as cur,
-                ):
-                    prior = await cur.fetchone()
+                    )
+                prior = rows[0] if rows else None
                 if prior:
                     if prior[0] != fingerprint:
                         return JSONResponse(

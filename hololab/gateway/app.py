@@ -621,6 +621,9 @@ def create_app(
     # The submission guard persists the JSON receipt. Compress only after
     # that receipt has been read and stored as text.
     app.add_middleware(GZipMiddleware, minimum_size=1024)
+    from hololab.gateway.run_boundary import RunBoundary
+
+    app.add_middleware(RunBoundary, gateway=app)
     return app
 
 
@@ -5348,6 +5351,7 @@ async def _dispatch_node_frame(
 
     if kind == "job_done":
         assert isinstance(payload, JobDone)
+        terminal_received_ts = time.time()
         job = await store.get(payload.job_id)
         if job is None:
             return
@@ -5366,6 +5370,8 @@ async def _dispatch_node_frame(
         new = JobStateMachine.transition(job, JobState.DONE)
         kind_ev, ev_payload = event_from_transition(job, new)
         await store.update(new, kind_ev, ev_payload)
+        log.info("job terminal committed", job_id=new.job_id,
+                 frame_received_ts=terminal_received_ts, committed_ts=time.time())
         # V8 attribution: record this done job in the snapshot_jobs
         # bridge so Continue/Fork dispatch and list_by_snapshot see it.
         # ``run_snapshot`` writes the same row (belt-and-braces —
