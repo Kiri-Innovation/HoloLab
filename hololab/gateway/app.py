@@ -4970,9 +4970,9 @@ async def _resolve_derived_dim_labels(
 
 async def _handle_producer_graph(job: Job, workflows: WorkflowStore) -> WorkflowGraph | None:
     if job.snapshot_id:
-        snapshot = await workflows.get_snapshot(job.snapshot_id)
-        if snapshot is not None:
-            return snapshot.graph
+        graph = await workflows.get_snapshot_preview_graph(job.snapshot_id)
+        if graph is not None:
+            return graph
     if job.workflow_id:
         draft = await workflows.get_draft(job.workflow_id)
         if draft is not None:

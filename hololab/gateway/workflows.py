@@ -1158,6 +1158,20 @@ class WorkflowStore:
             note=row[6],
         )
 
+    async def get_snapshot_preview_graph(self, snapshot_id: str) -> WorkflowGraph | None:
+        """Read graph declarations for preview tags and axes without run evidence."""
+        async with self._db.read() as conn:
+            rows = await conn.execute_fetchall(
+                "SELECT json_remove(graph_json, '$.execution') FROM snapshots WHERE snapshot_id=?",
+                (snapshot_id,),
+            )
+        if not rows:
+            return None
+        graph_json = rows[0][0]
+        if len(graph_json) >= 64 * 1024:
+            return await asyncio.to_thread(WorkflowGraph.model_validate_json, graph_json)
+        return WorkflowGraph.model_validate_json(graph_json)
+
     async def get_snapshots_for_selection(self, snapshot_ids: list[str]) -> dict[str, SnapshotRow]:
         """Read graphs for canvas result selection, which never returns frozen graphs.
 

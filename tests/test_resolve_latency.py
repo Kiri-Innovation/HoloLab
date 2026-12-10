@@ -44,7 +44,7 @@ async def test_legacy_tags_follow_source_packages_from_the_producer_snapshot():
     job = SimpleNamespace(snapshot_id="snapshot", workflow_id="flow", graph_node_id="relay")
     jobs = SimpleNamespace(get=AsyncMock(return_value=job))
     workflows = SimpleNamespace(
-        get_snapshot=AsyncMock(return_value=SimpleNamespace(graph=graph)),
+        get_snapshot_preview_graph=AsyncMock(return_value=graph),
         get_draft=AsyncMock(side_effect=AssertionError("live draft read")),
     )
     registry = SimpleNamespace(catalog_json=Mock(return_value=[

@@ -289,11 +289,11 @@ async def test_preview_label_resolution_catalog_only_visits_upstream_packages():
     registry = SimpleNamespace(catalog_json=Mock(return_value=entries))
 
     async def snapshot(_snapshot_id):
-        return SimpleNamespace(graph=graph)
+        return graph
 
     job = SimpleNamespace(snapshot_id="snapshot", workflow_id="flow", graph_node_id="relay", params={})
     labels = await _resolve_derived_dim_labels(
-        job, "out", registry=registry, workflows=SimpleNamespace(get_snapshot=snapshot),
+        job, "out", registry=registry, workflows=SimpleNamespace(get_snapshot_preview_graph=snapshot),
     )
     assert labels == ["view"]
     registry.catalog_json.assert_called_once_with(
