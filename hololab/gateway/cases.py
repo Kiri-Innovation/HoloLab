@@ -8,6 +8,7 @@ import time
 import uuid
 from contextlib import suppress
 from dataclasses import dataclass
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, StrictStr
@@ -38,6 +39,7 @@ class CaseValues(BaseModel):
 
 
 class BatchRequest(BaseModel):
+    mode: Literal["full", "incremental"] = "full"
     batch_id: uuid.UUID
     version_id: str | None = None
     case_ids: list[str] = Field(min_length=1, max_length=50)
@@ -169,7 +171,9 @@ async def reconcile(app, workflow_id=None):
             SELECT a.attempt_id, a.snapshot_id, s.graph_json,
                    COUNT(DISTINCT CASE WHEN j.parent_job_id IS NULL AND j.state='done' THEN j.graph_node_id END)
               FROM case_attempts a LEFT JOIN snapshots s ON s.snapshot_id=a.snapshot_id
-              LEFT JOIN jobs j ON j.snapshot_id=a.snapshot_id
+              LEFT JOIN jobs j ON j.snapshot_id=a.snapshot_id OR j.job_id IN (
+                  SELECT job_id FROM snapshot_jobs WHERE snapshot_id=a.snapshot_id
+              )
              WHERE a.state='recovering' AND (? IS NULL OR a.workflow_id=?)
              GROUP BY a.attempt_id
              HAVING SUM(CASE WHEN j.state IN ('pending','assigned','running','orphaned') THEN 1 ELSE 0 END)=0
@@ -225,6 +229,24 @@ async def stop_cases(app):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+# Membership includes inherited real jobs and the current snapshot's own jobs.
+# Count a fan-out as one node, never as the number of shards.
+ATTEMPT_COUNTS = """
+    (SELECT COUNT(*) FROM snapshot_jobs sj JOIN jobs j USING (job_id)
+     WHERE sj.snapshot_id=a.snapshot_id AND j.parent_job_id IS NULL),
+    (SELECT COUNT(*) FROM case_inherited_nodes ci WHERE ci.snapshot_id=a.snapshot_id)
+"""
+
+
+def attempt_provenance(total, inherited, state):
+    executed = total - inherited
+    if inherited:
+        provenance = "inherited" if state == "done" and not executed else "mixed"
+    else:
+        provenance = "executed" if executed else None
+    return {"executed_nodes": executed, "inherited_nodes": inherited, "provenance": provenance}
+
+
 @router.get("")
 async def get_cases(workflow_id: str, request: Request, all_versions: bool = False):
     app = request.app
@@ -254,9 +276,10 @@ async def get_cases(workflow_id: str, request: Request, all_versions: bool = Fal
         )
         attempts = await fetch(
             conn,
-            """
-            SELECT attempt_id,case_id,version_id,batch_id,case_revision,snapshot_id,state,error,created_ts
-            FROM case_attempts WHERE workflow_id=?
+            f"""
+            SELECT attempt_id,case_id,version_id,batch_id,case_revision,snapshot_id,state,error,
+                   created_ts,mode, {ATTEMPT_COUNTS}
+            FROM case_attempts a WHERE workflow_id=?
             ORDER BY created_ts DESC,attempt_id DESC
             """,
             (workflow_id,),
@@ -284,9 +307,10 @@ async def get_cases(workflow_id: str, request: Request, all_versions: bool = Fal
                 "state": state,
                 "error": error,
                 "created_ts": ts,
-                "provenance": "executed" if sid else None,
+                "mode": mode,
+                **attempt_provenance(total, inherited, state),
             }
-            for aid, cid, vid, batch, rev, sid, state, error, ts in attempts
+            for aid, cid, vid, batch, rev, sid, state, error, ts, mode, total, inherited in attempts
         ],
     }
 
@@ -327,16 +351,19 @@ async def get_batch(workflow_id: str, batch_id: uuid.UUID, request: Request):
         for entry in entries:
             attempts = await fetch(
                 conn,
-                "SELECT state,error,snapshot_id,case_revision,values_json FROM case_attempts WHERE attempt_id=?",
+                f"""SELECT state,error,snapshot_id,case_revision,values_json,mode, {ATTEMPT_COUNTS}
+                    FROM case_attempts a WHERE attempt_id=?""",
                 (entry["attempt_id"],),
             )
-            state, error, sid, revision, values = attempts[0]
+            state, error, sid, revision, values, mode, total, inherited = attempts[0]
             entry.update(
                 state=state,
                 error=error,
                 snapshot_id=sid,
                 case_revision=revision,
                 frozen_values=json.loads(values),
+                mode=mode,
+                **attempt_provenance(total, inherited, state),
             )
     return {"batch_id": batch_id, "attempts": entries}
 
@@ -419,13 +446,13 @@ async def dispatch_cases(app):
                 queued = await fetch(
                     conn,
                     """
-                    SELECT a.attempt_id,a.workflow_id,a.case_id,a.values_json,v.definition_json
+                    SELECT a.attempt_id,a.workflow_id,a.case_id,a.values_json,v.definition_json,a.mode
                     FROM case_attempts a JOIN case_versions v USING (version_id)
                     WHERE a.state='queued' ORDER BY a.created_ts,a.attempt_id LIMIT ?
                     """,
                     (capacity,),
                 )
-            for aid, wid, cid, values, graph in queued:
+            for aid, wid, cid, values, graph, mode in queued:
                 definition = WorkflowGraph.model_validate_json(graph)
                 # Node sessions reconnect after the gateway starts. Leave
                 # persisted work queued during that initial registration window.
@@ -454,6 +481,7 @@ async def dispatch_cases(app):
                             cid,
                             definition,
                             json.loads(values),
+                            mode,
                         ),
                         name=f"hololab-case-{aid}",
                     )
@@ -465,7 +493,8 @@ async def dispatch_cases(app):
             await asyncio.wait_for(wake.wait(), timeout=1.0)
 
 
-async def run_case(app, workflow_id, attempt_id, case_id, definition, values):
+async def run_case(app, workflow_id, attempt_id, case_id, definition, values, mode):
+    from hololab.gateway.case_reuse import CaseReuse
     from hololab.gateway.execution import run_snapshot
     from hololab.gateway.preparation import validate_prepared_graph
 
@@ -509,7 +538,10 @@ async def run_case(app, workflow_id, attempt_id, case_id, definition, values):
         )
         sid = snapshot.snapshot_id
         app.state.hub.case_snapshots[sid] = case_id
-        await run_snapshot(app, snapshot_id=sid, graph=snapshot.graph, workflow_id=workflow_id)
+        policy = await CaseReuse.for_attempt(app, snapshot, attempt_id, mode)
+        await run_snapshot(
+            app, snapshot_id=sid, graph=snapshot.graph, workflow_id=workflow_id, case_reuse=policy
+        )
         await status("done")
     except Exception as exc:
         message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
@@ -528,7 +560,11 @@ async def run_batch(workflow_id: str, body: BatchRequest, request: Request):
     draft = await draft_for(app, workflow_id)
     batch = str(body.batch_id)
     case_ids = sorted(set(body.case_ids))
-    request_key = json.dumps([body.version_id, case_ids])
+    request_key = json.dumps(
+        [body.version_id, case_ids]
+        if body.mode == "full"
+        else [body.version_id, case_ids, body.mode]
+    )
 
     async def existing(conn):
         rows = await fetch(
@@ -596,17 +632,26 @@ async def run_batch(workflow_id: str, body: BatchRequest, request: Request):
             )
         attempts = []
         for cid in case_ids:
+            case = cases[cid]
+            revision = str(case["revision"])
             active = await fetch(
                 conn,
-                "SELECT attempt_id FROM case_attempts WHERE version_id=? AND case_id=? "
+                "SELECT attempt_id,mode,case_revision FROM case_attempts WHERE version_id=? AND case_id=? "
                 "AND state IN ('queued','running','recovering')",
                 (version_id, cid),
             )
+            if active and active[0][1] != body.mode:
+                raise HTTPException(
+                    409, "A different run mode is already active for this version and Case"
+                )
+            if active and active[0][2] != revision:
+                raise HTTPException(
+                    409, "An earlier revision of this Case is already running this version"
+                )
             aid = active[0][0] if active else str(uuid.uuid4())
             attempts.append({"case_id": cid, "attempt_id": aid, "version_id": version_id})
             if active:
                 continue
-            case = cases[cid]
             overrides = (
                 default_values_by_key(draft.graph) if cid == DEFAULT_CASE else case["values"]
             )
@@ -617,16 +662,17 @@ async def run_batch(workflow_id: str, body: BatchRequest, request: Request):
                     values[name] = overrides[key]
             await conn.execute(
                 "INSERT INTO case_attempts (attempt_id,workflow_id,case_id,version_id,batch_id,"
-                "case_revision,values_json,state,created_ts) VALUES (?,?,?,?,?,?,?,'queued',?)",
+                "case_revision,values_json,state,created_ts,mode) VALUES (?,?,?,?,?,?,?,'queued',?,?)",
                 (
                     aid,
                     workflow_id,
                     cid,
                     version_id,
                     batch,
-                    str(case["revision"]),
+                    revision,
                     json.dumps(values),
                     time.time(),
+                    body.mode,
                 ),
             )
         await conn.execute(

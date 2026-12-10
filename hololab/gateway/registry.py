@@ -112,6 +112,7 @@ class NodeSession:
     intrinsics: list[str] = field(default_factory=list)
     library_wakeup: bool = False
     content_identity: bool = False
+    case_data_identity: bool = False
     environment_checks: bool = False
     pending_environment: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
     registry_v1: bool = False

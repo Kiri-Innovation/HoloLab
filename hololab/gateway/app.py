@@ -508,6 +508,7 @@ def create_app(
         app.state.pending_path_browses = {}
         app.state.pending_parameter_preparations = {}
         app.state.pending_code_identities = {}
+        app.state.pending_case_data_identities = {}
         app.state.pending_capabilities = {}
         app.state.pending_pack_status = {}
         app.state.pending_pack_installs = {}
@@ -3418,14 +3419,31 @@ def _mount_routes(app: FastAPI) -> None:
             async with (
                 app.state.db.read() as conn,
                 conn.execute(
-                    "SELECT attempt_id,version_id,batch_id,case_revision FROM case_attempts WHERE snapshot_id=?",
+                    "SELECT attempt_id,version_id,batch_id,case_revision,mode FROM case_attempts WHERE snapshot_id=?",
                     (snapshot_id,),
                 ) as cur,
             ):
                 if row := await cur.fetchone():
                     case_evidence = dict(
-                        zip(("attempt_id", "version_id", "batch_id", "revision"), row, strict=True)
+                        zip(("attempt_id", "version_id", "batch_id", "revision", "mode"), row, strict=True)
                     )
+            if case_evidence is not None:
+                async with (
+                    app.state.db.read() as conn,
+                    conn.execute(
+                        "SELECT graph_node_id,job_id,source_snapshot_id,source_version_id,"
+                        "origin_snapshot_id,origin_version_id,witness_sha256 "
+                        "FROM case_inherited_nodes WHERE snapshot_id=? ORDER BY graph_node_id",
+                        (snapshot_id,),
+                    ) as cur,
+                ):
+                    fields = (
+                        "graph_node_id", "job_id", "source_snapshot_id", "source_version_id",
+                        "origin_snapshot_id", "origin_version_id", "witness_sha256",
+                    )
+                    case_evidence["inherited_nodes"] = [
+                        dict(zip(fields, item, strict=True)) for item in await cur.fetchall()
+                    ]
         from hololab.gateway.preparation import snapshot_code_evidence, snapshot_variable_evidence
         from hololab.publication_notes import notes_for
 
@@ -4436,6 +4454,7 @@ async def _handle_node_socket(app: FastAPI, ws: WebSocket) -> None:
         session.intrinsics = list(payload.intrinsics)
         session.library_wakeup = payload.library_wakeup
         session.content_identity = payload.content_identity
+        session.case_data_identity = payload.case_data_identity
         session.environment_checks = payload.environment_checks
         session.registry_v1 = payload.registry_v1
         session.pack_install_v1 = payload.pack_install_v1
@@ -4567,6 +4586,7 @@ async def _await_node_reply(
         "pending_path_browses",
         "pending_parameter_preparations",
         "pending_code_identities",
+        "pending_case_data_identities",
         "pending_capabilities",
         "pending_pack_status",
         "pending_pack_installs",
@@ -4903,6 +4923,7 @@ async def _dispatch_node_frame(
     if kind in (
         "prepare_params_resp",
         "code_identity_resp",
+        "case_data_identity_resp",
         "capability_resp",
         "pack_status_resp",
         "pack_install_resp",
@@ -4919,6 +4940,8 @@ async def _dispatch_node_frame(
             if kind == "capability_resp"
             else app.state.pending_code_identities
             if kind == "code_identity_resp"
+            else app.state.pending_case_data_identities
+            if kind == "case_data_identity_resp"
             else app.state.pending_parameter_preparations
         )
         future = pending.get(payload.req_id)

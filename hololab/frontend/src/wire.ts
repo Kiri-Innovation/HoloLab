@@ -778,7 +778,22 @@ export interface PublicationNote {
 
 export interface SnapshotDetail {
   case_id?: string | null;
-  case_evidence?: { attempt_id: string; version_id: string; batch_id: string; revision: string } | null;
+  case_evidence?: {
+    attempt_id: string;
+    version_id: string;
+    batch_id: string;
+    revision: string;
+    mode: "full" | "incremental";
+    inherited_nodes: {
+      graph_node_id: string;
+      job_id: string;
+      source_snapshot_id: string;
+      source_version_id: string;
+      origin_snapshot_id: string;
+      origin_version_id: string;
+      witness_sha256: string;
+    }[];
+  } | null;
   variable_evidence?: {status: string; local_values?: Record<string, unknown>; resolved_values?: Record<string, unknown>; parameter_bindings?: Record<string, Record<string, string>>} | null;
   published_as?: Record<string, PublicationNote[]>;
   code_evidence?: Record<string, {

@@ -20,8 +20,11 @@ type Attempt = {
   snapshot_id: string | null;
   state: string;
   error: string | null;
-  provenance: "executed" | null;
+  provenance: "executed" | "inherited" | "mixed" | null;
+  inherited_nodes: number;
+  executed_nodes: number;
 };
+type RunMode = "full" | "incremental";
 type CaseData = { cases: Case[]; versions: Version[]; attempts: Attempt[] };
 const EMPTY: CaseData = { cases: [], versions: [], attempts: [] };
 
@@ -169,15 +172,15 @@ export function useCases(wid: string | null, refreshSignal: number) {
   // Keep the idempotency key when an answer is lost. A successful request
   // clears it so an explicit later retry submits a fresh full execution.
   const batchKeys = useRef(new Map<string, string>());
-  const run = async (ids: string[], versionId: string | null = null) => {
+  const run = async (ids: string[], versionId: string | null = null, mode: RunMode = "incremental") => {
     if (!wid) return;
     setError("");
-    const key = JSON.stringify([wid, versionId, [...ids].sort()]);
+    const key = JSON.stringify([wid, versionId, [...ids].sort(), mode]);
     const batchId = batchKeys.current.get(key) ?? newId();
     batchKeys.current.set(key, batchId);
     try {
       await Promise.all(ids.map(save));
-      await caseApi(wid, "/batches", "POST", { batch_id: batchId, version_id: versionId, case_ids: ids });
+      await caseApi(wid, "/batches", "POST", { batch_id: batchId, version_id: versionId, case_ids: ids, mode });
       batchKeys.current.delete(key);
       await refresh();
     } catch (err) {
@@ -230,7 +233,7 @@ export function CaseSelector({ cases, beforeRun, onOpen }: {
       <button type="submit" disabled={submitting}>创建</button>
     </form>}
     {cases.latest && <span role="status">
-      最近运行 · {labels[cases.latest.state] ?? cases.latest.state}
+      最近运行 · {attemptLabel(cases.latest)}
       {cases.latest.snapshot_id && <button type="button" onClick={() => onOpen(cases.latest!.snapshot_id!)}>
         版本 {cases.latest.version_id.slice(0, 8)}
       </button>}
@@ -265,14 +268,16 @@ export function CasesMatrix({ cases, onOpen, beforeRun }: {
       event.preventDefault();
       if (!version) return;
       setBusy(true);
-      try { await beforeRun(); await cases.run(checked, version.version_id); }
+      const mode = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value");
+      try { await beforeRun(); await cases.run(checked, version.version_id, mode === "full" ? "full" : "incremental"); }
       catch (err) { cases.setError(String(err)); }
       finally { setBusy(false); }
     }}>
       <label>批测版本 <select aria-label="批测版本" value={version?.version_id ?? ""} onChange={event => setVersionId(event.target.value)}>
         {versions.map(v => <option key={v.version_id} value={v.version_id}>{versionLabel(v)}</option>)}
       </select></label>
-      <button type="submit" disabled={busy || !version || !checked.length}>全量运行所选 Cases</button>
+      <button type="submit" value="incremental" disabled={busy || !version || !checked.length}>增量运行所选 Cases</button>
+      <button type="submit" value="full" disabled={busy || !version || !checked.length}>全量运行所选 Cases</button>
     </form>
     {!versions.length && <p>工作流还没有快照。运行当前画布即可创建版本。</p>}
     <div className="hl-cases-grid-scroll"><table>
@@ -292,14 +297,14 @@ export function CasesMatrix({ cases, onOpen, beforeRun }: {
           return <td key={v.version_id} title={attempt?.attempt_id} data-case-state={attempt?.state ?? "empty"}>
             {attempt ? <>
               {attempt.snapshot_id ? <button type="button" onClick={() => onOpen(attempt.snapshot_id!)}>
-                {labels[attempt.state] ?? attempt.state} · 执行记录
-              </button> : labels[attempt.state] ?? attempt.state}
+                {attemptLabel(attempt)}
+              </button> : attemptLabel(attempt)}
               {attempt.error && <small>{attempt.error}</small>}
               {String(row.revision) !== attempt.case_revision && <small>使用历史 Case 值</small>}
               {!!history.length && <details><summary>较早尝试（{history.length}）</summary>
                 {history.map(item => <div key={item.attempt_id} title={item.error ?? item.attempt_id}>
                   {item.snapshot_id ? <button type="button" onClick={() => onOpen(item.snapshot_id!)}>
-                    {labels[item.state] ?? item.state} · {item.attempt_id.slice(0, 8)}
+                    {attemptLabel(item)} · {item.attempt_id.slice(0, 8)}
                   </button> : `${labels[item.state] ?? item.state} · ${item.attempt_id.slice(0, 8)}`}
                 </div>)}
               </details>}
@@ -311,6 +316,16 @@ export function CasesMatrix({ cases, onOpen, beforeRun }: {
       </tr>)}</tbody>
     </table></div>
   </section>;
+}
+
+function attemptLabel(attempt: Attempt) {
+  const state = labels[attempt.state] ?? attempt.state;
+  if (attempt.provenance === "inherited") return `${state} · 整格继承 (${attempt.inherited_nodes})`;
+  if (attempt.provenance === "mixed") {
+    const label = attempt.state === "done" ? "部分继承" : "已继承";
+    return `${state} · ${label} (${attempt.inherited_nodes}) · 执行 (${attempt.executed_nodes})`;
+  }
+  return attempt.provenance === "executed" ? `${state} · 执行记录` : state;
 }
 
 function versionLabel(version: Version) {

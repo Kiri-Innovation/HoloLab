@@ -33,6 +33,8 @@ _KIND_REGISTRY: dict[str, type[BaseModel]] = {
     "process_terminate_resp": messages.ProcessTerminateResp,
     "code_identity_req": messages.CodeIdentityReq,
     "code_identity_resp": messages.CodeIdentityResp,
+    "case_data_identity_req": messages.CaseDataIdentityReq,
+    "case_data_identity_resp": messages.CaseDataIdentityResp,
     "capability_req": messages.CapabilityReq,
     "capability_resp": messages.CapabilityResp,
     "pack_reload_req": messages.PackReloadReq,

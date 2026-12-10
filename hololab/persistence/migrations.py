@@ -994,6 +994,32 @@ CREATE TABLE case_batches (
 )
 
 
+MIGRATIONS.append(
+    (
+        36,
+        """
+ALTER TABLE case_attempts ADD COLUMN mode TEXT NOT NULL DEFAULT 'full';
+CREATE TABLE case_job_witnesses (
+ job_id TEXT PRIMARY KEY REFERENCES jobs(job_id) ON DELETE CASCADE,
+ witness_json TEXT NOT NULL
+);
+CREATE TABLE case_inherited_nodes (
+ snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+ graph_node_id TEXT NOT NULL,
+ job_id TEXT NOT NULL,
+ source_snapshot_id TEXT NOT NULL,
+ source_version_id TEXT NOT NULL,
+ origin_snapshot_id TEXT NOT NULL,
+ origin_version_id TEXT NOT NULL,
+ witness_sha256 TEXT NOT NULL,
+ PRIMARY KEY (snapshot_id,graph_node_id),
+ FOREIGN KEY (snapshot_id,job_id) REFERENCES snapshot_jobs(snapshot_id,job_id) ON DELETE CASCADE
+);
+""",
+    )
+)
+
+
 async def current_schema_version(conn: aiosqlite.Connection) -> int:
     """Return the DB's applied schema version, or 0 for a fresh database."""
 

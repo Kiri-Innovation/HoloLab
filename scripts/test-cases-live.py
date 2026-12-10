@@ -22,7 +22,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def fixture_pack(directory: Path, name: str, *, source: bool) -> None:
+def fixture_pack(directory: Path, name: str, *, source: bool, reuse: bool = True) -> None:
     directory = directory / f"{name}@0.0.1"
     directory.mkdir(parents=True)
     port = {"tags": ["text"], "storage": "file"}
@@ -32,9 +32,13 @@ def fixture_pack(directory: Path, name: str, *, source: bool) -> None:
             "passes": {"type": "int", "default": 1},
         }
         if source
-        else {}
+        else {"suffix": {"type": "string", "default": ""}}
     )
-    args = ["{{ params.filename }}", "{{ params.passes }}"] if source else ["{{ inputs.data }}"]
+    args = (
+        ["read", "{{ params.filename }}", "{{ params.passes }}"]
+        if source
+        else ["check", "{{ inputs.data }}", "{{ params.suffix }}"]
+    )
     manifest = {
         "apiVersion": "hololab.dev/v1",
         "kind": "Algorithm",
@@ -46,6 +50,7 @@ def fixture_pack(directory: Path, name: str, *, source: bool) -> None:
         "params": params,
         "outputs": {"result": port},
         "runtime": {"env": "cases-fixture"},
+        **({"requires": {"python": ">=3.10"}, "case_reuse": True} if reuse else {}),
         "exec": {
             "shell": 'python "{{ pack_dir }}/run.py" '
             + " ".join(f'"{arg}"' for arg in [*args, "{{ outputs.result }}"])
@@ -56,11 +61,21 @@ def fixture_pack(directory: Path, name: str, *, source: bool) -> None:
 import sys
 import time
 
-content = Path(sys.argv[1]).read_text()
-if len(sys.argv) == 4:
+mode, source, value, output = sys.argv[1:]
+content = Path(source).read_text()
+if mode == "read":
     time.sleep(2)
-    content += ":" + sys.argv[2]
-Path(sys.argv[-1]).write_text(content)
+    if content == "fixture upstream failure":
+        raise ValueError(content)
+    content += ":" + value
+elif value == "fail":
+    raise ValueError("fixture consumer failure")
+elif value == "symlink":
+    Path(output).symlink_to(source)
+    raise SystemExit(0)
+else:
+    content += value
+Path(output).write_text(content)
 """
     (directory / "run.py").write_text(script, encoding="utf-8")
 
@@ -81,8 +96,10 @@ def main() -> None:
         raise SystemExit("Set HOLOLAB_CASES_TEST_PREFIX to an absolute conda prefix.")
     with tempfile.TemporaryDirectory(prefix="hololab-cases-live-") as tmp:
         location = Path(tmp)
-        for name, source in (("cases-live-read", True), ("cases-live-check", False)):
-            fixture_pack(location / "packs", name, source=source)
+        incremental = "--incremental" in sys.argv
+        fixture_pack(location / "packs", "cases-live-read", source=True, reuse=incremental)
+        fixture_pack(location / "packs", "cases-live-check", source=False, reuse=incremental)
+        fixture_pack(location / "packs", "cases-live-opaque", source=False, reuse=False)
         gateway, files = ports()
         config = location / "home" / "node" / "config.yaml"
         config.parent.mkdir(parents=True)
@@ -149,11 +166,14 @@ def main() -> None:
                     else:
                         raise RuntimeError("Isolated compute node did not register")
                 subprocess.run(
-                    ["node", "e2e/cases-live.mjs"],
+                    [
+                        "node",
+                        "e2e/cases-inheritance-live.mjs" if incremental else "e2e/cases-live.mjs",
+                    ],
                     cwd=ROOT / "hololab/frontend",
                     env=env,
                     check=True,
-                    timeout=120,
+                    timeout=240,
                 )
             except Exception:
                 useful = [

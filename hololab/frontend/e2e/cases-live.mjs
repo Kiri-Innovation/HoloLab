@@ -116,6 +116,12 @@ try {
   expect(concurrent.attempts[0].attempt_id).toBe(sent.attempts.find(attempt => attempt.case_id === second).attempt_id);
   // Change a Case revision after submission and switch away before it completes.
   await api(`${cases}/${second}/values`, "PUT", { revision: 1, values: { calibration: secondPath, passes: 10 } });
+  await api(`${cases}/batches`, "POST", {
+    batch_id: randomUUID(), version_id: ordinary.snapshot_id, case_ids: [second],
+  }, 409);
+  expect(await api(`${cases}/batches`, "POST", {
+    batch_id: sent.batch_id, version_id: ordinary.snapshot_id, case_ids: [second, "default"],
+  }, 202)).toEqual(sent);
   await selector.selectOption("default");
   await expect(passes).toHaveValue("2");
   const batch = id => api(`${cases}/batches/${id}`);

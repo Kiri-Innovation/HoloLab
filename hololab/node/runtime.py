@@ -1002,6 +1002,7 @@ class NodeRuntime:
             intrinsics=["array-assemble", "constant-v1", "literal-v3"],
             library_wakeup=True,
             content_identity=True,
+            case_data_identity=True,
             environment_checks=True,
             registry_v1=True,
             pack_install_v1=True,
@@ -1193,6 +1194,10 @@ class NodeRuntime:
                     task.add_done_callback(lens_tasks.discard)
                 elif env.kind == "code_identity_req":
                     task = asyncio.create_task(self._code_identity_reply(payload))
+                    lens_tasks.add(task)
+                    task.add_done_callback(lens_tasks.discard)
+                elif env.kind == "case_data_identity_req":
+                    task = asyncio.create_task(self._case_data_identity_reply(payload))
                     lens_tasks.add(task)
                     task.add_done_callback(lens_tasks.discard)
                 elif env.kind == "prepare_params_req":
@@ -1468,6 +1473,16 @@ class NodeRuntime:
         except Exception as exc:
             response = CapabilityResp(req_id=request.req_id, error=str(exc))
         await self._safe_send("capability_resp", response)
+
+    async def _case_data_identity_reply(self, request) -> None:
+        from hololab.node.case_identity import observe_paths
+        from hololab.protocol.messages import CaseDataIdentityResp
+
+        identities = await asyncio.to_thread(observe_paths, request.paths)
+        await self._safe_send(
+            "case_data_identity_resp",
+            CaseDataIdentityResp(req_id=request.req_id, identities=identities),
+        )
 
     async def _code_identity_reply(self, request) -> None:
         from hololab.content_scope import Baselines, capture

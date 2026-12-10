@@ -3203,6 +3203,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             <SnapshotBanner
               snapshot={viewingSnapshot}
               onBack={onExitSnapshot}
+              onOpenSource={sid => void onOpenSnapshot(sid)}
               onRestored={() => {
                 if (workflowId) void onLoad(workflowId);
                 onExitSnapshot();

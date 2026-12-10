@@ -48,3 +48,16 @@
 .hl-cases-matrix th,
 .hl-cases-matrix td { border: 1px solid var(--border); min-width: 105px; padding: 6px; text-align: left; }
 .hl-cases-matrix small { display: block; overflow-wrap: anywhere; }
+.hl-case-lineage { position: relative; }
+.hl-case-lineage ul {
+  position: absolute;
+  margin: 0;
+  padding: 8px 16px;
+  width: max-content;
+  max-height: 40vh;
+  overflow: auto;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
