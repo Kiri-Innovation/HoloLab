@@ -20,6 +20,7 @@ import uuid
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
+from itertools import islice
 from typing import Any, Awaitable, Callable, Literal
 
 import aiosqlite
@@ -2539,6 +2540,16 @@ def _output_handle_specs(
     return specs
 
 
+def _output_handle_entry(handle, dim_labels, facts):
+    return {
+        "handle_id": handle.handle_id,
+        "tags": list(handle.tags),
+        "dim_labels": dim_labels,
+        "deleted": handle.deleted_ts is not None,
+        **facts,
+    }
+
+
 def _output_handle_facts(
     specs: Iterable[tuple[str, Handle, list[str] | None]], cache
 ) -> dict[str, dict[str, Any]]:
@@ -2549,15 +2560,7 @@ def _output_handle_facts(
     out: dict[str, dict[str, Any]] = {}
     for port, h, dim_labels in specs:
         facts = cache.get_or_compute(h, dim_labels=dim_labels)
-        entry: dict[str, Any] = {
-            "handle_id": h.handle_id,
-            "tags": list(h.tags),
-            "dim_labels": dim_labels,
-            "deleted": h.deleted_ts is not None,
-        }
-        for key, value in facts.items():
-            entry[key] = value
-        out[port] = entry
+        out[port] = _output_handle_entry(h, dim_labels, facts)
     return out
 
 
@@ -2574,6 +2577,58 @@ async def _preview_facts(specs_by_slot, cache) -> dict[str, dict[str, Any]]:
     return await to_thread.run_sync(
         _output_handle_facts_by_slot, specs_by_slot, cache, limiter=cache.preview_workers
     )
+
+
+async def _snapshot_preview_facts(specs_by_slot, cache) -> dict[str, dict[str, Any]]:
+    """Allow independent snapshot probes to share the existing preview budget."""
+    if not any(specs_by_slot.values()):
+        return {slot: {} for slot in specs_by_slot}
+
+    # Small batches yield the shared limiter between requests. Keep each
+    # handle in one batch so repeated references never start duplicate probes.
+    probes = {}
+    for specs in specs_by_slot.values():
+        for _port, handle, labels in specs:
+            probes.setdefault((handle.handle_id, tuple(labels or ())), (handle, labels))
+    if len(probes) <= 4:
+        return await _preview_facts(specs_by_slot, cache)
+
+    work = iter(probes.items())
+    facts = {}
+    failed = asyncio.Event()
+
+    def compute(batch):
+        return {
+            key: cache.get_or_compute(handle, dim_labels=labels) for key, (handle, labels) in batch
+        }
+
+    async def read_batches():
+        try:
+            while not failed.is_set():
+                batch = list(islice(work, 4))
+                if not batch:
+                    return
+                facts.update(await to_thread.run_sync(compute, batch, limiter=cache.preview_workers))
+        except Exception:
+            failed.set()
+            raise
+
+    from hololab.type_registry import registry
+
+    with registry.read_batch():
+        results = await asyncio.gather(read_batches(), read_batches(), return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+
+    # Assemble in the original port order, including aliases and empty slots.
+    return {
+        slot: {
+            port: _output_handle_entry(handle, labels, facts[(handle.handle_id, tuple(labels or ()))])
+            for port, handle, labels in specs
+        }
+        for slot, specs in specs_by_slot.items()
+    }
 
 
 async def latest_runs_for_workflow(
@@ -2780,7 +2835,7 @@ async def latest_runs_for_snapshot(
             graph=graph,
             packs_by_key=packs_by_key,
         )
-    facts_by_slot = await _preview_facts(specs_by_slot, cache)
+    facts_by_slot = await _snapshot_preview_facts(specs_by_slot, cache)
     for gnid, job_id, state, fail_reason, alg_name, alg_version, job_created_ts in rows:
         out[gnid] = {
             "job_id": job_id,
