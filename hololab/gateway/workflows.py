@@ -855,6 +855,7 @@ class WorkflowStore:
         expected_attempts: dict[str, str] | None = None,
         inherited_members: list[tuple[str, str]] | None = None,
         inherited_write_span: dict[str, float] | None = None,
+        owns_prepared_graph: bool = False,
         check_fork_parent: Callable[[aiosqlite.Connection], Awaitable[None]] | None = None,
     ) -> SnapshotRow:
         """Create a new snapshot row.
@@ -875,7 +876,8 @@ class WorkflowStore:
 
         if self.file_authority and (graph.execution or {}).get("draft_updated_ts") is not None:
             await self.get_draft(workflow_id)
-        graph = graph.model_copy(deep=True)
+        if not owns_prepared_graph or graph.execution is None:
+            graph = graph.model_copy(deep=True)
         input_bindings = (graph.execution or {}).get("inline_values", {})
         if graph.execution is None:
             packs = packs_by_key_from_catalog(catalog or [])

@@ -315,9 +315,10 @@ async def fork_parent_members(app, workflow_id, graph, baseline, frozen, cleared
         version = await _fork_parent_version(conn, workflow_id, parent_id)
         if version[0] != baseline.stored_graph_json:
             raise HTTPException(409, "Fork parent changed")
-        hydrated = await app.state.jobs_store.list_by_snapshots([parent_id], connection=conn)
-    parent_members = {row[1] for row in version[1]}
-    jobs = [job for job in hydrated[parent_id] if job["job_id"] in parent_members]
+        hydrated = await app.state.jobs_store.list_by_snapshots(
+            [parent_id], connection=conn, members_only=True,
+        )
+    jobs = hydrated[parent_id]
     sources = {parent_id: (frozen, jobs)}
     newest = {}
     for job in sorted(jobs, key=lambda entry: (entry["created_ts"], entry["job_id"])):

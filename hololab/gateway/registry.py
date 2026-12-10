@@ -1893,28 +1893,20 @@ class JobsStore:
         ):
             return {row[0] for row in await cur.fetchall() if row[0]}
 
-    async def list_by_snapshots(self, snapshot_ids: list[str], *, connection: aiosqlite.Connection | None = None) -> dict[str, list[dict[str, Any]]]:
+    async def list_by_snapshots(
+        self, snapshot_ids: list[str], *,
+        connection: aiosqlite.Connection | None = None,
+        members_only: bool = False,
+    ) -> dict[str, list[dict[str, Any]]]:
         """Hydrate candidate memberships and shared handles in one read transaction."""
         by_snapshot = {sid: [] for sid in snapshot_ids}
         if not by_snapshot:
             return by_snapshot
 
         encoded_ids = json.dumps(list(by_snapshot))
-        async with (self._db.read() if connection is None else nullcontext(connection)) as conn:
-            async with conn.execute(
-                """
-                SELECT j.job_id, j.workflow_id, j.node_id, sj.graph_node_id,
-                       j.algorithm_name, j.algorithm_version,
-                       j.state, j.progress_current, j.progress_total,
-                       j.fail_reason, j.fail_exit_code, j.fail_message,
-                       j.params_json, j.input_handles_json,
-                       j.created_ts, j.updated_ts,
-                       j.reused_from_job_id, j.started_ts,
-                       j.parent_job_id, j.shard_element_id, j.expected_shards,
-                       j.shard_element_ids_json, sj.snapshot_id AS membership_snapshot
-                FROM snapshot_jobs sj
-                JOIN jobs j ON j.job_id = sj.job_id
-                WHERE sj.snapshot_id IN (SELECT value FROM json_each(?))
+        # Forks require actual snapshot membership. Canvas readers also
+        # display legacy unfinished attempts that never acquired a bridge row.
+        unattributed = "" if members_only else """
                 UNION ALL
                 SELECT j.job_id, j.workflow_id, j.node_id, j.graph_node_id,
                        j.algorithm_name, j.algorithm_version,
@@ -1932,9 +1924,27 @@ class JobsStore:
                       SELECT 1 FROM snapshot_jobs sj2
                       WHERE sj2.snapshot_id = j.snapshot_id AND sj2.job_id = j.job_id
                   )
+        """
+        arguments = (encoded_ids,) if members_only else (encoded_ids, encoded_ids)
+        async with (self._db.read() if connection is None else nullcontext(connection)) as conn:
+            async with conn.execute(
+                f"""
+                SELECT j.job_id, j.workflow_id, j.node_id, sj.graph_node_id,
+                       j.algorithm_name, j.algorithm_version,
+                       j.state, j.progress_current, j.progress_total,
+                       j.fail_reason, j.fail_exit_code, j.fail_message,
+                       j.params_json, j.input_handles_json,
+                       j.created_ts, j.updated_ts,
+                       j.reused_from_job_id, j.started_ts,
+                       j.parent_job_id, j.shard_element_id, j.expected_shards,
+                       j.shard_element_ids_json, sj.snapshot_id AS membership_snapshot
+                FROM snapshot_jobs sj
+                JOIN jobs j ON j.job_id = sj.job_id
+                WHERE sj.snapshot_id IN (SELECT value FROM json_each(?))
+                {unattributed}
                 ORDER BY membership_snapshot, created_ts ASC
                 """,
-                (encoded_ids, encoded_ids),
+                arguments,
             ) as cur:
                 rows = await cur.fetchall()
 
@@ -2149,10 +2159,10 @@ class SnapshotJobsStore:
         async with self._db.read() as conn:
             return await self._job_at(conn, snapshot_id, graph_node_id)
 
-    async def dispatch_slot(
-        self, snapshot_id: str, graph_node_id: str,
-    ) -> tuple[str | None, JobState | None, bool]:
-        """Read the attributed producer's state and retry eligibility together."""
+    async def dispatch_slot_with_head(
+        self, workflow_id: str, snapshot_id: str, graph_node_id: str,
+    ) -> tuple[str | None, JobState | None, bool, str | None]:
+        """Read the head and the attributed producer from the same DB view."""
         from hololab.gateway.artifact_lifecycle import resolve_job_origin
         from hololab.gateway.jobs import JobState
 
@@ -2162,22 +2172,30 @@ class SnapshotJobsStore:
                 ELSE 0 END"""
         async with self._db.read() as conn:
             rows = await conn.execute_fetchall(
-                f"SELECT {fields} FROM jobs WHERE job_id=({_ATTRIBUTED_JOB})",
-                (snapshot_id, graph_node_id),
+                f"""
+                SELECT {fields}, head.snapshot_id FROM (SELECT 1)
+                LEFT JOIN jobs ON jobs.job_id=({_ATTRIBUTED_JOB})
+                LEFT JOIN (
+                    SELECT snapshot_id FROM snapshots WHERE workflow_id=?
+                    ORDER BY created_ts DESC LIMIT 1
+                ) AS head ON 1
+                """,
+                (snapshot_id, graph_node_id, workflow_id),
             )
-            if not rows:
-                return None, None, True
-            job_id, state_name, parent, reused, has_handle = rows[0]
+            job_id, state_name, parent, reused, has_handle, head = rows[0]
+            if job_id is None:
+                return None, None, True, head
             if parent or reused:
                 origin = await resolve_job_origin(conn, job_id)
                 rows = await conn.execute_fetchall(
                     f"SELECT {fields} FROM jobs WHERE job_id=?", (origin,)
                 )
                 if not rows:
-                    return None, None, True
+                    return None, None, True, head
                 job_id, state_name, _, _, has_handle = rows[0]
             state = JobState(state_name)
-            return job_id, state, state in (JobState.FAILED, JobState.CANCELLED) and not has_handle
+            retryable = state in (JobState.FAILED, JobState.CANCELLED) and not has_handle
+            return job_id, state, retryable, head
 
     @staticmethod
     async def _job_at(

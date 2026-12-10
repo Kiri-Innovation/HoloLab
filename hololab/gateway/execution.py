@@ -48,7 +48,7 @@ from hololab.array_positions import decode_position, encode_position, enumerate_
 from hololab.gateway.handles import Handle, HandleBook
 from hololab.gateway.hub import FrontendHub
 from hololab.gateway.jobs import Job, JobState, JobStateMachine, event_from_transition
-from hololab.gateway.parameter_comparison import requests_equal
+from hololab.gateway.parameter_comparison import requests_equal, strict_value_equal
 from hololab.gateway.registry import JobsStore, NodeRegistry, SnapshotJobsStore
 from hololab.gateway.workflows import (
     GraphNode,
@@ -1681,7 +1681,7 @@ async def _dispatch_graph_node(
     baseline = await workflows_store.get_snapshot(base_snapshot_id) if base_snapshot_id else None
     if base_snapshot_id and (baseline is None or baseline.workflow_id != workflow_id):
         raise DispatchError("base snapshot does not belong to this workflow")
-    frozen_base = await historical_execution(app, baseline) if baseline else None
+    frozen_base = await historical_execution(app, baseline, for_selection=True) if baseline else None
     lineage_spans["baseline_load"] = time.monotonic() - lineage_started
     decision_started = time.monotonic()
     decision_step_started = decision_started
@@ -1692,6 +1692,19 @@ async def _dispatch_graph_node(
         lineage_spans[f"decision_{name}"] = now - decision_step_started
         decision_step_started = now
 
+    existing_id, existing_state, retryable, head = (
+        await snapshot_jobs.dispatch_slot_with_head(workflow_id, base_snapshot_id, graph_node_id)
+        if base_snapshot_id
+        else (None, None, True, None)
+    )
+    if existing_state in (
+        JobState.PENDING,
+        JobState.ASSIGNED,
+        JobState.RUNNING,
+        JobState.ORPHANED,
+    ):
+        raise DispatchError(f"node {graph_node_id!r} already has an active job {existing_id}")
+    finish_decision_step("target_slot")
     comparison = prepared
     if frozen_base:
         old_nodes = {n.id: n for n in frozen_base.nodes}
@@ -1702,6 +1715,8 @@ async def _dispatch_graph_node(
             if (
                 node.id != graph_node_id
                 and node.id in before_requests
+                and node.id in old_nodes
+                and not strict_value_equal(node.params, old_nodes[node.id].params)
                 and requests_equal(
                     prepared,
                     node,
@@ -1715,28 +1730,17 @@ async def _dispatch_graph_node(
                 # effective requests retain the upstream's recorded paths.
                 node = node.model_copy(update={"params": old_nodes[node.id].params})
             comparison_nodes.append(node)
-        comparison = prepared.model_copy(update={"nodes": comparison_nodes})
+        if any(new is not old for new, old in zip(comparison_nodes, prepared.nodes, strict=True)):
+            comparison = prepared.model_copy(update={"nodes": comparison_nodes})
     changed = changed_nodes(comparison, frozen_base) if frozen_base else set()
     graph = prepared
     finish_decision_step("recipe_comparison")
-    existing_id, existing_state, retryable = (
-        await snapshot_jobs.dispatch_slot(base_snapshot_id, graph_node_id)
-        if base_snapshot_id
-        else (None, None, True)
-    )
-    if existing_state in (
-        JobState.PENDING,
-        JobState.ASSIGNED,
-        JobState.RUNNING,
-        JobState.ORPHANED,
-    ):
-        raise DispatchError(f"node {graph_node_id!r} already has an active job {existing_id}")
-    finish_decision_step("target_slot")
     # A non-retryable slot already forces a fork. Protected membership cannot
     # change that decision or the fork's inherited-result selection.
     protected = (
         await jobs_store.protected_graph_nodes(base_snapshot_id)
-        if baseline and retryable else set()
+        if baseline and retryable and head == base_snapshot_id
+        and not (frozen_base.execution or {}).get("result_adoption") else set()
     )
     finish_decision_step("protected_membership")
     if frozen_base:
@@ -1744,7 +1748,6 @@ async def _dispatch_graph_node(
             prepared, changed
         )
     finish_decision_step("downstream_changes")
-    head = await snapshot_jobs.get_latest_snapshot_for_workflow(workflow_id)
     # A Fork is not merely a boolean outcome: retain the first proven reason
     # on the child snapshot.  This makes an old run explainable without
     # reverse-engineering whichever live catalog happened to be available
@@ -1774,7 +1777,7 @@ async def _dispatch_graph_node(
     can_continue = bool(baseline and fork_reason is None)
     # Whole-graph/rerun orchestrators own their not-yet-dispatched slots too.
     # They run beyond the HTTP lock; never append into their frozen run plan.
-    if any(
+    if can_continue and any(
         not task.done()
         and task.get_name()
         in (f"hololab-run-{base_snapshot_id}", f"hololab-rerun-{base_snapshot_id}")
@@ -1889,6 +1892,7 @@ async def _dispatch_graph_node(
     materialize_s = 0.0
     input_catalog = None
     parent_snapshot_id = None
+    committed_snapshot = None
     if can_continue:
         # Constants and other dependency nodes are also frozen evidence.
         while True:
@@ -1991,16 +1995,18 @@ async def _dispatch_graph_node(
             inherited_members=members,
             check_fork_parent=check_parent,
             inherited_write_span=lineage_spans,
+            owns_prepared_graph=True,
         )
         lineage_spans["fork_snapshot_commit"] = time.monotonic() - snapshot_started
         lineage_spans["create_extend_snapshot"] = time.monotonic() - mutation_started
+        committed_snapshot = snap
         target_snapshot_id = snap.snapshot_id
         operation = "fork" if base_snapshot_id is not None else "continue"
     lineage_spans["materialize"] = materialize_s
     spans["snapshot_and_lineage"] = time.monotonic() - started - spans["submitted_execution"]
 
-    frozen_snapshot = await workflows_store.get_snapshot(target_snapshot_id)
-    graph = await historical_execution(app, frozen_snapshot)
+    frozen_snapshot = committed_snapshot or await workflows_store.get_snapshot(target_snapshot_id)
+    graph = await historical_execution(app, frozen_snapshot, for_selection=True)
     gnode = next(node for node in graph.nodes if node.id == graph_node_id)
     # All dispatch configuration comes from the selected frozen record; input bindings
     # always come from the selected immutable snapshot. Historical reruns use
