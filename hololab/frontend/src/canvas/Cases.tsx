@@ -227,7 +227,7 @@ export function CaseSelector({ cases, beforeRun, onOpen }: {
         return cases.create(name);
       }} />
     <button type="button" className="hl-icon-button hl-button--ghost hl-case-matrix-toggle"
-      aria-label="快照 × Cases" title="快照 × Cases" aria-expanded={cases.matrixOpen}
+      aria-label="快照 × Cases" title="打开全屏 Cases 矩阵" aria-haspopup="dialog" aria-expanded={cases.matrixOpen}
       onClick={() => cases.setMatrixOpen(!cases.matrixOpen)}>
       <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none"
         stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round">
@@ -303,6 +303,9 @@ export function CasesMatrix({ cases, onOpen, beforeRun, workflowId, previewNodes
       <button type="submit" value="incremental" disabled={busy || !version || !checked.length}>增量运行所选 Cases</button>
       <button type="submit" value="full" disabled={busy || !version || !checked.length}>全量运行所选 Cases</button>
     </form>
+    {!previewNodes.input && !previewNodes.output && <p className="hl-cases-preview-hint">
+      尚未设置格位预览。关闭矩阵后，在画布上右键可运行节点，选择「标记为输入预览」或「标记为输出预览」。
+    </p>}
     {cases.error && <p role="alert">{cases.error}</p>}
     {!versions.length && <p>工作流还没有快照。运行当前画布即可创建版本。</p>}
     <div className="hl-cases-grid-scroll" ref={scrollRoot}><table>

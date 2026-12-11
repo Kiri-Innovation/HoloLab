@@ -56,6 +56,11 @@
   justify-content: space-between;
   margin-bottom: 8px;
 }
+.hl-cases-preview-hint {
+  margin: var(--space-2) 0;
+  color: var(--text-muted, var(--text));
+  font-size: var(--fs-sm);
+}
 .hl-cases-grid-scroll { flex: 1; min-height: 0; overflow: auto; }
 .hl-cases-matrix table { border-collapse: collapse; margin-top: 10px; width: 100%; }
 .hl-cases-matrix th,
