@@ -97,7 +97,8 @@ try {
   await expect(row).toHaveCSS("border-top-style", "solid");
   await expect(addCase).toHaveCSS("border-top-style", "dashed");
   expect((await row.boundingBox()).height).toBe((await addCase.boundingBox()).height);
-  expect(Math.abs((await selector.boundingBox()).x - (await dropdown.boundingBox()).x)).toBeLessThan(1);
+  const toolbar = page.locator(".hl-case-selector");
+  expect(Math.abs((await toolbar.boundingBox()).x - (await dropdown.boundingBox()).x)).toBeLessThan(1);
   await page.keyboard.press("Escape");
   await expect(dropdown).toBeHidden();
   await expect(selector).toBeFocused();
@@ -118,6 +119,12 @@ try {
   await page.keyboard.press("Enter");
   await expectCurrent("Second calibration");
   await selector.click();
+  await selector.hover();
+  const unselected = dropdown.locator('.hl-case-dropdown-row[data-selected="false"]');
+  const selectedRow = dropdown.locator('.hl-case-dropdown-row[data-selected="true"]');
+  await expect(unselected).toHaveCSS("border-top-color", "rgba(0, 0, 0, 0)");
+  await expect(selectedRow).not.toHaveCSS("border-top-color", "rgba(0, 0, 0, 0)");
+  expect((await unselected.boundingBox()).height).toBe((await selectedRow.boundingBox()).height);
   await dropdown.getByRole("button", { name: "编辑 Case Default", exact: true }).click();
   await expectCurrent("Second calibration");
   const caseName = dropdown.getByLabel("Case 名称");

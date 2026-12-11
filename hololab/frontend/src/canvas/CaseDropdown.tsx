@@ -31,11 +31,12 @@ export function CaseDropdown({ rows, selected, onSelect, onRename, onCreate }: {
   useLayoutEffect(() => {
     if (!open) return;
     const anchor = trigger.current;
+    const toolbar = anchor?.closest(".hl-case-selector");
     const card = popup.current;
-    if (!anchor || !card) return;
+    if (!anchor || !toolbar || !card) return;
     const place = () => {
       const rect = anchor.getBoundingClientRect();
-      const left = Math.max(8, Math.min(rect.left, window.innerWidth - 188));
+      const left = Math.max(8, Math.min(toolbar.getBoundingClientRect().left, window.innerWidth - 188));
       const width = Math.min(264, window.innerWidth - left - 8);
       const below = window.innerHeight - rect.bottom - 12;
       const up = below < 180 && rect.top > below;
@@ -58,6 +59,7 @@ export function CaseDropdown({ rows, selected, onSelect, onRename, onCreate }: {
       card.querySelector<HTMLButtonElement>("button") ?? card).focus();
     const observer = new ResizeObserver(place);
     observer.observe(anchor);
+    observer.observe(toolbar);
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
     document.addEventListener("pointerdown", outside);

@@ -126,6 +126,7 @@
   border-radius: var(--radius-sm);
 }
 .hl-case-dropdown-row {
+  border-color: transparent;
   display: flex;
   align-items: center;
   gap: var(--space-1);
