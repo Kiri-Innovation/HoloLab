@@ -12,6 +12,7 @@ export type RunOperation = {
   graph_node_id: string;
   page_id: string;
   operation_id: string;
+  run_path?: "case_node";
 };
 type Kind = "summary" | "attempt" | "timeout" | "visual" | "running" | "link";
 type Event = RunOperation & { event: Kind } & Record<string, Measure>;
@@ -168,11 +169,11 @@ export function initRunTiming() {
 
 export function runTimingEnabled() { return pageId !== undefined; }
 
-export function startRunTiming(workflow_id: string, graph_node_id: string, inputAt: number): RunOperation | undefined {
+export function startRunTiming(workflow_id: string, graph_node_id: string, inputAt: number, runPath?: "case_node"): RunOperation | undefined {
   // Legacy graph IDs can be arbitrary strings. Skip diagnostics for IDs
   // outside the wire allowlist so they cannot take down a whole batch.
   if (!pageId || !uuidFormat.test(workflow_id) || !nodeFormat.test(graph_node_id)) return;
-  const operation = { workflow_id, graph_node_id, page_id: pageId, operation_id: newId() };
+  const operation = { workflow_id, graph_node_id, page_id: pageId, operation_id: newId(), ...(runPath ? { run_path: runPath } : {}) };
   clickTimes.set(operation, inputAt);
   return operation;
 }

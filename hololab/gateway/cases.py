@@ -718,16 +718,20 @@ async def run_batch(workflow_id: str, body: BatchRequest, request: Request):
 
 @router.post("/{case_id}/nodes/{node_id}/run", status_code=202)
 async def run_node(workflow_id: str, case_id: str, node_id: str, body: NodeRequest, request: Request):
+    from hololab.gateway.run_timing import case_timing_request
+
     return await admit(
         workflow_id, request.app, body.batch_id, body.version_id, [case_id], "full",
         target=node_id, expected_revision=str(body.case_revision),
         expected_draft_updated_ts=body.expected_draft_updated_ts,
+        timing=case_timing_request(request.app, request, str(body.batch_id)),
     )
 
 
 async def admit(
     workflow_id, app, batch_id, requested_version, selected_cases, mode, *,
-    target=None, expected_revision=None, expected_draft_updated_ts=None,
+    target=None, expected_revision=None, expected_draft_updated_ts=None, timing=None,
+
 ):
     draft = await draft_for(app, workflow_id)
     batch = str(batch_id)
@@ -738,6 +742,8 @@ async def admit(
         else [requested_version, case_ids] if mode == "full"
         else [requested_version, case_ids, mode]
     )
+
+    new_attempts = []
 
     async def existing(conn):
         rows = await fetch(
@@ -842,6 +848,7 @@ async def admit(
             attempts.append({"case_id": cid, "attempt_id": aid, "version_id": version_id})
             if active:
                 continue
+            new_attempts.append(aid)
             overrides = (
                 default_values_by_key(draft.graph) if cid == DEFAULT_CASE else case["values"]
             )
@@ -873,5 +880,9 @@ async def admit(
         return attempts
 
     attempts = await app.state.db.write(write)
+    if timing and new_attempts:
+        from hololab.gateway.run_timing import remember_case_timing
+
+        remember_case_timing(app, new_attempts[0], timing)
     app.state.case_wake.set()
     return {"batch_id": batch, "attempts": attempts}

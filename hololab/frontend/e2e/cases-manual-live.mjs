@@ -97,13 +97,19 @@ try {
   await expect(selector).toContainText("Default");
   const click = async (caseID, target) => {
     const request = page.waitForResponse(res =>
-      res.url().endsWith(`/cases/${caseID}/nodes/${target}/run`) && res.request().method() === "POST");
+      new URL(res.url()).pathname.endsWith(`/cases/${caseID}/nodes/${target}/run`) && res.request().method() === "POST");
     await card(target).getByRole("button", { name: /^(重新)?运行$/ }).click();
     const response = await request;
     expect(response.status(), await response.text()).toBe(202);
     return await response.json();
   };
   const alphaReceipt = await click("default", "source");
+  if (process.env.HOLOLAB_RUN_TIMING === "1") {
+    await expect.poll(async () => {
+      const report = await api(`/api/diagnostics/run-timing?request_id=${alphaReceipt.batch_id}`);
+      return report.events.map(event => event.event);
+    }, { timeout: 15000 }).toContain("visual");
+  }
   await choose("Bravo");
   const secondMissing = await complete(await run(cid, "output", requestFor(revision)), "failed");
   expect(secondMissing.snapshot_id).toBeNull();
@@ -122,11 +128,30 @@ try {
   expect(Object.keys(bJobs)).toEqual(["source"]);
   expect(await bytes(aJobs.source)).toBe("alpha:2");
   expect(await bytes(bJobs.source)).toBe("bravo:7");
-  const outputRun = await complete(await click(cid, "output"));
+  const outputReceipt = await click(cid, "output");
+  const outputRun = await complete(outputReceipt);
   const outputJobs = await jobs(outputRun);
   expect(outputJobs.source.job_id).toBe(bJobs.source.job_id);
   expect(outputJobs.output.input_handles.data).toBe(bJobs.source.output_handles.result);
   expect(await bytes(outputJobs.output)).toBe("bravo:7:output");
+  if (process.env.HOLOLAB_RUN_TIMING === "1") {
+    const timingQuery = `/api/diagnostics/run-timing?job_id=${outputJobs.output.job_id}`;
+    await expect.poll(async () => {
+      const report = await api(timingQuery);
+      return report.events.map(event => event.event);
+    }, { timeout: 15000 }).toEqual(expect.arrayContaining(["attempt", "summary", "link", "running"]));
+    const report = await api(timingQuery);
+    const operation = new Set(report.events.map(event => event.operation_id));
+    expect(operation.size).toBe(1);
+    expect(report.events.every(event => event.run_path === "case_node")).toBe(true);
+    expect(report.verified_submissions).toEqual([expect.objectContaining({
+      job_id: outputJobs.output.job_id, request_id: outputReceipt.batch_id,
+    })]);
+    expect(report.events.find(event => event.event === "attempt").gateway_ms).toBeGreaterThanOrEqual(0);
+    console.log(JSON.stringify({ caseTimingEvents: report.events.map(event => event.event),
+      attempt: report.events.find(event => event.event === "attempt").gateway_ms,
+      verified: report.verified_submissions.length }));
+  }
   const detail = await snapshot(outputRun.snapshot_id);
   expect(detail.parent_snapshot_id).toBe(bravoRun.snapshot_id);
   expect(detail.case_evidence).toMatchObject({

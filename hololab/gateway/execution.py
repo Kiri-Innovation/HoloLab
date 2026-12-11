@@ -94,6 +94,7 @@ async def run_snapshot(
     skip_graph_nodes: set[str] | None = None,
     seed_outputs: dict[str, dict[str, str]] | None = None,
     case_reuse: CaseReuse | None = None,
+    on_job=None,
 ) -> list[str]:
     """Execute a snapshot end-to-end. Returns the list of job ids in order.
 
@@ -171,6 +172,7 @@ async def run_snapshot(
                 input_handles=input_handles,
                 graph=graph,
                 job_timeout_s=job_timeout_s,
+                on_job=on_job,
             )
             job_ids.append(parent_job_id)
             # Attribution already written at parent-job creation inside
@@ -197,6 +199,8 @@ async def run_snapshot(
             pack_entry=pack_entry,
             snapshot_jobs=snapshot_jobs,
         )
+        if on_job is not None:
+            on_job(job_id)
         job_ids.append(job_id)
 
         # Wait for terminal state.
@@ -893,6 +897,7 @@ async def _run_fanout_node(
     input_handles: dict[str, str],
     job_timeout_s: float,
     graph: WorkflowGraph | None = None,
+    on_job=None,
 ) -> tuple[str, dict[str, str]]:
     """Blocking fan-out — used by :func:`run_snapshot` where the caller
     waits for every shard to finish before proceeding to the next node.
@@ -910,6 +915,8 @@ async def _run_fanout_node(
         input_handles=input_handles,
         graph=graph,
     )
+    if on_job is not None:
+        on_job(plan.parent_job.job_id)
     outputs = await _execute_fanout_body(
         app,
         snapshot_id=snapshot_id,

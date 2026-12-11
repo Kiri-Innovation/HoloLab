@@ -3,7 +3,8 @@ import { createPortal } from "react-dom";
 import { NODE_DRAWER_VIEWER_WIDTH } from "./previewDimensions";
 import { CaseCellPreviews } from "./CaseCellPreviews";
 import { CaseDropdown } from "./CaseDropdown";
-import { ApiError, getSnapshot, patchRun } from "../api";
+import { ApiError, getSnapshot, patchRun, submitTimedCaseNode } from "../api";
+import { reportRunTiming, startRunTiming } from "../runTiming";
 import { readExactJSON } from "../exactIntegers";
 import { newId } from "../newId";
 import type { CasePreviewNodes, ComputeNode, SnapshotDetail } from "../wire";
@@ -213,12 +214,19 @@ export function useCases(wid: string | null, refreshSignal: number) {
   };
 
   const manualInFlight = useRef(new Set<string>());
-  const runNode = async (nodeId: string, saveWorkflow: () => Promise<void>) => {
+  const runNode = async (nodeId: string, saveWorkflow: () => Promise<void>, timing?: {
+    inputAt: number; setTimeoutHandler: (callback: () => void) => void;
+  }) => {
     if (!wid || !currentCase) throw new Error("Case 正在加载，请稍后重试。");
     const cid = currentCase.case_id;
     const slot = JSON.stringify([wid, cid, nodeId]);
     if (manualInFlight.current.has(slot)) return;
     manualInFlight.current.add(slot);
+    const started = performance.now();
+    const operation = timing && startRunTiming(wid, nodeId, timing.inputAt, "case_node");
+    if (operation && timing) timing.setTimeoutHandler(() => reportRunTiming(operation, "timeout", {
+      ui_timeout_ms: performance.now() - timing.inputAt,
+    }));
     try {
       await saveWorkflow();
       if (currentWid.current !== wid) throw new Error("工作流已切换，请重新运行节点。");
@@ -230,8 +238,16 @@ export function useCases(wid: string | null, refreshSignal: number) {
       const requestKey = JSON.stringify([slot, revision]);
       const batchId = batchKeys.current.get(requestKey) ?? newId();
       batchKeys.current.set(requestKey, batchId);
-      await caseApi(wid, `/${encodeURIComponent(cid)}/nodes/${encodeURIComponent(nodeId)}/run`, "POST", {
-        batch_id: batchId, case_revision: revision,
+      const saved = performance.now();
+      await submitTimedCaseNode(
+        `/api/workflows/${encodeURIComponent(wid)}/cases/${encodeURIComponent(cid)}/nodes/${encodeURIComponent(nodeId)}/run`,
+        { batch_id: batchId, case_revision: revision }, operation,
+      );
+      if (timing) reportRunTiming(operation, "summary", {
+        outcome: "accepted", request_id: batchId,
+        input_delay_ms: Math.max(0, started - timing.inputAt),
+        save_duration_ms: saved - started, click_to_save_ms: saved - timing.inputAt,
+        click_to_dispatch_response_ms: performance.now() - timing.inputAt,
       });
       batchKeys.current.delete(requestKey);
       await refresh();

@@ -732,6 +732,11 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       } else if (env.kind === "job_update") {
         analysisMetrics.ws++;
         const p = env.payload as JobUpdatePayload;
+        if (p.workflow_id === workflowIdRef.current && p.state === "running" && p.graph_node_id && p.snapshot_id) {
+          reportRunningTiming({
+            workflowId: p.workflow_id, nodeId: p.graph_node_id, snapshotId: p.snapshot_id, jobId: p.job_id,
+          });
+        }
         if (p.case_id) {
           setViewingSnapshot(previous => previous && previous.snapshot_id === p.snapshot_id
             ? { ...previous, jobs: mergeSnapshotJobUpdate(previous.jobs, p) }
@@ -739,11 +744,6 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
           return;
         }
         if (p.workflow_id !== workflowIdRef.current) return;
-        if (p.state === "running" && p.graph_node_id && p.snapshot_id) {
-          reportRunningTiming({
-            workflowId: p.workflow_id, nodeId: p.graph_node_id, snapshotId: p.snapshot_id, jobId: p.job_id,
-          });
-        }
         if (p.graph_node_id) graphNodeByJobIdRef.current[p.job_id] = p.graph_node_id;
         if (
           !caseScopeRef.current &&
@@ -1658,7 +1658,10 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       detail.handled = true;
       const runCaseNode = caseNodeRunnerRef.current;
       if (runCaseNode) {
-        void runCaseNode(detail.graph_node_id, () => saveRecipeRef.current()).then(
+        void runCaseNode(detail.graph_node_id, () => saveRecipeRef.current(), {
+          inputAt: detail.input_at,
+          setTimeoutHandler: callback => { detail.onTimeout = callback; },
+        }).then(
           () => detail.resolve(),
           error => detail.reject(error instanceof Error ? error.message : String(error)),
         );
