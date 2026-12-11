@@ -18,10 +18,10 @@ import json
 import time
 import uuid
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import asdict, dataclass, field
 from itertools import islice
-from typing import Any, Awaitable, Callable, Literal
+from typing import Any, Literal
 
 import aiosqlite
 from anyio import to_thread
@@ -860,6 +860,7 @@ class WorkflowStore:
         owns_prepared_graph: bool = False,
         check_fork_parent: Callable[[aiosqlite.Connection], Awaitable[None]] | None = None,
         case_attempt: tuple[str, str] | None = None,
+        case_inheritance: list[tuple[str, str, str, str, str, str, str]] | None = None,
     ) -> SnapshotRow:
         """Create a new snapshot row.
 
@@ -895,17 +896,24 @@ class WorkflowStore:
         now = time.time()
 
         async def _write(conn: aiosqlite.Connection) -> None:
+            from fastapi import HTTPException
+
             expected = (graph.execution or {}).get("draft_updated_ts")
             if expected is not None:
                 current_updated_ts = await self._read_updated_ts(conn, workflow_id)
                 if current_updated_ts is None or current_updated_ts != expected:
-                    from fastapi import HTTPException
-
                     raise HTTPException(
                         status_code=409, detail="Draft changed before snapshot commit"
                     )
             if check_fork_parent is not None:
                 await check_fork_parent(conn)
+            if case_attempt and parent_snapshot_id:
+                async with conn.execute(
+                    "SELECT 1 FROM snapshots WHERE snapshot_id=? AND workflow_id=? AND case_id=?",
+                    (parent_snapshot_id, workflow_id, case_attempt[1]),
+                ) as cursor:
+                    if not await cursor.fetchone():
+                        raise HTTPException(409, "Case run parent was removed or does not belong to this Case")
             await conn.execute(
                 "INSERT INTO snapshots (snapshot_id, workflow_id, graph_json, "
                 "created_ts, parent_snapshot_id, case_id) VALUES (?, ?, ?, ?, ?, ?)",
@@ -917,7 +925,7 @@ class WorkflowStore:
                     "UPDATE case_attempts SET snapshot_id=? WHERE attempt_id=?",
                     (snapshot_id, case_attempt[0]),
                 )
-            if catalog is None and parent_snapshot_id and not input_bindings:
+            if case_attempt is None and catalog is None and parent_snapshot_id and not input_bindings:
                 await conn.execute(
                     "INSERT INTO snapshot_input_values SELECT ?, graph_node_id, input_port, digest FROM snapshot_input_values WHERE snapshot_id=?",
                     (snapshot_id, parent_snapshot_id),
@@ -963,9 +971,12 @@ class WorkflowStore:
                 await SnapshotJobsStore.attribute_in_transaction(conn, snapshot_id, inherited_members)
                 if inherited_write_span is not None:
                     inherited_write_span["fork_members_in_transaction"] = time.monotonic() - started
+            if case_inheritance:
+                await conn.executemany(
+                    "INSERT INTO case_inherited_nodes VALUES (?,?,?,?,?,?,?,?)",
+                    [(snapshot_id, *entry) for entry in case_inheritance],
+                )
             if adopted_members is not None:
-                from fastapi import HTTPException
-
                 from hololab.gateway.registry import SnapshotJobsStore
 
                 async with conn.execute(

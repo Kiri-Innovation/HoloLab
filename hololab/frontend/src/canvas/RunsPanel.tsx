@@ -47,6 +47,8 @@ export interface RunsPanelProps {
   draftDiff?: DiffItem[];
   onSnapshotDeleted?: (snapshotId: string) => void;
   refreshSignal?: number;
+  caseRuns?: readonly { snapshot_id: string | null; state: string }[];
+  caseNames?: Readonly<Record<string, string>>;
   focusRequest?: { snapshotId: string; nonce: number } | null;
 }
 
@@ -60,8 +62,11 @@ export function RunsPanel({
   draftDiff = [],
   onSnapshotDeleted,
   refreshSignal,
+  caseRuns,
+  caseNames,
   focusRequest,
 }: RunsPanelProps) {
+  const includeCases = caseRuns !== undefined;
   const root = useRef<HTMLDivElement>(null);
   const [focusMessage, setFocusMessage] = useState<string | null>(null);
   const [runs, setRuns] = useState<RunSummaryRow[] | null>(null);
@@ -119,7 +124,7 @@ export function RunsPanel({
   useEffect(() => {
     if (!focusRequest) return;
     let cancelled = false;
-    void listWorkflowRuns(workflowId).then(rows => {
+    void listWorkflowRuns(workflowId, includeCases).then(rows => {
       if (cancelled) return;
       setRuns(rows);
       if (!rows.some(row => row.snapshot_id === focusRequest.snapshotId)) {
@@ -133,23 +138,28 @@ export function RunsPanel({
       }
     });
     return () => { cancelled = true; };
-  }, [focusRequest, workflowId, closeFocus]);
+  }, [focusRequest, workflowId, closeFocus, includeCases]);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
-      const rows = await listWorkflowRuns(workflowId);
+      const rows = await listWorkflowRuns(workflowId, includeCases);
       setRuns(rows);
       setError(null);
     } catch (e) {
       const msg = e instanceof ApiError ? `HTTP ${e.status}` : (e as Error).message;
       setError(`could not load runs: ${msg}`);
     }
-  }, [workflowId]);
+  }, [workflowId, includeCases]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  const caseRunStates = JSON.stringify(caseRuns?.filter(run => run.snapshot_id).map(run => [run.snapshot_id, run.state]));
+  useEffect(() => {
+    if (caseRunStates !== undefined && caseRunStates !== "[]") void refresh();
+  }, [caseRunStates, refresh]);
 
   useEffect(() => {
     if (!refreshSignal) return;
@@ -229,6 +239,7 @@ export function RunsPanel({
       )}
       <RunListView
         runs={runs}
+        caseNames={caseNames}
         currentSnapshotId={currentSnapshotId}
         onOpen={onOpenSnapshot}
         draftDiff={draftDiff}
@@ -286,6 +297,7 @@ function Header({ onRefresh }: { onRefresh: () => void }) {
 
 function RunListView({
   runs,
+  caseNames,
   currentSnapshotId,
   onOpen,
   draftDiff,
@@ -294,6 +306,7 @@ function RunListView({
   onSaveNote,
 }: {
   runs: RunSummaryRow[] | null;
+  caseNames?: Readonly<Record<string, string>>;
   currentSnapshotId: string | null;
   onOpen: (snapshotId: string) => void;
   draftDiff: DiffItem[];
@@ -690,6 +703,8 @@ function RunListView({
                   }}
                 >
                   {formatTs(r.created_ts)}
+                  {r.case_id && <small>{caseNames?.[r.case_id] ?? r.case_id}</small>}
+                  {r.target_node_id && <small title={r.target_node_id}>单节点 · {r.state === "partial" ? "完成" : r.state}</small>}
                   {active && (
                     <span
                       data-hl-current-run=""

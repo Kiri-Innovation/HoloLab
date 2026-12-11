@@ -653,8 +653,8 @@ export const runWorkflow = async (workflow_id: string) => {
 
 // -- run history --------------------------------------------------------------
 
-export const listWorkflowRuns = (workflow_id: string) =>
-  resilientFetch(`/api/workflows/${workflow_id}/runs`).then(json<RunSummaryRow[]>);
+export const listWorkflowRuns = (workflow_id: string, includeCases = false) =>
+  resilientFetch(`/api/workflows/${workflow_id}/runs${includeCases ? "?include_cases=true" : ""}`).then(json<RunSummaryRow[]>);
 
 export const patchRun = (
   workflow_id: string,

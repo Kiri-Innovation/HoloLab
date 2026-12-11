@@ -56,6 +56,27 @@ def runtime_key(record):
     )
 
 
+async def incremental_parent(app, attempt_id):
+    """One lineage head per Case. Ignore manual preflight failures with no run."""
+    async with (
+        app.state.db.read() as conn,
+        conn.execute(
+            """
+            SELECT prior.snapshot_id, prior.version_id, prior.state
+            FROM case_attempts current JOIN case_attempts prior
+             ON prior.workflow_id=current.workflow_id AND prior.case_id=current.case_id
+            WHERE current.attempt_id=? AND prior.rowid<current.rowid
+              AND (prior.target_node_id IS NULL OR prior.snapshot_published=1)
+            ORDER BY prior.rowid DESC LIMIT 1
+            """,
+            (attempt_id,),
+        ) as cursor,
+    ):
+        prior = await cursor.fetchone()
+    # Never search past a newer failed or deleted run for an older success.
+    return prior[:2] if prior and prior[0] and prior[2] == "done" else None
+
+
 class CaseReuse:
     def __init__(self, app, snapshot, source, candidates):
         self.app = app
@@ -64,36 +85,17 @@ class CaseReuse:
         self.candidates = candidates
 
     @classmethod
-    async def for_attempt(cls, app, snapshot, attempt_id, mode):
-        source = None
+    async def for_attempt(cls, app, snapshot, source):
         candidates = {}
-        if mode == "incremental":
-            async with (
-                app.state.db.read() as conn,
-                conn.execute(
-                    """
-                    SELECT prior.snapshot_id, prior.version_id, prior.state
-                    FROM case_attempts current JOIN case_attempts prior
-                     ON prior.workflow_id=current.workflow_id AND prior.case_id=current.case_id
-                    WHERE current.attempt_id=? AND prior.rowid<current.rowid
-                    ORDER BY prior.rowid DESC LIMIT 1
-                    """,
-                    (attempt_id,),
-                ) as cursor,
-            ):
-                previous = await cursor.fetchone()
-            # A newer failed/incomplete attempt is a boundary. Never search
-            # past it for an older success that appears compatible.
-            if previous and previous[0] and previous[2] == "done":
-                source = previous[:2]
-                jobs = await app.state.jobs_store.list_by_snapshot(source[0])
-                candidates = {
-                    job["graph_node_id"]: job
-                    for job in jobs
-                    if job["state"] == "done"
-                    and not job["parent_job_id"]
-                    and not job["reused_from_job_id"]
-                }
+        if source:
+            jobs = await app.state.jobs_store.list_by_snapshot(source[0])
+            candidates = {
+                job["graph_node_id"]: job
+                for job in jobs
+                if job["state"] == "done"
+                and not job["parent_job_id"]
+                and not job["reused_from_job_id"]
+            }
         return cls(app, snapshot, source, candidates)
 
     async def _addresses(self, session, handles):
@@ -198,7 +200,8 @@ class CaseReuse:
                 LEFT JOIN case_attempts origin ON origin.snapshot_id=j.snapshot_id
                   AND origin.workflow_id=s.workflow_id AND origin.case_id=s.case_id
                 WHERE sj.snapshot_id=? AND sj.job_id=? AND sj.graph_node_id=?
-                  AND s.workflow_id=? AND s.case_id=? AND j.workflow_id=s.workflow_id AND j.state='done'
+                  AND s.workflow_id=? AND s.case_id=? AND origin.snapshot_id IS NOT NULL
+                  AND j.workflow_id=s.workflow_id AND j.state='done'
                   AND j.parent_job_id IS NULL AND j.reused_from_job_id IS NULL
                 """,
                 (source_id, jid, node.id, self.snapshot.workflow_id, self.snapshot.case_id),

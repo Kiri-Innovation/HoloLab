@@ -1613,6 +1613,7 @@ def _mount_routes(app: FastAPI) -> None:
                 "related": {
                     "workflow": f"/api/workflows/{row.workflow_id}",
                     "runs": f"/api/workflows/{row.workflow_id}/runs",
+                    "run_pool": f"/api/workflows/{row.workflow_id}/runs?include_cases=true",
                     "cases": f"/api/workflows/{row.workflow_id}/cases",
                     "run": f"/api/workflows/{row.workflow_id}/run",  # POST to launch
                 },
@@ -3202,7 +3203,9 @@ def _mount_routes(app: FastAPI) -> None:
         tags=["runs"],
         summary="Every historical run of one workflow, newest first, with state rollup.",
     )
-    async def list_workflow_runs(workflow_id: str) -> list[dict[str, Any]]:
+    async def list_workflow_runs(
+        workflow_id: str, include_cases: bool = False, case_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Every historical run of one workflow, newest first.
 
         A "run" is one snapshot + all its jobs. We aggregate job states
@@ -3235,8 +3238,9 @@ def _mount_routes(app: FastAPI) -> None:
                 WITH run_snapshots AS (
                   SELECT snapshot_id, workflow_id, created_ts,
                          COALESCE(json_array_length(graph_json, '$.nodes'), 0) AS node_count,
-                         favorite, note
-                  FROM snapshots WHERE workflow_id=? AND case_id IS NULL
+                         favorite, note, case_id, parent_snapshot_id
+                  FROM snapshots WHERE workflow_id=?
+                  AND (? OR case_id IS NULL) AND (? IS NULL OR case_id=?)
                 ), members AS (
                   SELECT s.snapshot_id, j.job_id, j.state
                   FROM run_snapshots s
@@ -3251,13 +3255,15 @@ def _mount_routes(app: FastAPI) -> None:
                   FROM members GROUP BY snapshot_id, state
                 )
                 SELECT s.snapshot_id, s.workflow_id, s.created_ts, s.node_count,
-                       s.favorite, s.note, e.message, c.state, c.count
+                       s.favorite, s.note, e.message, c.state, c.count,
+                       s.case_id,s.parent_snapshot_id,a.version_id,a.target_node_id,a.state
                 FROM run_snapshots s
                 LEFT JOIN snapshot_preparation_errors e ON e.snapshot_id=s.snapshot_id
                 LEFT JOIN counts c ON c.snapshot_id=s.snapshot_id
+                LEFT JOIN case_attempts a ON a.snapshot_id=s.snapshot_id
                 ORDER BY s.created_ts DESC
                 """,
-                    (workflow_id,),
+                    (workflow_id, include_cases or case_id is not None, case_id, case_id),
                 ) as cur,
             ):
                 return await cur.fetchall()
@@ -3281,6 +3287,7 @@ def _mount_routes(app: FastAPI) -> None:
                 error,
                 state,
                 count,
+                run_case_id, parent_id, version_id, target_id, attempt_state,
             ) = row
             summary = summaries.setdefault(
                 snapshot_id,
@@ -3292,6 +3299,11 @@ def _mount_routes(app: FastAPI) -> None:
                     "favorite": bool(favorite),
                     "note": note,
                     "preparation_failure": error,
+                    "case_id": run_case_id,
+                    "parent_snapshot_id": parent_id,
+                    "version_id": version_id,
+                    "target_node_id": target_id,
+                    "attempt_state": attempt_state,
                     "state_counts": {},
                 },
             )
@@ -3321,6 +3333,10 @@ def _mount_routes(app: FastAPI) -> None:
                 rollup = "pending"
             if summary["preparation_failure"]:
                 rollup = "failed"
+            if summary["attempt_state"] is not None:
+                rollup = summary["attempt_state"]
+                if rollup == "done" and summary["target_node_id"] is not None:
+                    rollup = "partial"
             out.append(
                 {
                     "snapshot_id": summary["snapshot_id"],
@@ -3335,6 +3351,9 @@ def _mount_routes(app: FastAPI) -> None:
                     ),
                     "favorite": summary["favorite"],
                     "note": summary["note"],
+                    **{key: summary[key] for key in (
+                        "case_id", "parent_snapshot_id", "version_id", "target_node_id", "attempt_state",
+                    )},
                 }
             )
         log.info(
@@ -3538,15 +3557,17 @@ def _mount_routes(app: FastAPI) -> None:
             async with (
                 app.state.db.read() as conn,
                 conn.execute(
-                    "SELECT attempt_id,version_id,batch_id,case_revision,mode FROM case_attempts WHERE snapshot_id=?",
+                    "SELECT attempt_id,version_id,batch_id,case_revision,mode,target_node_id FROM case_attempts WHERE snapshot_id=?",
                     (snapshot_id,),
                 ) as cur,
             ):
                 if row := await cur.fetchone():
                     case_evidence = dict(
-                        zip(("attempt_id", "version_id", "batch_id", "revision", "mode"), row, strict=True)
+                        zip(("attempt_id", "version_id", "batch_id", "revision", "mode", "target_node_id"), row, strict=True)
                     )
             if case_evidence is not None:
+                if case_evidence["target_node_id"] is not None:
+                    case_evidence["mode"] = "manual"
                 async with (
                     app.state.db.read() as conn,
                     conn.execute(
@@ -3578,6 +3599,7 @@ def _mount_routes(app: FastAPI) -> None:
             "snapshot_id": snap.snapshot_id,
             "case_id": snap.case_id,
             "case_evidence": case_evidence,
+            "parent_snapshot_id": snap.parent_snapshot_id,
             "workflow_id": snap.workflow_id,
             "created_ts": snap.created_ts,
             "snapshot_cosmetics_atomic": True,

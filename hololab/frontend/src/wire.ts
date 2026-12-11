@@ -710,6 +710,10 @@ export interface WorkflowGraph {
 export interface RunSummaryRow {
   snapshot_id: string;
   workflow_id: string;
+  case_id?: string | null;
+  version_id?: string | null;
+  parent_snapshot_id?: string | null;
+  target_node_id?: string | null;
   created_ts: number;
   node_count: number;
   job_count: number;
@@ -792,13 +796,15 @@ export type CasePreviewNodes = Partial<Record<CasePreviewRole, string>>;
 
 export interface SnapshotDetail {
   snapshot_cosmetics_atomic?: boolean;
+  parent_snapshot_id?: string | null;
   case_id?: string | null;
   case_evidence?: {
     attempt_id: string;
     version_id: string;
     batch_id: string;
     revision: string;
-    mode: "full" | "incremental";
+    mode: "full" | "incremental" | "manual";
+    target_node_id?: string | null;
     inherited_nodes: {
       graph_node_id: string;
       job_id: string;

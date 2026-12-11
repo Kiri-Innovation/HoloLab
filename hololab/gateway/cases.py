@@ -1,4 +1,4 @@
-"""Case revisions and full-graph attempts over immutable workflow definitions."""
+"""Case revisions and execution attempts over immutable workflow definitions."""
 
 from __future__ import annotations
 
@@ -46,6 +46,13 @@ class BatchRequest(BaseModel):
     batch_id: uuid.UUID
     version_id: str | None = None
     case_ids: list[str] = Field(min_length=1, max_length=50)
+
+
+class NodeRequest(BaseModel):
+    batch_id: uuid.UUID
+    version_id: str | None = None
+    case_revision: StrictInt | StrictStr
+    expected_draft_updated_ts: float | None = None
 
 
 async def fetch(conn, sql, args=()):
@@ -210,7 +217,9 @@ async def reconcile(app, workflow_id=None):
         rows = await fetch(
             conn,
             """
-            SELECT a.attempt_id, a.snapshot_id, s.graph_json,
+            SELECT a.attempt_id, a.snapshot_id, s.graph_json, a.target_node_id,
+                   MAX(CASE WHEN j.snapshot_id=a.snapshot_id AND j.parent_job_id IS NULL
+                            AND j.graph_node_id=a.target_node_id THEN j.state END),
                    COUNT(DISTINCT CASE WHEN j.parent_job_id IS NULL AND j.state='done' THEN j.graph_node_id END)
               FROM case_attempts a LEFT JOIN snapshots s ON s.snapshot_id=a.snapshot_id
               LEFT JOIN jobs j ON j.snapshot_id=a.snapshot_id OR j.job_id IN (
@@ -226,14 +235,19 @@ async def reconcile(app, workflow_id=None):
         return
 
     async def write(conn):
-        for aid, sid, graph_json, done in rows:
+        for aid, sid, graph_json, target, target_state, done in rows:
             complete = sid and done == sum(
                 is_task_node(node) for node in WorkflowGraph.model_validate_json(graph_json).nodes
             )
+            if target is not None:
+                complete = target_state == "done"
+            state = "done" if complete else "interrupted"
+            if target_state in {"failed", "cancelled"}:
+                state = target_state
             await conn.execute(
                 "UPDATE case_attempts SET state=?,error=? WHERE attempt_id=? AND state='recovering'",
                 (
-                    "done" if complete else "interrupted",
+                    state,
                     None if complete else "Gateway restarted before this attempt completed",
                     aid,
                 ),
@@ -320,7 +334,7 @@ async def get_cases(workflow_id: str, request: Request, all_versions: bool = Fal
             conn,
             f"""
             SELECT attempt_id,case_id,version_id,batch_id,case_revision,snapshot_id,state,error,
-                   created_ts,mode, {ATTEMPT_COUNTS}
+                   created_ts,mode,target_node_id,snapshot_published, {ATTEMPT_COUNTS}
             FROM case_attempts a WHERE workflow_id=?
             ORDER BY created_ts DESC,attempt_id DESC
             """,
@@ -349,10 +363,12 @@ async def get_cases(workflow_id: str, request: Request, all_versions: bool = Fal
                 "state": state,
                 "error": error,
                 "created_ts": ts,
-                "mode": mode,
+                "mode": mode if target is None else "manual",
+                "target_node_id": target,
+                "snapshot_published": bool(published or sid),
                 **attempt_provenance(total, inherited, state),
             }
-            for aid, cid, vid, batch, rev, sid, state, error, ts, mode, total, inherited in attempts
+            for aid, cid, vid, batch, rev, sid, state, error, ts, mode, target, published, total, inherited in attempts
         ],
     }
 
@@ -388,10 +404,7 @@ async def get_case_preview_outputs(
             """,
             (snapshot_id, workflow_id),
         )
-        if not snapshots or tuple(snapshots[0]) not in (
-            (case_id, version_id),
-            (None, None) if case_id == DEFAULT_CASE and version_id == snapshot_id else (),
-        ):
+        if not snapshots or tuple(snapshots[0]) != (case_id, version_id):
             raise HTTPException(404, "Snapshot does not belong to this Case and version")
         for role, node in (("input", input_node), ("output", output_node)):
             if not node:
@@ -483,18 +496,19 @@ async def get_batch(workflow_id: str, batch_id: uuid.UUID, request: Request):
         for entry in entries:
             attempts = await fetch(
                 conn,
-                f"""SELECT state,error,snapshot_id,case_revision,values_json,mode, {ATTEMPT_COUNTS}
+                f"""SELECT state,error,snapshot_id,case_revision,values_json,mode,target_node_id, {ATTEMPT_COUNTS}
                     FROM case_attempts a WHERE attempt_id=?""",
                 (entry["attempt_id"],),
             )
-            state, error, sid, revision, values, mode, total, inherited = attempts[0]
+            state, error, sid, revision, values, mode, target, total, inherited = attempts[0]
             entry.update(
                 state=state,
                 error=error,
                 snapshot_id=sid,
                 case_revision=revision,
                 frozen_values=json.loads(values),
-                mode=mode,
+                mode=mode if target is None else "manual",
+                target_node_id=target,
                 **attempt_provenance(total, inherited, state),
             )
     return {"batch_id": batch_id, "attempts": entries}
@@ -578,13 +592,13 @@ async def dispatch_cases(app):
                 queued = await fetch(
                     conn,
                     """
-                    SELECT a.attempt_id,a.workflow_id,a.case_id,a.values_json,v.definition_json,a.mode
+                    SELECT a.attempt_id,a.workflow_id,a.case_id,a.values_json,v.definition_json,a.mode,a.target_node_id
                     FROM case_attempts a JOIN case_versions v USING (version_id)
                     WHERE a.state='queued' ORDER BY a.created_ts,a.attempt_id LIMIT ?
                     """,
                     (capacity,),
                 )
-            for aid, wid, cid, values, graph, mode in queued:
+            for aid, wid, cid, values, graph, mode, target in queued:
                 definition = WorkflowGraph.model_validate_json(graph)
                 # Node sessions reconnect after the gateway starts. Leave
                 # persisted work queued during that initial registration window.
@@ -592,7 +606,7 @@ async def dispatch_cases(app):
                     n.assigned_node_id
                     and app.state.registry.get_session(n.assigned_node_id) is None
                     for n in definition.nodes
-                    if is_task_node(n)
+                    if is_task_node(n) and (target is None or n.id == target)
                 ):
                     continue
 
@@ -614,6 +628,7 @@ async def dispatch_cases(app):
                             definition,
                             json.loads(values),
                             mode,
+                            target,
                         ),
                         name=f"hololab-case-{aid}",
                     )
@@ -625,8 +640,8 @@ async def dispatch_cases(app):
             await asyncio.wait_for(wake.wait(), timeout=1.0)
 
 
-async def run_case(app, workflow_id, attempt_id, case_id, definition, values, mode):
-    from hololab.gateway.case_reuse import CaseReuse
+async def run_case(app, workflow_id, attempt_id, case_id, definition, values, mode, target=None):
+    from hololab.gateway.case_reuse import CaseReuse, incremental_parent
     from hololab.gateway.execution import run_snapshot
     from hololab.gateway.preparation import validate_prepared_graph
 
@@ -646,6 +661,16 @@ async def run_case(app, workflow_id, attempt_id, case_id, definition, values, mo
 
     sid = None
     try:
+        if target is not None:
+            from hololab.gateway.case_node_run import run_case_node
+
+            async def published(snapshot_id):
+                nonlocal sid
+                sid = snapshot_id
+
+            await run_case_node(app, workflow_id, attempt_id, case_id, definition, values, target, published)
+            await status("done")
+            return
         graph = definition.model_copy(deep=True)
         graph.variable_values = values
         prepared = await prepare_execution(app, graph)
@@ -665,12 +690,14 @@ async def run_case(app, workflow_id, attempt_id, case_id, definition, values, mo
                 or (node.code_identity or {}).get("sha256") != expected[node.id]
             ):
                 raise ValueError(f"{node.id}: cannot verify the selected version's code identity")
+        parent = await incremental_parent(app, attempt_id) if mode == "incremental" else None
         snapshot = await app.state.workflows.create_snapshot(
-            workflow_id=workflow_id, graph=prepared, case_attempt=(attempt_id, case_id)
+            workflow_id=workflow_id, graph=prepared, case_attempt=(attempt_id, case_id),
+            parent_snapshot_id=parent[0] if parent else None,
         )
         sid = snapshot.snapshot_id
         app.state.hub.case_snapshots[sid] = case_id
-        policy = await CaseReuse.for_attempt(app, snapshot, attempt_id, mode)
+        policy = await CaseReuse.for_attempt(app, snapshot, parent)
         await run_snapshot(
             app, snapshot_id=sid, graph=snapshot.graph, workflow_id=workflow_id, case_reuse=policy
         )
@@ -688,14 +715,30 @@ async def run_case(app, workflow_id, attempt_id, case_id, definition, values, mo
 
 @router.post("/batches", status_code=202)
 async def run_batch(workflow_id: str, body: BatchRequest, request: Request):
-    app = request.app
+    return await admit(workflow_id, request.app, body.batch_id, body.version_id, body.case_ids, body.mode)
+
+
+@router.post("/{case_id}/nodes/{node_id}/run", status_code=202)
+async def run_node(workflow_id: str, case_id: str, node_id: str, body: NodeRequest, request: Request):
+    return await admit(
+        workflow_id, request.app, body.batch_id, body.version_id, [case_id], "full",
+        target=node_id, expected_revision=str(body.case_revision),
+        expected_draft_updated_ts=body.expected_draft_updated_ts,
+    )
+
+
+async def admit(
+    workflow_id, app, batch_id, requested_version, selected_cases, mode, *,
+    target=None, expected_revision=None, expected_draft_updated_ts=None,
+):
     draft = await draft_for(app, workflow_id)
-    batch = str(body.batch_id)
-    case_ids = sorted(set(body.case_ids))
+    batch = str(batch_id)
+    case_ids = sorted(set(selected_cases))
     request_key = json.dumps(
-        [body.version_id, case_ids]
-        if body.mode == "full"
-        else [body.version_id, case_ids, body.mode]
+        [requested_version, case_ids, "manual", target, expected_revision, expected_draft_updated_ts]
+        if target is not None
+        else [requested_version, case_ids] if mode == "full"
+        else [requested_version, case_ids, mode]
     )
 
     async def existing(conn):
@@ -715,13 +758,24 @@ async def run_batch(workflow_id: str, body: BatchRequest, request: Request):
     if prior is not None:
         return {"batch_id": batch, "attempts": prior}
 
+    if (requested_version is None and expected_draft_updated_ts is not None
+            and draft.updated_ts != expected_draft_updated_ts):
+        raise HTTPException(409, "Workflow draft changed. Refresh before running this node.")
     await reconcile(app, workflow_id)
     try:
-        version = await frozen_definition(app, workflow_id, draft, body.version_id)
+        version = await frozen_definition(app, workflow_id, draft, requested_version)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     if not any(is_task_node(n) for n in version.graph.nodes):
         raise HTTPException(422, "This version has no runnable nodes")
+    if target is not None and not any(
+        n.id == target and is_task_node(n) for n in version.graph.nodes
+    ):
+        raise HTTPException(422, "This node is not runnable in the selected version")
+    if target is not None and requested_version is None:
+        current = await draft_for(app, workflow_id)
+        if current.updated_ts != draft.updated_ts or current.graph != draft.graph:
+            raise HTTPException(409, "Workflow draft changed. Refresh before running this node.")
     version.graph.variable_values = {}
     version_id = version.version_id
 
@@ -729,6 +783,10 @@ async def run_batch(workflow_id: str, body: BatchRequest, request: Request):
         prior = await existing(conn)
         if prior is not None:
             return prior
+        if target is not None and requested_version is None:
+            current_ts = await app.state.workflows._read_updated_ts(conn, workflow_id)
+            if current_ts != draft.updated_ts:
+                raise HTTPException(409, "Workflow draft changed. Refresh before running this node.")
         cases = {row["case_id"]: row for row in await case_rows(conn, workflow_id, draft)}
         if not set(case_ids) <= cases.keys():
             raise HTTPException(404, "Case not found")
@@ -766,15 +824,17 @@ async def run_batch(workflow_id: str, body: BatchRequest, request: Request):
         for cid in case_ids:
             case = cases[cid]
             revision = str(case["revision"])
+            if expected_revision is not None and revision != expected_revision:
+                raise HTTPException(409, "Case values changed. Reload the Case before running this node.")
             active = await fetch(
                 conn,
-                "SELECT attempt_id,mode,case_revision FROM case_attempts WHERE version_id=? AND case_id=? "
+                "SELECT attempt_id,mode,case_revision,target_node_id FROM case_attempts WHERE version_id=? AND case_id=? "
                 "AND state IN ('queued','running','recovering')",
                 (version_id, cid),
             )
-            if active and active[0][1] != body.mode:
+            if active and (active[0][1] != mode or active[0][3] != target):
                 raise HTTPException(
-                    409, "A different run mode is already active for this version and Case"
+                    409, "Another run is already active for this version and Case"
                 )
             if active and active[0][2] != revision:
                 raise HTTPException(
@@ -794,7 +854,7 @@ async def run_batch(workflow_id: str, body: BatchRequest, request: Request):
                     values[name] = overrides[key]
             await conn.execute(
                 "INSERT INTO case_attempts (attempt_id,workflow_id,case_id,version_id,batch_id,"
-                "case_revision,values_json,state,created_ts,mode) VALUES (?,?,?,?,?,?,?,'queued',?,?)",
+                "case_revision,values_json,state,created_ts,mode,target_node_id) VALUES (?,?,?,?,?,?,?,'queued',?,?,?)",
                 (
                     aid,
                     workflow_id,
@@ -804,7 +864,8 @@ async def run_batch(workflow_id: str, body: BatchRequest, request: Request):
                     revision,
                     json.dumps(values),
                     time.time(),
-                    body.mode,
+                    mode,
+                    target,
                 ),
             )
         await conn.execute(

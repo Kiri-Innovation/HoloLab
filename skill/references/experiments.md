@@ -94,9 +94,12 @@ Cases and versions by `case_id` and `version_id`. Each attempt's exact
 Keep older attempts separate from the latest result; a historical version
 with no named-Case attempt does not give that Case a result.
 The default list shows the newest version and favorites. Set
-`all_versions=true` for the rest. Only the default row can show an
-ordinary historical Run in a cell without a Case attempt. An attempt
-with no snapshot has no result, even if an earlier attempt succeeded.
+`all_versions=true` for the rest. Ordinary historical Runs have no Case identity. Open them from the version
+header or the Runs list. They are never a default Case cell result or an
+upstream for Case execution. The shared snapshot pool is discoverable at
+`related.run_pool` (`GET /api/workflows/{id}/runs?include_cases=true`).
+Filter it with `?case_id=default` or a named Case ID. A legacy Run has
+`case_id: null`. Case-backed Runs expose their Case, version and parent.
 
 Listing Cases and polling batch status can reconcile existing
 `recovering` attempts and release previously queued work. These GETs
@@ -125,6 +128,28 @@ do not submit new batches.
   response with the same UUID, version, Cases and mode. A changed
   selection under an existing UUID returns 409. Use a fresh UUID for a
   deliberate new attempt.
+- To run just one node, use
+  `POST .../cases/{case_id}/nodes/{node_id}/run` for any Case including
+  `default`. Send `{"batch_id":"<uuid>","case_revision":3,"version_id":null}`.
+  Use the integer revision for a named Case and the digest string for
+  `default`. An explicit version ID uses that saved definition. For the
+  current draft, callers can additionally guard against a concurrent edit
+  by passing its `updated_ts` as `expected_draft_updated_ts`.
+  Save edits before submission. Retry a lost response with the same UUID
+  and payload. A stale revision or conflicting active run returns 409.
+  A source can be the first run of a new Case. If a connected input has
+  no available output in the same Case, revision and version, run the
+  upstream node manually first. The endpoint never schedules graph
+  ancestors or descendants. A fan-out node can still have its own shards.
+  Runs retain compatible independent memberships from their Case parent
+  and invalidate outputs downstream of a node that is rerun.
+  The attempt reports `mode: manual` and `target_node_id`. Its `done`
+  means this node finished. The shared Runs list reports it as `partial`.
+  Check the attempt error if preparation failed before a snapshot was
+  created. Such a failure leaves a previous result for that same cell intact.
+  The canvas uses the same button for default and named Cases once the
+  workflow is using Cases. Legacy unscoped workflows retain their existing
+  single-node behavior until explicitly run as a Case.
 - Poll `GET .../cases/batches/{batch_id}` until all attempts are terminal.
   `queued`, `running` and `recovering` are active states. Record each
   attempt's `error`, `frozen_values`, `case_revision` and `snapshot_id`.

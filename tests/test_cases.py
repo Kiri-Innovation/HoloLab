@@ -74,3 +74,81 @@ def test_gateway_restart_recovers_case_admission(tmp_path, monkeypatch):
         # launches a second copy of itself.
         assert states == {queued: "failed", interrupted: "interrupted"}
         assert client.get(f"/api/workflows/{workflow_id}/runs").json() == []
+
+
+def test_case_manual_restart_only_checks_target(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOLOLAB_RECIPE_AUTHORITY", "db")
+    path = tmp_path / "manual-cases.sqlite"
+    graph = WorkflowGraph(
+        nodes=[
+            {
+                "id": name,
+                "algorithm_name": "community/cases-local-check",
+                "algorithm_version": "0.0.1",
+                "position": {"x": 0, "y": 0},
+            }
+            for name in ("source", "consumer")
+        ]
+    )
+
+    async def seed():
+        db = await open_database(path)
+        try:
+            store = WorkflowStore(db)
+            workflow = await store.save_draft(workflow_id=None, name="Manual recovery", graph=graph)
+            wid = workflow.workflow_id
+            now = time.time()
+
+            async def attempts(conn):
+                await conn.execute(
+                    "INSERT INTO case_versions (version_id,workflow_id,definition_json,created_ts)"
+                    " VALUES ('version',?,?,?)",
+                    (wid, graph.model_dump_json(), now),
+                )
+                for aid, case_id, target in (
+                    ("complete", "alpha", "source"),
+                    ("missing", "beta", "consumer"),
+                ):
+                    await conn.execute(
+                        "INSERT INTO case_attempts (attempt_id,workflow_id,case_id,version_id,"
+                        "batch_id,case_revision,values_json,state,created_ts,target_node_id,snapshot_published)"
+                        " VALUES (?,?,?,'version','batch','1','{}','running',?,?,1)",
+                        (aid, wid, case_id, now, target),
+                    )
+
+            await db.write(attempts)
+            for aid, cid in (("complete", "alpha"), ("missing", "beta")):
+                snap = await store.create_snapshot(
+                    workflow_id=wid, graph=graph, case_attempt=(aid, cid)
+                )
+
+                async def job(conn, jid=f"{aid}-source", sid=snap.snapshot_id):
+                    await conn.execute(
+                        "INSERT INTO jobs (job_id,node_id,algorithm_name,algorithm_version,params_json,"
+                        "input_handles_json,state,created_ts,updated_ts,workflow_id,snapshot_id,graph_node_id)"
+                        " VALUES (?,'node','community/cases-local-check','0.0.1','{}','{}','done',?,?,?,?,'source')",
+                        (jid, now, now, wid, sid),
+                    )
+                    await conn.execute(
+                        "INSERT INTO snapshot_jobs (snapshot_id,job_id,graph_node_id) VALUES (?,?,'source')",
+                        (sid, jid),
+                    )
+
+                await db.write(job)
+
+            return wid
+        finally:
+            await db.close()
+
+    wid = asyncio.run(seed())
+    with TestClient(create_app(db_path=path)) as client:
+        attempts = client.get(f"/api/workflows/{wid}/cases").json()["attempts"]
+        assert {a["attempt_id"]: a["state"] for a in attempts} == {
+            "complete": "done",
+            "missing": "interrupted",
+        }
+        runs = client.get(f"/api/workflows/{wid}/runs?include_cases=true").json()
+        assert {r["case_id"]: r["state"] for r in runs} == {
+            "alpha": "partial",
+            "beta": "interrupted",
+        }

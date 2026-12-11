@@ -126,7 +126,8 @@ def main() -> None:
         raise SystemExit("Set HOLOLAB_CASES_TEST_PREFIX to an absolute conda prefix.")
     with tempfile.TemporaryDirectory(prefix="hololab-cases-live-") as tmp:
         location = Path(tmp)
-        incremental = "--incremental" in sys.argv
+        manual = "--manual" in sys.argv
+        incremental = "--incremental" in sys.argv or manual
         fixture_pack(location / "packs", "cases-live-read", source=True, reuse=incremental)
         fixture_pack(location / "packs", "cases-live-check", source=False, reuse=incremental)
         fixture_pack(location / "packs", "cases-live-opaque", source=False, reuse=False)
@@ -197,10 +198,15 @@ def main() -> None:
                         time.sleep(0.2)
                     else:
                         raise RuntimeError("Isolated compute node did not register")
+                scenario = "cases-live.mjs"
+                if manual:
+                    scenario = "cases-manual-live.mjs"
+                elif incremental:
+                    scenario = "cases-inheritance-live.mjs"
                 subprocess.run(
                     [
                         "node",
-                        "e2e/cases-inheritance-live.mjs" if incremental else "e2e/cases-live.mjs",
+                        f"e2e/{scenario}",
                     ],
                     cwd=ROOT / "hololab/frontend",
                     env=env,

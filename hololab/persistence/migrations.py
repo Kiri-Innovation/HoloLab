@@ -1033,6 +1033,17 @@ CREATE TABLE workflow_default_case_names (
 )
 
 
+MIGRATIONS.append(
+    (
+        38,
+        """
+ALTER TABLE case_attempts ADD COLUMN target_node_id TEXT;
+ALTER TABLE case_attempts ADD COLUMN snapshot_published INTEGER NOT NULL DEFAULT 0;
+""",
+    )
+)
+
+
 async def current_schema_version(conn: aiosqlite.Connection) -> int:
     """Return the DB's applied schema version, or 0 for a fresh database."""
 

@@ -242,7 +242,7 @@ try {
   await page.unroute(url => url.pathname === slowHandle.proxy_url, delayMedia);
   await crop.evaluate(el => el.remove());
   await page.setViewportSize({ width: 1560, height: 1000 });
-  expect(await matrix.evaluate(el => {
+  await expect.poll(() => matrix.evaluate(el => {
     const rect = el.getBoundingClientRect();
     return rect.x === 0 && rect.y === 0 && rect.width === innerWidth && rect.height === innerHeight;
   })).toBe(true);

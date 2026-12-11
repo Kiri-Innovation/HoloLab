@@ -757,6 +757,11 @@ class RunSummary(BaseModel):
 
     snapshot_id: str
     workflow_id: str
+    case_id: str | None = None
+    version_id: str | None = None
+    parent_snapshot_id: str | None = None
+    target_node_id: str | None = None
+    attempt_state: str | None = None
     created_ts: float
     node_count: int
     job_count: int
@@ -874,6 +879,7 @@ class SnapshotCaseEvidence(BaseModel):
     batch_id: str
     revision: str
     mode: str = "full"
+    target_node_id: str | None = None
     inherited_nodes: list[CaseInheritedNode] = Field(default_factory=list)
 
 
@@ -887,6 +893,7 @@ class SnapshotDetail(BaseModel):
     """One run: frozen graph + every job attached to it."""
 
     snapshot_id: str
+    parent_snapshot_id: str | None = None
     case_id: str | None = None
     case_evidence: SnapshotCaseEvidence | None = None
     workflow_id: str

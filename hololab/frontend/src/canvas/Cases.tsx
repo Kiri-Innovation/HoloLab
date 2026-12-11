@@ -25,6 +25,8 @@ type Attempt = {
   snapshot_id: string | null;
   state: string;
   error: string | null;
+  target_node_id?: string | null;
+  snapshot_published?: boolean;
   provenance: "executed" | "inherited" | "mixed" | null;
   inherited_nodes: number;
   executed_nodes: number;
@@ -47,7 +49,7 @@ async function caseApi<T>(wid: string, suffix = "", method = "GET", body?: unkno
 
 export function useCases(wid: string | null, refreshSignal: number) {
   const [scoped, setScoped] = useState<{ wid: string; data: CaseData }>();
-  const [selections, setSelections] = useState<Record<string, string>>({});
+  const [selection, setSelection] = useState<{ wid: string; id: string }>();
   const [edits, setEdits] = useState<Record<string, { values: Values; revision: Case["revision"] }>>({});
   const [snapshots, setSnapshots] = useState<Record<string, SnapshotDetail>>({});
   const [matrixOpen, setMatrixOpen] = useState(false);
@@ -58,15 +60,21 @@ export function useCases(wid: string | null, refreshSignal: number) {
   currentWid.current = wid;
   const editsRef = useRef(edits);
   editsRef.current = edits;
-  const saving = useRef(new Map<string, Promise<void>>());
+  const saving = useRef(new Map<string, Promise<Case["revision"]>>());
   const refreshGeneration = useRef(0);
   const data = scoped?.wid === wid ? scoped.data : EMPTY;
-  const selected = (wid && selections[wid]) || DEFAULT_CASE;
-  const latest = data.attempts.find(a => a.case_id === selected);
-  const snapshot = latest?.snapshot_id ? snapshots[latest.snapshot_id] : undefined;
+  const storedSelection = wid ? sessionStorage.getItem(`hololab.case.${wid}`) : null;
+  const preferred = selection?.wid === wid ? selection?.id : storedSelection;
+  const selected = preferred && (!data.cases.length || data.cases.some(c => c.case_id === preferred))
+    ? preferred : DEFAULT_CASE;
   const draft = edits[selected];
   const currentCase = data.cases.find(c => c.case_id === selected);
-  const caseScoped = selected !== DEFAULT_CASE || !!latest;
+  const latest = data.attempts.find(a => a.case_id === selected);
+  const effective = latest?.snapshot_id ? latest : latest?.target_node_id && !latest.snapshot_published ? data.attempts.find(a =>
+    a.snapshot_id && a.case_id === selected && a.version_id === latest.version_id &&
+    a.case_revision === latest.case_revision) : undefined;
+  const snapshot = effective?.snapshot_id ? snapshots[effective.snapshot_id] : undefined;
+  const caseScoped = selected !== DEFAULT_CASE || data.cases.length > 1 || !!latest;
   const active = data.attempts.some(a => ACTIVE.has(a.state));
 
   const refresh = useCallback(async () => {
@@ -94,8 +102,8 @@ export function useCases(wid: string | null, refreshSignal: number) {
     return () => window.clearInterval(timer);
   }, [wid, active, matrixOpen, refresh]);
 
-  const sid = latest?.snapshot_id;
-  const state = latest?.state;
+  const sid = effective?.snapshot_id;
+  const state = effective?.state;
   useEffect(() => {
     if (!sid) return;
     let cancelled = false;
@@ -118,7 +126,9 @@ export function useCases(wid: string | null, refreshSignal: number) {
   }, [sid, state]);
 
   const select = (id: string) => {
-    if (wid) setSelections(previous => ({ ...previous, [wid]: id }));
+    if (!wid) return;
+    sessionStorage.setItem(`hololab.case.${wid}`, id);
+    setSelection({ wid, id });
   };
   const edit = (values: Values) => {
     if (!currentCase || selected === DEFAULT_CASE) return;
@@ -129,9 +139,9 @@ export function useCases(wid: string | null, refreshSignal: number) {
   const save = async (cid: string) => {
     if (!wid) return;
     const prior = saving.current.get(cid);
-    if (prior) await prior;
+    const priorRevision = prior ? await prior : undefined;
     const pending = editsRef.current[cid];
-    if (!pending) return;
+    if (!pending) return priorRevision;
     const task = (async () => {
       const result = await caseApi<Case>(wid, `/${encodeURIComponent(cid)}/values`, "PUT", pending);
       const next = { ...editsRef.current };
@@ -143,9 +153,10 @@ export function useCases(wid: string | null, refreshSignal: number) {
       setScoped(previous => previous?.wid === wid ? {
         wid, data: { ...previous.data, cases: previous.data.cases.map(row => row.case_id === cid ? { ...row, ...result } : row) },
       } : previous);
+      return result.revision;
     })();
     saving.current.set(cid, task);
-    try { await task; } finally { saving.current.delete(cid); }
+    try { return await task; } finally { saving.current.delete(cid); }
   };
   const create = async (name: string) => {
     if (!wid) return false;
@@ -201,6 +212,34 @@ export function useCases(wid: string | null, refreshSignal: number) {
     }
   };
 
+  const manualInFlight = useRef(new Set<string>());
+  const runNode = async (nodeId: string, saveWorkflow: () => Promise<void>) => {
+    if (!wid || !currentCase) throw new Error("Case 正在加载，请稍后重试。");
+    const cid = currentCase.case_id;
+    const slot = JSON.stringify([wid, cid, nodeId]);
+    if (manualInFlight.current.has(slot)) return;
+    manualInFlight.current.add(slot);
+    try {
+      await saveWorkflow();
+      if (currentWid.current !== wid) throw new Error("工作流已切换，请重新运行节点。");
+      let revision = await save(cid) ?? currentCase.revision;
+      if (cid === DEFAULT_CASE) {
+        const latestCases = await caseApi<CaseData>(wid);
+        revision = latestCases.cases.find(row => row.case_id === cid)?.revision ?? revision;
+      }
+      const requestKey = JSON.stringify([slot, revision]);
+      const batchId = batchKeys.current.get(requestKey) ?? newId();
+      batchKeys.current.set(requestKey, batchId);
+      await caseApi(wid, `/${encodeURIComponent(cid)}/nodes/${encodeURIComponent(nodeId)}/run`, "POST", {
+        batch_id: batchId, case_revision: revision,
+      });
+      batchKeys.current.delete(requestKey);
+      await refresh();
+    } finally {
+      manualInFlight.current.delete(slot);
+    }
+  };
+
   const canvasJobs = useMemo(() => snapshot?.jobs.map(job => ({
     ...job, snapshot_id: snapshot.snapshot_id,
   })) ?? [], [snapshot]);
@@ -209,7 +248,7 @@ export function useCases(wid: string | null, refreshSignal: number) {
     data, selected, select, caseScoped, latest, snapshot, canvasJobs, currentCase,
     values: draft?.values ?? currentCase?.values ?? EMPTY_VALUES,
     allVersions, setAllVersions, starVersion, reloadValues,
-    dirty: !!draft, edit, save, create, rename, run, matrixOpen, setMatrixOpen, matrixTrigger, error, setError,
+    dirty: !!draft, edit, save, create, rename, run, runNode, matrixOpen, setMatrixOpen, matrixTrigger, error, setError,
   };
 }
 
@@ -336,8 +375,11 @@ export function CasesMatrix({ cases, onOpen, beforeRun, workflowId, previewNodes
         </th>
         {versions.map(v => {
           const [attempt, ...history] = cells.get(JSON.stringify([row.case_id, v.version_id])) ?? [];
-          const sid = attempt ? attempt.snapshot_id : row.case_id === DEFAULT_CASE ? v.snapshot_id : null;
-          const status = attempt ? attemptLabel(attempt) : sid ? "历史 Run" : "";
+          const result = attempt?.snapshot_id ? attempt : attempt?.target_node_id && !attempt.snapshot_published
+            ? history.find(item => item.snapshot_id && item.case_revision === attempt.case_revision)
+            : undefined;
+          const sid = result?.snapshot_id ?? null;
+          const status = attempt ? attemptLabel(attempt) : "";
           return <td key={v.version_id} title={attempt?.attempt_id} data-case-state={attempt?.state ?? "empty"}>
             <CaseCellPreviews
               key={JSON.stringify([sid, attempt?.state, previewNodes.input, previewNodes.output])}
@@ -372,7 +414,8 @@ export function CasesMatrix({ cases, onOpen, beforeRun, workflowId, previewNodes
 }
 
 function attemptLabel(attempt: Attempt) {
-  const state = labels[attempt.state] ?? attempt.state;
+  const rawState = labels[attempt.state] ?? attempt.state;
+  const state = attempt.target_node_id ? `单节点${rawState} · ${attempt.target_node_id}` : rawState;
   if (attempt.provenance === "inherited") return `${state} · 整格继承 (${attempt.inherited_nodes})`;
   if (attempt.provenance === "mixed") {
     const label = attempt.state === "done" ? "部分继承" : "已继承";

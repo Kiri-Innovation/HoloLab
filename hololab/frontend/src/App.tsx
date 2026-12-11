@@ -1128,6 +1128,8 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       return Object.hasOwn(cases.values, key) ? [[name, cases.values[key]]] : [];
     }),
   ), [variables, cases.values]);
+  const caseNodeRunnerRef = useRef<typeof cases.runNode | null>(null);
+  caseNodeRunnerRef.current = cases.caseScoped ? cases.runNode : null;
   const caseScopeRef = useRef(false);
   caseScopeRef.current = cases.caseScoped;
 
@@ -1654,8 +1656,12 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       // listener registered" (would silently hang) from "listener took
       // over but the fetch is still pending". See RunNodeDetail.handled.
       detail.handled = true;
-      if (caseScopeRef.current) {
-        detail.reject("请通过全量运行执行当前 Case。");
+      const runCaseNode = caseNodeRunnerRef.current;
+      if (runCaseNode) {
+        void runCaseNode(detail.graph_node_id, () => saveRecipeRef.current()).then(
+          () => detail.resolve(),
+          error => detail.reject(error instanceof Error ? error.message : String(error)),
+        );
         return;
       }
       const {
@@ -3612,7 +3618,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     setRunFocusRequest(previous => ({ snapshotId, nonce: (previous?.nonce ?? 0) + 1 }));
   };
 
-  const runsSlot = workflowId && (!cases.caseScoped || viewingSnapshot?.case_id == null && cases.selected === DEFAULT_CASE) ? (
+  const runsSlot = workflowId ? (
     <RunsPanel
       focusRequest={runFocusRequest}
       workflowId={workflowId}
@@ -3620,6 +3626,8 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       currentSnapshotId={viewingSnapshot?.snapshot_id ?? latestSnapshotId}
       draftDiff={draftDiff}
       refreshSignal={runsPanelRefreshToken}
+      caseRuns={cases.data.attempts}
+      caseNames={Object.fromEntries(cases.data.cases.map(item => [item.case_id, item.name]))}
       onSnapshotDeleted={(sid) => {
         if (viewingSnapshot?.snapshot_id === sid) {
           onExitSnapshot();
