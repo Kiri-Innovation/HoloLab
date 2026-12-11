@@ -78,7 +78,23 @@ try {
   await dockTabs.getByRole("tab", { name: "Jobs", exact: true }).click();
   const jobPanel = await page.locator("#hl-bottom-panel-jobs .hl-recent-jobs").elementHandle();
   const layoutToggle = dock.getByRole("button", { name: "并排显示 Jobs 和 Compute Nodes" });
+  const jobsTab = dockTabs.getByRole("tab", { name: "Jobs", exact: true });
+  const assertToggleInside = async tab => {
+    const outer = await tab.boundingBox();
+    const icon = await layoutToggle.boundingBox();
+    expect(icon.x).toBeGreaterThan(outer.x);
+    expect(icon.x + icon.width).toBeLessThanOrEqual(outer.x + outer.width + 0.5);
+    expect(icon.y).toBeGreaterThanOrEqual(outer.y - 0.5);
+    expect(icon.y + icon.height).toBeLessThanOrEqual(outer.y + outer.height + 0.5);
+  };
+  await assertToggleInside(jobsTab);
   await layoutToggle.click();
+  await expect(layoutToggle).toBeFocused();
+  const pulsePaneTabs = dock.getByRole("tablist", { name: "Compute Nodes pane" });
+  const jobsPaneTabs = dock.getByRole("tablist", { name: "Jobs pane" });
+  await expect(pulsePaneTabs.getByRole("tab")).toHaveText("Compute Nodes · Pulse");
+  await expect(jobsPaneTabs.getByRole("tab")).toHaveText("Jobs");
+  await assertToggleInside(jobsPaneTabs.getByRole("tab", { name: "Jobs", exact: true }));
   await expect(dock.getByRole("region", { name: "Compute Nodes · Pulse" })).toBeVisible();
   await expect(dock.getByRole("region", { name: "Jobs", exact: true })).toBeVisible();
   await layoutToggle.click();
