@@ -245,7 +245,7 @@ export function useCases(wid: string | null, refreshSignal: number) {
   })) ?? [], [snapshot]);
 
   return {
-    data, selected, select, caseScoped, latest, snapshot, canvasJobs, currentCase,
+    data, selected, select, caseScoped, snapshot, canvasJobs,
     values: draft?.values ?? currentCase?.values ?? EMPTY_VALUES,
     allVersions, setAllVersions, starVersion, reloadValues,
     dirty: !!draft, edit, save, create, rename, run, runNode, matrixOpen, setMatrixOpen, matrixTrigger, error, setError,
@@ -258,8 +258,8 @@ const labels: Record<string, string> = {
   failed: "失败", cancelled: "已取消", interrupted: "已中断",
 };
 
-export function CaseSelector({ cases, beforeRun, onOpen }: {
-  cases: CasesState; beforeRun: () => Promise<void>; onOpen: (snapshotId: string) => void;
+export function CaseSelector({ cases, beforeRun }: {
+  cases: CasesState; beforeRun: () => Promise<void>;
 }) {
   return <div className="hl-case-selector nodrag nopan">
     <CaseDropdown rows={cases.data.cases} selected={cases.selected} onSelect={cases.select}
@@ -276,14 +276,6 @@ export function CaseSelector({ cases, beforeRun, onOpen }: {
         <path d="M2 6.25h12M6.25 6.25v7.25M2 10h12" />
       </svg>
     </button>
-    {cases.latest && <span role="status">
-      最近运行 · {attemptLabel(cases.latest)}
-      {cases.latest.snapshot_id && <button type="button" onClick={() => onOpen(cases.latest!.snapshot_id!)}>
-        版本 {cases.latest.version_id.slice(0, 8)}
-      </button>}
-      {(cases.dirty || String(cases.currentCase?.revision) !== cases.latest.case_revision) && " · 使用历史 Case 值"}
-      {cases.latest.error && ` · ${cases.latest.error}`}
-    </span>}
     {cases.error && <span role="alert">{cases.error}</span>}
   </div>;
 }
@@ -380,29 +372,32 @@ export function CasesMatrix({ cases, onOpen, beforeRun, workflowId, previewNodes
             : undefined;
           const sid = result?.snapshot_id ?? null;
           const status = attempt ? attemptLabel(attempt) : "";
+          const runStatus = result ? attemptLabel(result) : "";
+          const historicalValues = attempt && (String(row.revision) !== attempt.case_revision ||
+            (row.case_id === cases.selected && cases.dirty));
           return <td key={v.version_id} title={attempt?.attempt_id} data-case-state={attempt?.state ?? "empty"}>
             <CaseCellPreviews
               key={JSON.stringify([sid, attempt?.state, previewNodes.input, previewNodes.output])}
               workflowId={workflowId} caseId={row.case_id} versionId={v.version_id} snapshotId={sid}
               nodes={previewNodes} scrollRoot={scrollRoot} expanded={expanded} onExpand={setExpanded}
               computeNodesById={computeNodesById}
-              header={sid ? <button type="button" className="hl-icon-button hl-button--ghost"
-                aria-label={`查看 Run · ${status}`} title={`查看 Run · ${status}`} onClick={() => openSnapshot(sid)}>
+              header={<>{sid && <button type="button" className="hl-icon-button hl-button--ghost"
+                aria-label={`查看 Run · ${runStatus}`} title={`查看 Run · ${runStatus}`} onClick={() => openSnapshot(sid)}>
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true">
                   <circle cx="8" cy="8" r="5.5" /><path d="M8 4.5v4l2.5 1.5" strokeLinecap="round" />
                 </svg>
-              </button> : status ? <small>{status}</small> : null}
-              details={(attempt?.error || (attempt && String(row.revision) !== attempt.case_revision) || history.length > 0) ?
+              </button>}{status && result !== attempt && <small>{status}</small>}</>}
+              details={(attempt?.error || historicalValues || history.length > 0) ?
                 <details className="hl-case-cell-details">
                   <summary className="hl-icon-button hl-button--ghost" title="查看运行详情" aria-label="查看运行详情">⋯</summary>
                   <div className="hl-case-cell-message">
                     {attempt?.error && <small>{attempt.error}</small>}
-                    {attempt && String(row.revision) !== attempt.case_revision && <small>使用历史 Case 值</small>}
+                    {historicalValues && <small>使用历史 Case 值</small>}
                     {!!history.length && <small>较早尝试（{history.length}）</small>}
                     {history.map(item => <div key={item.attempt_id} title={item.error ?? item.attempt_id}>
                       {item.snapshot_id ? <button type="button" onClick={() => openSnapshot(item.snapshot_id!)}>
                         {attemptLabel(item)} · {item.attempt_id.slice(0, 8)}
-                      </button> : `${labels[item.state] ?? item.state} · ${item.attempt_id.slice(0, 8)}`}
+                      </button> : `${attemptLabel(item)} · ${item.attempt_id.slice(0, 8)}`}
                     </div>)}
                   </div>
                 </details> : (!sid && !attempt && !previewNodes.input && !previewNodes.output) ? <small>尚未运行</small> : undefined} />

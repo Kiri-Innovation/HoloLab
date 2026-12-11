@@ -88,6 +88,20 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   await page.goto(`${base}/w/${workflow.id}`);
   const selector = page.getByRole("button", { name: /^当前 Case/ });
+  const toolbar = page.locator(".hl-case-selector");
+  const expectCompactToolbar = async () => {
+    await expect(toolbar.getByRole("status")).toHaveCount(0);
+    await expect(toolbar.getByRole("button")).toHaveCount(2);
+    expect(await toolbar.evaluate(el => {
+      const row = el.getBoundingClientRect();
+      const children = [...el.children].map(child => child.getBoundingClientRect());
+      const height = Math.max(...children.map(child => child.height));
+      const css = getComputedStyle(el);
+      const paddingAndBorder = ["paddingTop", "paddingBottom", "borderTopWidth", "borderBottomWidth"]
+        .reduce((total, key) => total + parseFloat(css[key]), 0);
+      return Math.abs(row.height - height - paddingAndBorder) <= 1;
+    })).toBe(true);
+  };
   const choose = async name => {
     await selector.click();
     await page.getByRole("button", { name, exact: true }).click();
@@ -111,6 +125,7 @@ try {
   const duplicate = await run(cid, "source", requestFor(revision, source.attempts[0].version_id));
   expect(duplicate.attempts[0].attempt_id).toBe(source.attempts[0].attempt_id);
   expect(["queued", "running"]).toContain((await batch(source)).attempts[0].state);
+  await expectCompactToolbar();
   await page.reload();
   await expect(selector).toContainText("Bravo");
   const alphaRun = await complete(alphaReceipt);
@@ -127,6 +142,10 @@ try {
   expect(outputJobs.source.job_id).toBe(bJobs.source.job_id);
   expect(outputJobs.output.input_handles.data).toBe(bJobs.source.output_handles.result);
   expect(await bytes(outputJobs.output)).toBe("bravo:7:output");
+  await expectCompactToolbar();
+  await page.getByRole("tab", { name: "Runs", exact: true }).click();
+  const runRow = page.locator(`[data-hl-run-id="${outputRun.snapshot_id}"]`);
+  await expect(runRow).toContainText("单节点 · 完成");
   const detail = await snapshot(outputRun.snapshot_id);
   expect(detail.parent_snapshot_id).toBe(bravoRun.snapshot_id);
   expect(detail.case_evidence).toMatchObject({
@@ -184,8 +203,15 @@ try {
 
   await page.reload();
   await expect(selector).toContainText("Bravo");
+  await expectCompactToolbar();
+  await page.setViewportSize({ width: 480, height: 800 });
+  await expectCompactToolbar();
   await page.getByRole("button", { name: "快照 × Cases" }).click();
-  await expect(page.getByRole("dialog", { name: "快照 × Cases" })).toBeVisible();
+  const matrix = page.getByRole("dialog", { name: "快照 × Cases" });
+  const cell = matrix.locator(`td[title="${failed.attempt_id}"]`);
+  await expect(cell.getByRole("button", { name: /查看 Run · 单节点失败/ })).toBeVisible();
+  await cell.getByText("⋯", { exact: true }).click();
+  await expect(cell.getByText(failed.error, { exact: true })).toBeVisible();
   if (process.env.HOLOLAB_CASES_SCREENSHOT) await page.screenshot({ path: process.env.HOLOLAB_CASES_SCREENSHOT });
 } finally {
   await browser.close();
