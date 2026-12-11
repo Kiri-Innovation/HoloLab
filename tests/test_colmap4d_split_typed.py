@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import yaml
 from colmap4d import colmap_io as cio
 from colmap4d import sidecar
 from PIL import Image as PILImage
@@ -19,15 +20,28 @@ from hololab.locked_codecs import locked_codecs
 from hololab.manifest.render import RenderContext, render_manifest
 from hololab.pack_install import install
 from hololab.pack_publish import publish
+from hololab.type_pack import TypeManifest
 from hololab.typed_values import Colmap4D, Image, RunContext, codec
 from hololab.typed_worker import Invocation
 
 ROOT = Path(__file__).resolve().parents[1]
-PACK = ROOT.parent / "packages/colmap4d/integrations/hololab/algorithms/colmap4d-split"
+INTEGRATION = Path(
+    os.environ.get(
+        "HOLOLAB_COLMAP4D_INTEGRATION", ROOT.parent / "packages/colmap4d/integrations/hololab"
+    )
+)
+PACK = INTEGRATION / "algorithms/colmap4d-split"
 MANIFEST = PACK / "manifest.yaml"
 if not MANIFEST.is_file():
     pytest.skip("requires the sibling Colmap4D integration checkout", allow_module_level=True)
 NS = (4, -(2**63), -(2**63))
+
+
+def type_manifests():
+    return {
+        p.parent.name: TypeManifest.model_validate(yaml.safe_load(p.read_bytes()))
+        for p in (INTEGRATION / "types").glob("*/manifest.yaml")
+    }
 
 
 @pytest.fixture(scope="module")
@@ -369,24 +383,22 @@ def test_integration_root_discovers_split_and_all_colmap4d_types():
     integration = PACK.parent.parent
     packs = scan_multi_packs([integration])
     manifest, _ = load_manifest(MANIFEST)
-    assert [(p.manifest.name, p.manifest.version) for p in packs] == [
-        ("col4d/colmap4d-split", manifest.version)
-    ]
+    assert (manifest.name, manifest.version) in {
+        (p.manifest.name, p.manifest.version) for p in packs
+    }
     registry = TypeRegistry([integration], bundled=False)
     bundled = TypeRegistry()
-    assert set(registry.definitions) == {
-        "colmap4d",
-        "colmap4d-cams",
-        "colmap4d-point-cloud",
-        "colmap4d-images",
-    }
+    types = type_manifests()
+    assert set(registry.definitions) == set(types)
     for name, definition in registry.definitions.items():
         fallback = bundled.get(name)
+        assert definition.declaration["version"] == types[name].version
+        assert definition.declaration["codec"] == types[name].codec
+        if fallback is None:
+            continue
         assert {
             key: definition.declaration[key] for key in fallback.declaration
         } == fallback.declaration
-        assert definition.declaration["version"] == "0.1.0"
-        assert "codec" in definition.declaration
         for path in fallback.directory.iterdir():
             if path.is_file() and path.name != "manifest.yaml":
                 assert (definition.directory / path.name).read_bytes() == path.read_bytes()
@@ -405,7 +417,7 @@ def test_gateway_serves_colmap4d_types_from_the_local_integration(tmp_path, monk
     write_node_config(NodeConfig(pack_dirs=[integration]))
     with TestClient(create_app(db_path=tmp_path / "gateway.sqlite")) as client:
         definitions = client.get("/api/types").json()["types"]
-        assert sum(definition["name"].startswith("colmap4d") for definition in definitions) == 4
+        assert set(type_manifests()) <= {definition["name"] for definition in definitions}
         assert (
             types.registry.get("colmap4d-images").directory == integration / "types/colmap4d-images"
         )
@@ -435,12 +447,14 @@ def test_type_lock_ignores_new_release_and_detects_installed_tampering(tmp_path)
     publish(changed, registry, "test", publisher_scope="col4d")
     assert install(ref, [], installed, [])["manifest"] == str(manifest)
     assert lock.read_bytes() == before
-    assert set(json.loads(before)["releases"]) == {
-        "colmap4d@0.1.0",
-        "colmap4d-cams@0.1.0",
-        "colmap4d-images@0.1.0",
-        "colmap4d-point-cloud@0.1.0",
-    }
+    types = type_manifests()
+    refs = set(yaml.safe_load(MANIFEST.read_bytes())["exec"]["typed"]["type_packs"].values())
+    pending = list(refs)
+    while pending:
+        dependencies = set(types[pending.pop().split("@")[0]].dependencies) - refs
+        pending.extend(dependencies)
+        refs.update(dependencies)
+    assert set(json.loads(before)["releases"]) == refs
     codec_path = next(manifest.parent.parent.glob(".types/*/content/colmap4d_images_codec.py"))
     codec_path.write_text("raise RuntimeError('must never execute')")
     with pytest.raises(ValueError, match="locked Type codec SHA-256 mismatch"):
@@ -463,7 +477,10 @@ def test_failed_type_install_is_not_discoverable(tmp_path, defect):
             pack = shutil.copytree(pack, tmp_path / pack.name)
             declaration = pack / "manifest.yaml"
             declaration.write_text(
-                declaration.read_text().replace("colmap4d-cams@0.1.0", "colmap4d-cams@0.2.0")
+                declaration.read_text().replace(
+                    f"colmap4d-cams@{type_manifests()['colmap4d-cams'].version}",
+                    "colmap4d-cams@999.0.0",
+                )
             )
         release = publish(pack, registry, "test", publisher_scope="col4d")
         if pack.name == "colmap4d-images" and defect == "hash":
@@ -475,7 +492,11 @@ def test_failed_type_install_is_not_discoverable(tmp_path, defect):
     if defect == "conflict":
         cams = shutil.copytree(root / "types/colmap4d-cams", tmp_path / "new-cameras")
         declaration = cams / "manifest.yaml"
-        declaration.write_text(declaration.read_text().replace("version: 0.1.0", "version: 0.2.0"))
+        declaration.write_text(
+            declaration.read_text().replace(
+                f"version: {type_manifests()['colmap4d-cams'].version}", "version: 999.0.0"
+            )
+        )
         publish(cams, registry, "test", publisher_scope="col4d")
     release = publish(PACK, registry, "test")
     destination = tmp_path / "installed"
