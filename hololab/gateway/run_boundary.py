@@ -10,6 +10,18 @@ from hololab.logging import get_logger
 log = get_logger("gateway.run_boundary")
 
 
+def submission_kind(parts):
+    if parts[1:3] != ["api", "workflows"]:
+        return None
+    if len(parts) == 5 and parts[4] == "prepare":
+        return "prepare"
+    if len(parts) == 6 and parts[4] == "dispatch":
+        return "dispatch"
+    if len(parts) == 9 and parts[4] == "cases" and parts[6] == "nodes" and parts[8] == "run":
+        return "case_node"
+    return None
+
+
 class RunBoundary:
     def __init__(self, app, gateway):
         self.app = app
@@ -22,10 +34,8 @@ class RunBoundary:
         entered = time.perf_counter()
         received_ts = time.time()
         parts = scope["path"].split("/")
-        if parts[1:3] != ["api", "workflows"] or not (
-            (len(parts) == 5 and parts[4] == "prepare")
-            or (len(parts) == 6 and parts[4] == "dispatch")
-        ):
+        kind = submission_kind(parts)
+        if kind is None:
             await self.app(scope, receive, send)
             return
         request = Request(scope)
@@ -33,7 +43,7 @@ class RunBoundary:
         if timing_id is None:
             await self.app(scope, receive, send)
             return
-        request_id = request.headers.get("x-request-id")
+        request_id = request.headers.get("x-hololab-case-batch" if kind == "case_node" else "x-request-id")
 
         async def timed_send(message):
             if message["type"] != "http.response.start":
@@ -48,7 +58,7 @@ class RunBoundary:
                 "run ASGI response",
                 timing_id=timing_id,
                 request_id=request_id if valid_uuid(request_id) else None,
-                kind=parts[4],
+                kind=kind,
                 status=message["status"],
                 received_ts=received_ts,
                 response_ts=response_ts,

@@ -468,10 +468,46 @@ const preparationEvidence = new WeakMap<Preparation, {id: string; timings: Recor
 
 function gatewayResponseTiming(response: Response): number | undefined {
   const duration = response.headers.get("Server-Timing")
-    ?.match(/(?:^|,)\s*gateway\s*;\s*dur=(\d+(?:\.\d+)?)(?=\s*(?:[,;]|$))/i)?.[1];
+    ?.match(/(?:^|,)\s*gateway(?:_total)?\s*;\s*dur=(\d+(?:\.\d+)?)(?=\s*(?:[,;]|$))/i)?.[1];
   if (duration === undefined) return;
   const value = Number(duration);
   return Number.isFinite(value) ? value : undefined;
+}
+
+// The Case API acknowledges admission with 202; the later job link comes by WS.
+export async function submitTimedCaseNode<T>(
+  url: string, body: { batch_id: string; case_revision: string | number },
+  operation: RunOperation | undefined,
+): Promise<T> {
+  const timingId = operation ? newId() : undefined;
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (timingId) {
+    url += `?hl_timing=${timingId}`;
+    headers["X-HoloLab-Timing-ID"] = timingId;
+    headers["X-HoloLab-Run-Timing"] = "1";
+    headers["X-HoloLab-Case-Batch"] = body.batch_id;
+    trackRunRequest(timingId, operation, body.batch_id);
+  }
+  const takeResource = operation ? watchRunResource(url) : undefined;
+  const started = performance.now();
+  let outcome = "unknown";
+  let gatewayMs: number | undefined;
+  try {
+    const response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
+    outcome = response.ok ? "accepted" : "error";
+    if (operation) gatewayMs = gatewayResponseTiming(response);
+    return await json<T>(response);
+  } finally {
+    if (operation) {
+      const finished = performance.now();
+      const resource = runResourceTiming(url, finished, takeResource?.());
+      reportRunTiming(operation, "attempt", {
+        request_id: body.batch_id, timing_id: timingId, outcome,
+        dispatch_request_ms: finished - started, gateway_ms: gatewayMs ?? resource?.gatewayMs,
+        ...resource?.network,
+      });
+    }
+  }
 }
 
 const watchedRunResources = new Map<string, PerformanceResourceTiming | undefined>();
@@ -532,7 +568,7 @@ function runResourceTiming(
       network.tls_ms = elapsed(entry.connectEnd, entry.secureConnectionStart);
     }
   }
-  return { network, gatewayMs: entry.serverTiming?.find(item => item.name === "gateway")?.duration };
+  return { network, gatewayMs: entry.serverTiming?.find(item => item.name === "gateway" || item.name === "gateway_total")?.duration };
 }
 
 function requestPreparation(workflowId: string, nodeId?: string, graph?: WorkflowGraph) {

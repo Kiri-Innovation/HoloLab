@@ -12,6 +12,7 @@ from contextvars import ContextVar
 
 from starlette.responses import JSONResponse, Response
 
+from hololab.gateway.run_boundary import submission_kind
 from hololab.gateway.run_timing import browser_timing_id, valid_uuid
 from hololab.logging import get_logger
 from hololab.persistence.diagnostics import current
@@ -32,11 +33,7 @@ def install_submission_guard(app):
         # idempotency keys (and requests without a key). Base selection happens
         # inside this lock, so competing first submissions cannot both see None.
         parts = request.url.path.split("/")
-        kind = (
-            "prepare" if len(parts) == 5 and parts[4] == "prepare"
-            else "dispatch" if len(parts) == 6 and parts[4] == "dispatch"
-            else None
-        )
+        kind = submission_kind(parts)
         timing_id = (
             browser_timing_id(app, request)
             if request.method == "POST" and parts[1:3] == ["api", "workflows"] and kind
@@ -52,7 +49,7 @@ def install_submission_guard(app):
             return await serialize(request, call_next, parts, metrics)
         finally:
             current.reset(token)
-            request_id = request.headers.get("X-Request-ID")
+            request_id = request.headers.get("X-HoloLab-Case-Batch" if kind == "case_node" else "X-Request-ID")
             log.info(
                 "run HTTP wait profile",
                 kind=kind, timing_id=timing_id,

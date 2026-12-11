@@ -64,6 +64,7 @@ METRICS |= {"prepare_fetch_ms", "prepare_gateway_ms"}
 ENUMS = {
     "event": {"summary", "attempt", "timeout", "visual", "running", "link"},
     "outcome": {"accepted", "error", "stale", "unknown"},
+    "run_path": {"case_node"},
     "prepare_source": {"cold", "warm", "inflight"},
     "visual_source": {"react_commit"},
     "ws_visibility": {"visible", "hidden", "unknown"},
@@ -396,8 +397,15 @@ async def verified_submissions(app, rows):
             FROM execution_submissions e JOIN jobs j
             ON j.job_id = CASE WHEN json_valid(json_extract(e.response_json, '$.body'))
                 THEN json_extract(json_extract(e.response_json, '$.body'), '$.job_id') END
-            WHERE e.request_id IN ({placeholders})""",
-            ids,
+            WHERE e.request_id IN ({placeholders})
+            UNION
+            SELECT a.batch_id, j.workflow_id, j.graph_node_id, j.job_id, j.node_id,
+                   j.state, j.started_ts, j.updated_ts
+            FROM case_attempts a JOIN jobs j ON j.snapshot_id=a.snapshot_id
+              AND j.workflow_id=a.workflow_id AND j.graph_node_id=a.target_node_id
+              AND j.parent_job_id IS NULL
+            WHERE a.batch_id IN ({placeholders})""",
+            (*ids, *ids),
         ) as cursor,
     ):
         matches = await cursor.fetchall()
@@ -419,6 +427,35 @@ def browser_timing_id(app, request):
         return None
     value = request.headers.get("x-hololab-timing-id")
     return value if valid_uuid(value) and same_origin(request) else None
+
+
+def case_timing_request(app, request, batch_id):
+    timing_id = browser_timing_id(app, request)
+    if (
+        timing_id and request.headers.get("x-hololab-run-timing") == "1"
+        and request.query_params.get("hl_timing") == timing_id
+        and request.headers.get("x-hololab-case-batch") == batch_id
+        and valid_uuid(batch_id)
+    ):
+        return timing_id, batch_id, time.monotonic()
+    return None
+
+
+def remember_case_timing(app, attempt_id, timing):
+    pending = getattr(app.state, "case_run_timings", None)
+    if pending is None:
+        pending = app.state.case_run_timings = {}
+    if len(pending) >= 128:
+        pending.pop(next(iter(pending)))
+    pending[attempt_id] = timing
+
+
+def take_case_timing(app, attempt_id):
+    pending = getattr(app.state, "case_run_timings", None)
+    timing = pending.pop(attempt_id, None) if pending else None
+    if timing and time.monotonic() - timing[2] < 600:
+        return timing
+    return None
 
 
 def queue_job_link(app, request, job_id):
