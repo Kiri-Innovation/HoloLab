@@ -3623,7 +3623,8 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       focusRequest={runFocusRequest}
       workflowId={workflowId}
       onOpenSnapshot={(sid) => void onOpenSnapshot(sid)}
-      currentSnapshotId={viewingSnapshot?.snapshot_id ?? latestSnapshotId}
+      currentSnapshotId={viewingSnapshot?.snapshot_id ??
+        (cases.caseScoped ? cases.snapshot?.snapshot_id ?? null : latestSnapshotId)}
       draftDiff={draftDiff}
       refreshSignal={runsPanelRefreshToken}
       caseRuns={cases.data.attempts}
