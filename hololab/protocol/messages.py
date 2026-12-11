@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
+from hololab.array_operation import LogicalArrayPlan
 from hololab.package_identity import validate_identity
 from hololab.type_pack import ArrayOutputBinding
 
@@ -336,6 +337,7 @@ class JobAssign(BaseModel):
 
     code_identity: dict[str, Any] | None = None
     intrinsic: dict[str, Any] | None = None
+    logical_array: LogicalArrayPlan | None = None
     job_id: str
     workflow_id: str
     algorithm_name: str

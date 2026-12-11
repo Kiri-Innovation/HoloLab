@@ -1447,6 +1447,15 @@ async def _dispatch_job(
     if gnode.kind == "intrinsic" and gnode.operation not in session.intrinsics:
         raise WorkflowRunError("compute node must be upgraded to support array-assemble")
 
+    logical_array = getattr(gnode, "logical_array", None)
+    if logical_array:
+        from hololab.gateway.logical_arrays import verify_execution_offer
+
+        try:
+            logical_array = verify_execution_offer(logical_array, session)
+        except ValueError as exc:
+            raise WorkflowRunError(str(exc)) from exc
+
     wire_name, wire_version = (
         (gnode.algorithm_name, gnode.algorithm_version)
         if gnode.kind == "intrinsic"
@@ -1476,6 +1485,7 @@ async def _dispatch_job(
 
     assign_msg = JobAssign(
         code_identity=gnode.code_identity,
+        logical_array=logical_array,
         job_id=assigned.job_id,
         workflow_id=assigned.workflow_id,
         algorithm_name=wire_name,

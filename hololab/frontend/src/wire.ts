@@ -354,6 +354,12 @@ export interface PackLocation {
 }
 
 export interface CatalogPack {
+  array_operation?: {kind: 'index' | 'slice' | 'length'; input: string; output: string};
+  array_outputs_by_node?: Record<string, Record<string, {
+    type_ref: string;
+    type_identities: Record<string, {code_sha256: string; manifest_sha256: string; codec_sha256: string}>;
+    access: {axis: string; element: string; element_storage: 'dir' | 'file'; sliceable: boolean};
+  }>>;
   type_generation?: string;
   locations_by_node?: Record<string, PackLocation[]>;
   requires?: Record<string, unknown> | null;

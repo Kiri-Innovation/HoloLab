@@ -65,6 +65,9 @@ produce the same absolute window from a subset. The existing extraction
 version derives its origin from its input camera set. The existing
 joint-reconstruction pack also requires the full rig for its fixed preset.
 
-The codec, worker, and catalog evidence are implemented independently of
-the graph integration. The graph binding, builtin dispatch, concrete rig
-codec, and release verification are still required for canvas support.
+The bundled `get-index`, `slice`, and `array-length` 0.2.0 declarations opt
+in to logical dispatch. The 0.1.0 implementations remain available for
+existing graphs. The `rig_capture` codec rejects empty subsets because
+the capture format and its current consumers require a camera. A slice
+keeps the original session's metadata and records the selection in
+`rig_map.json`.

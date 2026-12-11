@@ -821,6 +821,8 @@ class NodeRegistry:
                             tag: capability.model_dump(mode="json")
                             for tag, capability in manifest.type_capabilities.items()
                         }
+                        if pk.origin == "bundled" and manifest.array_operation is not None:
+                            entry["array_operation"] = manifest.array_operation.model_dump(mode="json")
                         entry["arrayable"] = manifest.arrayable
                         entry["parallelism"] = manifest.parallelism
                         entry["node_viewers"] = [

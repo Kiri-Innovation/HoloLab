@@ -22,6 +22,7 @@ from pydantic import (
     model_validator,
 )
 
+from hololab.array_operation import ArrayOperation
 from hololab.manifest.array_views import TypeCapability, reject_port_capabilities
 from hololab.manifest.int64 import parse_int64
 from hololab.manifest.requirements import Requirements
@@ -754,6 +755,22 @@ class Manifest(BaseModel):
     batch_size: int | None = Field(default=None, ge=1)
 
     type_capabilities: dict[str, TypeCapability] = Field(default_factory=dict)
+    array_operation: ArrayOperation | None = None
+
+    @model_validator(mode="after")
+    def _check_array_operation(self):
+        from hololab.bundled import is_builtin
+
+        operation = self.array_operation
+        if operation is not None and (
+            not is_builtin(self.name)
+            or set(self.inputs) != {operation.input}
+            or set(self.outputs) != {operation.output}
+            or not self.inputs[operation.input].arrayed
+            or self.arrayable
+        ):
+            raise ValueError("logical array operations require a bundled unary array package")
+        return self
 
     @model_validator(mode="before")
     @classmethod

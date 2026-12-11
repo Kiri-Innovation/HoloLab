@@ -1015,7 +1015,7 @@ class NodeRuntime:
                 break
 
         reg = Register(
-            intrinsics=["array-assemble", "constant-v1", "literal-v3"],
+            intrinsics=["array-assemble", "constant-v1", "literal-v3", "logical-array-v1"],
             library_wakeup=True,
             content_identity=True,
             case_data_identity=True,
@@ -2411,6 +2411,11 @@ class NodeRuntime:
 
         if assign.intrinsic is not None:
             await self._run_array_assemble(assign, cancel_event)
+            return
+        if assign.logical_array is not None:
+            from hololab.node.logical_array import execute
+
+            await execute(self, assign, cancel_event)
             return
 
         pack_started = time.monotonic()

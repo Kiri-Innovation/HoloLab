@@ -1,4 +1,5 @@
 import { hasArrayViewConnection } from './arrayViewConnections';
+import { acceptsLogicalArray } from './logicalArrayConnections';
 import type { Connection } from '@xyflow/react';
 import { portsCompatible, effectivePortArrayed, effectivePortDimLabels, tagsCompatible } from '../tags';
 import { effectiveOutputType, formatTypeLabelLong, type EdgeTypeCtx } from './edgeLabels';
@@ -66,7 +67,8 @@ export function validateConnection(conn: Connection, ctx: EdgeTypeCtx,
   const directlyCompatible = matching.length > 0;
   // Only the connected branch is adapted; the source remains scalar.
   // Do not insert nodes or promise runtime readiness from the browser.
-  const ok = directlyCompatible || (!mappedUnion && hasArrayViewConnection(source, targets, ctx.catalogByKey, tgt.assigned_node_id));
+  const ok = directlyCompatible || acceptsLogicalArray(src, conn.sourceHandle, tgt, conn.targetHandle, ctx)
+    || (!mappedUnion && hasArrayViewConnection(source, targets, ctx.catalogByKey, tgt.assigned_node_id));
   const tagMatch = targets.some(target => tagsCompatible(source.tags, target.tags));
   const cardinalityMatch = targets.some(target => source.arrayed === target.arrayed);
   const depthMatch = targets.some(target => portsCompatible(source.tags, source.arrayed, target.tags, target.arrayed,
