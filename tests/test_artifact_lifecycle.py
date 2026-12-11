@@ -580,6 +580,12 @@ def test_legacy_reuse_slot_resolves_aggregate_parent(storage):
 
     new = s.run(seed)
     assert s.run(lambda: s.app.state.snapshot_jobs.get_job_at(new, "A")) == "parent"
+
+    async def read_in_decision_snapshot():
+        async with s.app.state.db.read() as conn:
+            return await s.app.state.snapshot_jobs.get_job_at(new, "A", conn=conn)
+
+    assert s.run(read_in_decision_snapshot) == "parent"
     listed = s.client.get("/api/artifacts", params={"snapshot_id": new}).json()
     assert listed["total_rows"] == 1 and listed["rows"][0]["handle_id"] == "images"
 
