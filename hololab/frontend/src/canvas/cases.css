@@ -83,12 +83,24 @@
   overflow: auto;
 }
 .hl-case-cell-viewer[data-viewer="text"] { height: auto; max-height: 9rem; }
-.hl-case-preview-badges { display: flex; gap: var(--space-1); flex-wrap: wrap; }
+.hl-case-preview-badges {
+  position: absolute;
+  top: calc(100% + 1px + var(--space-1));
+  left: -1px;
+  display: flex;
+  gap: var(--space-1);
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+}
 .hl-case-preview-badges span {
-  padding: 0 var(--space-1);
-  border: 1px solid var(--border);
+  padding: 2px var(--space-1);
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
-  font-size: 0.75rem;
+  background: var(--surface-raised);
+  color: var(--text-body);
+  font-size: var(--fs-xs);
+  line-height: 1.2;
 }
 .hl-case-lineage { position: relative; }
 .hl-case-lineage ul {

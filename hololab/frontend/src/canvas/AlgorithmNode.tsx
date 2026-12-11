@@ -552,6 +552,12 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
     ? computeNodesById?.[firstArtifactTarget.node_id] ?? assignedComputeNode
     : null;
   const certification = packCertification(pack);
+  const previewBadges = !readOnly && (casePreviewNodes?.input === id || casePreviewNodes?.output === id) && (
+    <div className="hl-case-preview-badges">
+      {casePreviewNodes.input === id && <span>输入预览</span>}
+      {casePreviewNodes.output === id && <span>输出预览</span>}
+    </div>
+  );
 
   const card = (
     <div
@@ -592,11 +598,6 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
           <NodeRunControl id={id} pending={runClickPending} state={runState} jobId={runtime?.job_id}
             stale={staleness?.kind === "self_dirty"} blockedReason={runBlockReason} onRun={handleRunClick} />
         </>}>
-        {!readOnly && (casePreviewNodes?.input === id || casePreviewNodes?.output === id) &&
-          <div className="hl-case-preview-badges">
-            {casePreviewNodes.input === id && <span>输入预览</span>}
-            {casePreviewNodes.output === id && <span>输出预览</span>}
-          </div>}
         {runErrorMsg && !runBlockReason && (
           <div
             style={{
@@ -841,6 +842,7 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
           </details>
         </> : <NodePreviews data={data as AlgorithmNodeData} selection={previewSelection} fullscreen={fullscreen} onRun={runBlockReason ? undefined : () => dispatchRunNode(id)} />}
       </PreviewLoadPriorityContext.Provider>
+      {!arrayedOn && previewBadges}
     </div>
   );
 
@@ -897,6 +899,7 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
         arrayed
       </div>
       {card}
+      {previewBadges}
     </div>
   );
 }

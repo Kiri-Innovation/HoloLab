@@ -144,8 +144,37 @@ try {
   await page.goto(`${base}/w/${workflow.id}`);
   // Mark via the real node menus, then verify the authoritative graph and reload.
   const graphNode = id => page.locator(`[data-graph-node-id="${id}"]`).first();
-  await graphNode("read").click({ button: "right" });
+  const inputNode = graphNode("read");
+  const assertBadgePlacement = async (node, count) => {
+    const badges = node.locator(".hl-case-preview-badges");
+    await expect(badges.locator("span")).toHaveCount(count);
+    const placement = await badges.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      const card = el.parentElement.getBoundingClientRect();
+      const labels = [...el.children].map(child => child.getBoundingClientRect());
+      return {
+        leftAligned: Math.abs(r.left - card.left) < 1,
+        below: r.top > card.bottom,
+        sameRow: labels.every(rect => Math.abs(rect.top - labels[0].top) < 1),
+        transparentToPointer: getComputedStyle(el).pointerEvents === "none",
+      };
+    });
+    expect(placement).toEqual({ leftAligned: true, below: true, sameRow: true, transparentToPointer: true });
+  };
+  const height = await inputNode.evaluate(el => el.offsetHeight);
+  await inputNode.click({ button: "right" });
   await page.getByRole("menuitemcheckbox", { name: "标记为输入预览" }).click();
+  await assertBadgePlacement(inputNode, 1);
+  expect(await inputNode.evaluate(el => el.offsetHeight)).toBe(height);
+  await inputNode.click({ button: "right" });
+  await page.getByRole("menuitemcheckbox", { name: "标记为输出预览" }).click();
+  await assertBadgePlacement(inputNode, 2);
+  expect(await inputNode.evaluate(el => el.offsetHeight)).toBe(height);
+  await inputNode.click();
+  await expect(inputNode.locator("xpath=ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' react-flow__node ')][1]")).toHaveClass(/selected/);
+  await page.locator(".react-flow__controls-zoomin").click();
+  await assertBadgePlacement(inputNode, 2);
+  await page.locator(".react-flow__controls-zoomout").click();
   await graphNode("right").click({ button: "right" });
   await page.getByRole("menuitemcheckbox", { name: "标记为输出预览" }).click();
   await expect.poll(async () => (await api(root)).graph.case_preview_nodes).toEqual({ input: "read", output: "right" });
