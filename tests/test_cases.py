@@ -152,3 +152,64 @@ def test_case_manual_restart_only_checks_target(tmp_path, monkeypatch):
             "alpha": "partial",
             "beta": "interrupted",
         }
+
+
+def test_case_admission_reuses_matching_frozen_recipe_and_scopes_strict_checks(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from hololab.gateway import cases, device_bindings
+    from hololab.gateway.cases import case_recipe_key
+
+    graph = WorkflowGraph(nodes=[
+        {"id": nid, "algorithm_name": f"demo/{nid}", "algorithm_version": "0.1.0"}
+        for nid in ("target", "retired")
+    ])
+    calls = []
+    wanted_sha = "a" * 64
+
+    async def route(app, graph, *, required=None, **kwargs):
+        calls.append(("route", required))
+        if required is None:
+            raise ValueError("retired package missing")
+        graph.nodes[0].assigned_node_id = "node"
+        return {"revision": 0}
+
+    async def capture(app, graph, *, required=None):
+        calls.append(("identity", required))
+        for node in graph.nodes:
+            if node.id in (required or ()):
+                node.code_identity = {"sha256": wanted_sha}
+
+    monkeypatch.setattr(device_bindings, "resolve_devices", route)
+    monkeypatch.setattr(cases, "capture_code_identities", capture)
+
+    async def exercise():
+        db = await open_database(tmp_path / "scoped.sqlite")
+        try:
+            app = SimpleNamespace(state=SimpleNamespace(db=db, registry=SimpleNamespace(catalog_json=lambda: [])))
+            draft = await WorkflowStore(db).save_draft(workflow_id=None, name="Scoped", graph=graph)
+            old = graph.model_copy(deep=True)
+            old.nodes[0].assigned_node_id = "node"
+            old.nodes[0].code_identity = {"sha256": wanted_sha}
+            old.nodes[1].code_identity = {"sha256": "b" * 64}
+            assert case_recipe_key(old) == case_recipe_key(graph)
+            await db.write(lambda conn: conn.execute(
+                "INSERT INTO case_versions (version_id,workflow_id,definition_json,created_ts) VALUES (?,?,?,?)",
+                ("old", draft.workflow_id, old.model_dump_json(), 1),
+            ))
+            result = await cases.frozen_definition(app, draft.workflow_id, draft, None, target="target")
+            assert result.version_id == "old" and result.stored
+            assert result.graph.nodes[1].code_identity == old.nodes[1].code_identity
+            assert calls == [("route", {"target"}), ("identity", {"target"})]
+            calls.clear()
+            try:
+                await cases.frozen_definition(app, draft.workflow_id, draft, None)
+            except ValueError as error:
+                assert str(error) == "retired package missing"
+            else:
+                raise AssertionError("whole-graph admission must still reject the missing Pack")
+            assert calls == [("route", None)]
+        finally:
+            await db.close()
+
+    asyncio.run(exercise())
