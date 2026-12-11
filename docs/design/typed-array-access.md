@@ -3,8 +3,8 @@
 A scalar artifact can expose a logical outer axis through its locked Type Pack.
 Its ordinary port type, stored representation and existing scalar consumers
 stay valid. Physical `arrayed<T>` artifacts still enumerate positional
-directory entries. Array View v1 still converts through its two explicit
-providers. Logical access has no conversion provider.
+directory entries. Workflows that need to materialize or reassemble a
+physical array can connect explicit conversion nodes.
 
 ## Codec contract
 

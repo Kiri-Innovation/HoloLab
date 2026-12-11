@@ -8,6 +8,7 @@ from hololab.gateway.workflows import (
     packs_by_key_from_catalog,
     port_view,
     resolved_port_types,
+    validate_snapshot,
 )
 
 
@@ -77,3 +78,49 @@ def test_logical_array_rejects_missing_peer_lock():
     graph.nodes[-1].assigned_node_id = "other"
     with pytest.raises(ValueError, match="matching source Type Pack"):
         compile_logical_arrays(graph, catalog)
+
+
+def test_explicit_converter_does_not_make_unlocked_scalar_an_array():
+    graph, catalog = graph_fixture()
+    recording = catalog[0]["outputs"]["out"]
+    del catalog[0]["array_outputs_by_node"]
+    converter = {
+        "name": "test/materialize",
+        "version": "1.0.0",
+        "inputs": {"model": recording},
+        "outputs": {"frames": {**recording, "arrayed": True, "dim_labels": ["frame"]}},
+    }
+    catalog.append(converter)
+    packs = packs_by_key_from_catalog(catalog)
+
+    def validate(graph):
+        return validate_snapshot(
+            compile_logical_arrays(graph, catalog),
+            packs_by_key=packs,
+            online_node_ids={"cpu"},
+            packs_offered_by_node={"cpu": set(packs)},
+        )
+
+    assert any("cardinality mismatch" in issue.message for issue in validate(graph))
+    graph.nodes.append(
+        GraphNode(
+            id="convert",
+            algorithm_name=converter["name"],
+            algorithm_version=converter["version"],
+            assigned_node_id="cpu",
+        )
+    )
+    graph.edges[0].source = "convert"
+    graph.edges[0].sourceHandle = "frames"
+    graph.edges.append(
+        GraphEdge(
+            id="materialize",
+            source="source",
+            sourceHandle="out",
+            target="convert",
+            targetHandle="model",
+        )
+    )
+    assert not validate(graph)
+    result = compile_logical_arrays(graph, catalog)
+    assert result == graph

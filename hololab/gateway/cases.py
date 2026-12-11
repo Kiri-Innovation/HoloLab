@@ -538,8 +538,7 @@ async def frozen_definition(app, workflow_id, draft, version_id):
         if snapshot is None or snapshot.workflow_id != workflow_id or snapshot.case_id is not None:
             raise HTTPException(404, "Version not found")
         definition = draft_graph(snapshot.graph)
-        # Resume from the pre-normalization parameters and compiled view
-        # graph when available. Keep the assignments used by the version.
+        # Restore requested parameters and keep the assignments used by the version.
         execution = snapshot.graph.execution or {}
         requested = execution.get("requested_nodes", {})
         for node in definition.nodes:

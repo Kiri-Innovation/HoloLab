@@ -1965,8 +1965,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         position: n.position, params: omitEmptyOptionalPaths(d.pack.params, d.params ?? {}), port_values: (d as AlgorithmNodeData).port_values ?? {}, arrayed_toggle: d.arrayed_toggle,
         assigned_node_id: d.assigned_node_id }] : [];
     }),
-    // Conversion providers need not be visible nodes on this canvas. Keep the
-    // full inventory, with on-canvas declarations taking precedence as before.
+    // Prefer on-canvas declarations for nodes with a frozen interface.
     catalogByKey: new Map([...catalogByKey, ...nodes.flatMap(n => {
       const d = algorithmDataForNode(n);
       return d ? [[`${d.pack.name}@${d.pack.version}`, d.pack] as const] : [];
@@ -2325,7 +2324,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         edges: graphEdges,
         catalogByKey,
       });
-      // Preparation owns array-view provenance; use its per-edge verdict.
+      // Show the edge issue reported by execution analysis.
       const invalidReason = edgeIssues.find(issue => issue.kind === 'invalid_edge' && issue.edge_id === e.id)?.message;
       const label = formatTypeLabel(t);
       const labelLong = formatTypeLabelLong(t);
