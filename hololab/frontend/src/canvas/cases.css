@@ -26,7 +26,6 @@
   align-items: center;
   gap: 8px;
 }
-.hl-case-selector [role="status"],
 .hl-case-selector [role="alert"] {
   flex-basis: 100%;
   overflow-wrap: anywhere;
