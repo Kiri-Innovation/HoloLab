@@ -1020,6 +1020,19 @@ CREATE TABLE case_inherited_nodes (
 )
 
 
+MIGRATIONS.append(
+    (
+        37,
+        """
+CREATE TABLE workflow_default_case_names (
+ workflow_id TEXT PRIMARY KEY REFERENCES workflows(workflow_id) ON DELETE CASCADE,
+ name TEXT NOT NULL
+);
+""",
+    )
+)
+
+
 async def current_schema_version(conn: aiosqlite.Connection) -> int:
     """Return the DB's applied schema version, or 0 for a fresh database."""
 

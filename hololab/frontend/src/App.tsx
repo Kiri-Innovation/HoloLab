@@ -3396,7 +3396,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
 
   const canvasContentSlot = (
     <>
-      {workflowId && !viewingSnapshot && <CaseSelector cases={cases} beforeRun={async () => { await autosave.save(); }}
+      {workflowId && !viewingSnapshot && <CaseSelector key={workflowId} cases={cases} beforeRun={async () => { await autosave.save(); }}
         onOpen={sid => void onOpenSnapshot(sid)} />}
       {workflowId && !viewingSnapshot && cases.matrixOpen && <CasesMatrix cases={cases}
         beforeRun={async () => { await autosave.save(); }} onOpen={sid => void onOpenSnapshot(sid)} />}

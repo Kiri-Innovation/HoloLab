@@ -63,8 +63,14 @@ const errors = [];
 page.on("pageerror", error => errors.push(error.message));
 try {
   await page.goto(`${base}/w/${flow.workflow_id}`);
-  const selector = page.getByRole("combobox", { name: "当前 Case" });
-  await expect(selector).toHaveValue("default");
+  const selector = page.getByRole("button", { name: "当前 Case" });
+  const dropdown = page.getByRole("dialog", { name: "Cases", exact: true });
+  const choose = async name => {
+    await selector.click();
+    await dropdown.getByRole("button", { name, exact: true }).click();
+  };
+  const expectCurrent = name => expect(selector).toHaveText(name + "▾");
+  await expectCurrent("Default");
   await page.getByRole("tab", { name: "Workflow", exact: true }).click();
   const variables = page.locator("details.hl-workflow-variables");
   const variableSummary = variables.getByText("工作流变量（2）", { exact: true });
@@ -73,21 +79,72 @@ try {
   await expect(variables).toHaveJSProperty("open", false);
   await expect.poll(() => page.evaluate(() => localStorage.getItem("hololab.canvas.workflowVariablesOpen"))).toBe("false");
   await page.reload();
-  await expect(selector).toHaveValue("default");
+  await expectCurrent("Default");
   const workflowTab = page.getByRole("tab", { name: "Workflow", exact: true });
   if (await workflowTab.getAttribute("aria-selected") !== "true") await workflowTab.click();
   await expect(variables).toHaveJSProperty("open", false);
   await variableSummary.click();
   await expect(page.getByRole("combobox", { name: "calibration 当前值", exact: true })).toHaveValue(firstPath);
-  await page.getByRole("button", { name: "新建 Case", exact: true }).click();
-  await page.getByLabel("Case 名称").fill("Second calibration");
-  await page.getByRole("button", { name: "创建", exact: true }).click();
-  await expect(selector).not.toHaveValue("default");
-  const second = await selector.inputValue();
+  await selector.press("ArrowDown");
+  await expect(dropdown.getByRole("button", { name: "Default", exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dropdown).toBeHidden();
+  await expect(selector).toBeFocused();
+  await selector.click();
+  await page.getByRole("tab", { name: "Workflow", exact: true }).click();
+  await expect(dropdown).toBeHidden();
+  if (!(await variables.isVisible())) await page.getByRole("tab", { name: "Workflow", exact: true }).click();
+  await selector.click();
+  await dropdown.getByRole("button", { name: "新建 Case", exact: true }).click();
+  await dropdown.getByLabel("Case 名称").fill("Second calibration");
+  await dropdown.getByRole("button", { name: "创建", exact: true }).click();
+  await expectCurrent("Second calibration");
+  const second = (await api(cases)).cases.find(row => row.name === "Second calibration").case_id;
+  await choose("Default");
+  await selector.press("ArrowDown");
+  await page.keyboard.press("End");
+  await expect(dropdown.getByRole("button", { name: "Second calibration", exact: true })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expectCurrent("Second calibration");
+  await selector.click();
+  await dropdown.getByRole("button", { name: "编辑 Case Default", exact: true }).click();
+  await expectCurrent("Second calibration");
+  const caseName = dropdown.getByLabel("Case 名称");
+  await caseName.fill(" ");
+  await dropdown.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(dropdown.getByRole("alert")).toHaveText("请输入 Case 名称");
+  await caseName.fill("second calibration");
+  await dropdown.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(dropdown.getByRole("alert")).toContainText("Case name already exists");
+  await dropdown.getByRole("button", { name: "取消", exact: true }).click();
+  await expect(caseName).toHaveCount(0);
+  await dropdown.getByRole("button", { name: "编辑 Case Default", exact: true }).click();
+  const beforeRename = (await api(cases)).cases[0];
+  await caseName.fill("Main calibration");
+  await dropdown.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(dropdown.getByRole("button", { name: "Main calibration", exact: true })).toBeVisible();
+  await expectCurrent("Second calibration");
+  expect((await api(cases)).cases[0]).toEqual({ ...beforeRename, name: "Main calibration" });
+  await dropdown.getByRole("button", { name: "编辑 Case Main calibration", exact: true }).click();
+  await caseName.fill("Default");
+  await dropdown.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(dropdown.getByRole("button", { name: "Default", exact: true })).toBeVisible();
+  await dropdown.getByRole("button", { name: "编辑 Case Second calibration", exact: true }).click();
+  const namedBefore = (await api(cases)).cases[1];
+  await caseName.fill("Renamed calibration");
+  await dropdown.getByRole("button", { name: "保存", exact: true }).click();
+  await expectCurrent("Renamed calibration");
+  expect((await api(cases)).cases[1]).toEqual({ ...namedBefore, name: "Renamed calibration" });
+  await dropdown.getByRole("button", { name: "编辑 Case Renamed calibration", exact: true }).click();
+  await caseName.fill("Second calibration");
+  await dropdown.getByRole("button", { name: "保存", exact: true }).click();
+  await expectCurrent("Second calibration");
+  await page.keyboard.press("Escape");
+  await expect(dropdown).toBeHidden();
   await variableSummary.click();
-  await selector.selectOption("default");
+  await choose("Default");
   await expect(variables).toHaveJSProperty("open", false);
-  await selector.selectOption(second);
+  await choose("Second calibration");
   await expect(variables).toHaveJSProperty("open", false);
   await variableSummary.click();
 
@@ -97,9 +154,9 @@ try {
   const originalCanvasNode = await page.locator('.react-flow__node[data-id="read"]').elementHandle();
   await page.getByRole("combobox", { name: "calibration 当前值", exact: true }).fill(secondPath);
   for (let repeat = 0; repeat < 3; repeat++) {
-    await selector.selectOption("default");
+    await choose("Default");
     await expect(passes).toHaveValue("2");
-    await selector.selectOption(second);
+    await choose("Second calibration");
     await expect(passes).toHaveValue("9");
     expect(await passes.evaluate((current, original) => current === original, originalVariableInput)).toBe(true);
     expect(await page.locator('.react-flow__node[data-id="read"]').evaluate((current, original) => current === original, originalCanvasNode)).toBe(true);
@@ -152,7 +209,7 @@ try {
   expect(await api(`${cases}/batches`, "POST", {
     batch_id: sent.batch_id, version_id: ordinary.snapshot_id, case_ids: [second, "default"],
   }, 202)).toEqual(sent);
-  await selector.selectOption("default");
+  await choose("Default");
   await expect(passes).toHaveValue("2");
   const batch = id => api(`${cases}/batches/${id}`);
   await expect.poll(async () => (await batch(sent.batch_id)).attempts.map(a => a.state), { timeout: 30000 }).toEqual(["done", "done"]);
@@ -191,7 +248,7 @@ try {
   expect(await (await fetch(base + artifact.proxy_url)).text()).toBe("second changed:10");
   const historicalArtifact = await api(`/api/handles/${source.output_handles.result}`);
   expect(await (await fetch(base + historicalArtifact.proxy_url)).text()).toBe("second:9");
-  await selector.selectOption(second);
+  await choose("Second calibration");
   await expect(passes).toHaveValue("10");
   // The toolbar uses the selected Case with a separately frozen draft version.
   const draftBatchResponse = page.waitForResponse(response => response.url().endsWith("/cases/batches") && response.request().method() === "POST");
@@ -199,7 +256,7 @@ try {
   const draftBatch = await (await draftBatchResponse).json();
   const draftVersion = draftBatch.attempts[0].version_id;
   expect(draftVersion).not.toBe(ordinary.snapshot_id);
-  await selector.selectOption("default");
+  await choose("Default");
   await expect(passes).toHaveValue("2");
   await expect.poll(async () => (await batch(draftBatch.batch_id)).attempts[0].state, { timeout: 30000 }).toBe("done");
   expect((await api(cases)).versions.map(version => version.version_id)).toEqual([draftVersion, ordinary.snapshot_id]);
@@ -215,12 +272,24 @@ try {
   expect(rejected.snapshot_id).toBeNull();
   expect(rejected.error).toMatch(/code identity/);
   if (originalBytes) expect(await readFile(originalFile)).toEqual(originalBytes);
-  // Renaming a shared declaration preserves the Case override and old runs.
-  await page.getByRole("button", { name: "编辑变量 passes" }).click();
-  await page.getByRole("button", { name: "改名", exact: true }).click();
-  await page.getByLabel("passes 新名称").fill("calibration_passes");
-  await page.getByRole("button", { name: "保存名称", exact: true }).click();
-  await selector.selectOption(second);
+  // A shared declaration rename preserves the Case override and old runs.
+  const saved = await api(root);
+  const declarations = { ...graph.variables,
+    calibration_passes: { ...graph.variables.passes, case_value_key: "passes" } };
+  delete declarations.passes;
+  const changedGraph = {
+    ...graph, variables: declarations,
+    variable_values: { calibration: graph.variable_values.calibration, calibration_passes: 2 },
+    nodes: graph.nodes.map(node => node.id === "read"
+      ? { ...node, param_bindings: { ...node.param_bindings, passes: "calibration_passes" } }
+      : node),
+  };
+  await api("/api/workflows", "POST", {
+    workflow_id: flow.workflow_id, name: saved.name, base_updated_ts: saved.updated_ts, graph: changedGraph,
+  });
+  await page.reload();
+  if (await workflowTab.getAttribute("aria-selected") !== "true") await workflowTab.click();
+  await choose("Second calibration");
   await expect(page.getByLabel("calibration_passes 当前值", { exact: true })).toHaveValue("10");
   expect((await detail(named.snapshot_id)).graph.variable_values.passes).toBe(9);
   expect(errors).toEqual([]);

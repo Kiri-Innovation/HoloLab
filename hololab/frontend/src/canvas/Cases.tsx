@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CaseDropdown } from "./CaseDropdown";
 import { ApiError, getSnapshot, patchRun } from "../api";
 import { readExactJSON } from "../exactIntegers";
 import { newId } from "../newId";
@@ -143,15 +144,21 @@ export function useCases(wid: string | null, refreshSignal: number) {
     try { await task; } finally { saving.current.delete(cid); }
   };
   const create = async (name: string) => {
-    if (!wid) return;
+    if (!wid) return false;
     setError("");
-    try {
-      await save(selected);
-      const row = await caseApi<Case>(wid, "", "POST", { name, copy_from: selected });
-      await refresh();
-      if (currentWid.current === wid) select(row.case_id);
-      return true;
-    } catch (err) { setError(String(err)); return false; }
+    await save(selected);
+    const row = await caseApi<Case>(wid, "", "POST", { name, copy_from: selected });
+    await refresh();
+    if (currentWid.current === wid) select(row.case_id);
+    return true;
+  };
+  const rename = async (id: string, name: string) => {
+    if (!wid) return;
+    const row = await caseApi<Pick<Case, "case_id" | "name">>(wid, `/${encodeURIComponent(id)}/name`, "PATCH", { name });
+    ++refreshGeneration.current;
+    setScoped(previous => previous?.wid === wid ? {
+      wid, data: { ...previous.data, cases: previous.data.cases.map(item => item.case_id === id ? { ...item, name: row.name } : item) },
+    } : previous);
   };
   const reloadValues = async () => {
     if (!draft || !window.confirm("放弃当前 Case 中未保存的值？")) return;
@@ -198,7 +205,7 @@ export function useCases(wid: string | null, refreshSignal: number) {
     data, selected, select, caseScoped, latest, snapshot, canvasJobs, currentCase,
     values: draft?.values ?? currentCase?.values ?? EMPTY_VALUES,
     allVersions, setAllVersions, starVersion, reloadValues,
-    dirty: !!draft, edit, save, create, run, matrixOpen, setMatrixOpen, error, setError,
+    dirty: !!draft, edit, save, create, rename, run, matrixOpen, setMatrixOpen, error, setError,
   };
 }
 
@@ -211,28 +218,13 @@ const labels: Record<string, string> = {
 export function CaseSelector({ cases, beforeRun, onOpen }: {
   cases: CasesState; beforeRun: () => Promise<void>; onOpen: (snapshotId: string) => void;
 }) {
-  const [name, setName] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-  const rows = cases.data.cases;
   return <div className="hl-case-selector nodrag nopan">
-    <label><span>Case</span> <select aria-label="当前 Case" value={cases.selected}
-      onChange={event => cases.select(event.target.value)}>
-      {(rows.length ? rows : [{ case_id: DEFAULT_CASE, name: "Default" }]).map(row =>
-        <option key={row.case_id} value={row.case_id}>{row.name}</option>)}
-    </select></label>
-    <button type="button" onClick={() => setName(name === null ? "" : null)}>新建 Case</button>
+    <CaseDropdown rows={cases.data.cases} selected={cases.selected} onSelect={cases.select}
+      onRename={cases.rename} onCreate={async name => {
+        await beforeRun();
+        return cases.create(name);
+      }} />
     <button type="button" aria-expanded={cases.matrixOpen} onClick={() => cases.setMatrixOpen(!cases.matrixOpen)}>快照 × Cases</button>
-    {name !== null && <form onSubmit={async event => {
-      event.preventDefault();
-      setSubmitting(true);
-      try { await beforeRun(); if (await cases.create(name)) setName(null); }
-      catch (err) { cases.setError(String(err)); }
-      finally { setSubmitting(false); }
-    }}>
-      <input aria-label="Case 名称" value={name} required maxLength={100} autoFocus
-        onChange={event => setName(event.target.value)} />
-      <button type="submit" disabled={submitting}>创建</button>
-    </form>}
     {cases.latest && <span role="status">
       最近运行 · {attemptLabel(cases.latest)}
       {cases.latest.snapshot_id && <button type="button" onClick={() => onOpen(cases.latest!.snapshot_id!)}>

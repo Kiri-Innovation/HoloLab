@@ -127,8 +127,10 @@ try {
   graph.nodes[2].params.suffix = ":v2";
   await save();
   await page.goto(`${base}/w/${workflow.workflow_id}`);
-  const selector = page.getByRole("combobox", { name: "当前 Case" });
-  await expect(selector.getByRole("option", { name: "Beta" })).toBeAttached();
+  const selector = page.getByRole("button", { name: "当前 Case" });
+  await selector.click();
+  await expect(page.getByRole("dialog", { name: "Cases", exact: true }).getByRole("button", { name: "Beta", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
   const browserRun = () => page.waitForResponse(r => r.url().endsWith("/cases/batches") && r.request().method() === "POST");
   const toolbar = browserRun();
   await page.getByRole("button", { name: "运行流程", exact: true }).click();

@@ -27,8 +27,11 @@ DEFAULT_CASE = "default"
 MAX_CONCURRENT_ATTEMPTS = 2
 
 
-class NewCase(BaseModel):
+class CaseName(BaseModel):
     name: str = Field(min_length=1, max_length=100)
+
+
+class NewCase(CaseName):
     copy_from: str = DEFAULT_CASE
 
 
@@ -76,10 +79,13 @@ async def case_rows(conn, workflow_id, draft):
         "WHERE workflow_id=? ORDER BY created_ts,case_id",
         (workflow_id,),
     )
+    default_label = await fetch(
+        conn, "SELECT name FROM workflow_default_case_names WHERE workflow_id=?", (workflow_id,)
+    )
     return [
         {
             "case_id": DEFAULT_CASE,
-            "name": "Default",
+            "name": default_label[0][0] if default_label else "Default",
             "values": draft.graph.variable_values,
             "revision": digest(draft.graph.variable_values),
         },
@@ -90,18 +96,27 @@ async def case_rows(conn, workflow_id, draft):
     ]
 
 
+def checked_case_name(raw, case_id=None):
+    name = raw.strip()
+    if not name or (name.casefold() == "default" and case_id != DEFAULT_CASE):
+        raise HTTPException(422, "Use a non-empty, unique Case name")
+    return name
+
+
+def require_unique_name(rows, name, case_id=None):
+    if any(row["case_id"] != case_id and row["name"].casefold() == name.casefold() for row in rows):
+        raise HTTPException(409, "Case name already exists")
+
+
 @router.post("")
 async def create_case(workflow_id: str, body: NewCase, request: Request):
     app = request.app
     draft = await draft_for(app, workflow_id)
-    name = body.name.strip()
-    if not name or name.casefold() == "default":
-        raise HTTPException(422, "Use a non-empty, unique Case name")
+    name = checked_case_name(body.name)
 
     async def write(conn):
         rows = await case_rows(conn, workflow_id, draft)
-        if any(row["name"].casefold() == name.casefold() for row in rows):
-            raise HTTPException(409, "Case name already exists")
+        require_unique_name(rows, name)
         source = next((row for row in rows if row["case_id"] == body.copy_from), None)
         if source is None:
             raise HTTPException(404, "Source Case not found")
@@ -116,6 +131,33 @@ async def create_case(workflow_id: str, body: NewCase, request: Request):
             (cid, workflow_id, name, json.dumps(values), time.time()),
         )
         return {"case_id": cid, "name": name, "values": values, "revision": 0}
+
+    return await app.state.db.write(write)
+
+
+@router.patch("/{case_id}/name")
+async def rename_case(workflow_id: str, case_id: str, body: CaseName, request: Request):
+    app = request.app
+    draft = await draft_for(app, workflow_id)
+    name = checked_case_name(body.name, case_id)
+
+    async def write(conn):
+        rows = await case_rows(conn, workflow_id, draft)
+        if not any(row["case_id"] == case_id for row in rows):
+            raise HTTPException(404, "Case not found")
+        require_unique_name(rows, name, case_id)
+        if case_id == DEFAULT_CASE:
+            await conn.execute(
+                "INSERT INTO workflow_default_case_names(workflow_id,name) VALUES (?,?) "
+                "ON CONFLICT(workflow_id) DO UPDATE SET name=excluded.name",
+                (workflow_id, name),
+            )
+        else:
+            await conn.execute(
+                "UPDATE workflow_cases SET name=? WHERE workflow_id=? AND case_id=?",
+                (name, workflow_id, case_id),
+            )
+        return {"case_id": case_id, "name": name}
 
     return await app.state.db.write(write)
 
