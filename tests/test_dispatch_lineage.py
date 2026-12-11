@@ -193,6 +193,36 @@ def test_dispatch_continues_when_slot_empty(tmp_path: Path) -> None:
         assert body["job_id"]  # a fresh job id was minted
 
 
+
+@pytest.mark.parametrize(("target", "recorded", "expected_scope"), [
+    ("C", ["A", "B"], {"A", "B"}),
+    ("A", [], None),
+])
+def test_continue_limits_history_to_upstream_slots(tmp_path, monkeypatch, target, recorded, expected_scope):
+    from hololab.gateway import canvas_jobs
+
+    original = canvas_jobs.canvas_jobs
+    scopes = []
+
+    async def select(*args, **kwargs):
+        scopes.append(kwargs.get("required_slots"))
+        return await original(*args, **kwargs)
+
+    graph = _linear_graph()
+    graph.nodes.append(graph.nodes[0].model_copy(update={"id": "unrelated"}))
+    with TestClient(create_app(db_path=tmp_path / "scope.sqlite")) as client:
+        _fake_online_node(client)
+        wid = "upstream-scope"
+        base = _seed_snapshot_with_jobs(
+            client, workflow_id=wid, graph=graph, done_at=[*recorded, "unrelated"],
+        )
+        monkeypatch.setattr(canvas_jobs, "canvas_jobs", select)
+        response = client.post(f"/api/workflows/{wid}/dispatch/{target}", params={"base_snapshot_id": base})
+        assert response.status_code == 200, response.text
+        assert response.json()["operation"] == "continue"
+        assert scopes == ([expected_scope] if expected_scope else [])
+
+
 def _save_draft(client: TestClient, workflow_id: str, graph: WorkflowGraph) -> None:
     async def save() -> None:
         await client.app.state.workflows.save_draft(

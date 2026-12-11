@@ -2138,7 +2138,9 @@ class SnapshotJobsStore:
             [(snapshot_id, job_id, gnode) for job_id, gnode in rows],
         )
 
-    async def get_job_at(self, snapshot_id: str, graph_node_id: str) -> str | None:
+    async def get_job_at(
+        self, snapshot_id: str, graph_node_id: str, *, conn: aiosqlite.Connection | None = None,
+    ) -> str | None:
         """Return the ``job_id`` attributed to ``graph_node_id`` in this
         snapshot, or ``None`` if that slot is empty.
 
@@ -2167,6 +2169,8 @@ class SnapshotJobsStore:
              DB, only the bridge row was missing.
         """
 
+        if conn is not None:
+            return await self._job_at(conn, snapshot_id, graph_node_id)
         async with self._db.read() as conn:
             return await self._job_at(conn, snapshot_id, graph_node_id)
 

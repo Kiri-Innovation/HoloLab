@@ -1893,22 +1893,29 @@ async def _dispatch_graph_node(
             upstream |= parents
         upstream.discard(graph_node_id)
         finish_decision_step("upstream_topology")
-        selected = await canvas_jobs(app, workflow_id, prepared)
+        selected = (
+            await canvas_jobs(app, workflow_id, prepared, required_slots=upstream)
+            if upstream else []
+        )
         finish_decision_step("upstream_history")
-        for job in selected:
-            nid = job["graph_node_id"]
-            if (
-                nid in upstream
-                and not job.get("parent_job_id")
-                and await snapshot_jobs.get_job_at(base_snapshot_id, nid) != job["job_id"]
-            ):
-                can_continue = False
-                fork_reason = {
-                    "kind": "upstream_selected_from_other_run",
-                    "graph_node_id": nid,
-                    "job_id": job["job_id"],
-                }
-                break
+        upstream_jobs = [
+            job for job in selected
+            if job["graph_node_id"] in upstream and not job.get("parent_job_id")
+        ]
+        if upstream_jobs:
+            # One read snapshot for the decision. Keep the same attribution
+            # and reuse-origin rules as the frozen input resolver.
+            async with app.state.db.read() as conn:
+                for job in upstream_jobs:
+                    nid = job["graph_node_id"]
+                    if await snapshot_jobs.get_job_at(base_snapshot_id, nid, conn=conn) != job["job_id"]:
+                        can_continue = False
+                        fork_reason = {
+                            "kind": "upstream_selected_from_other_run",
+                            "graph_node_id": nid,
+                            "job_id": job["job_id"],
+                        }
+                        break
 
         finish_decision_step("upstream_membership")
 
@@ -2310,7 +2317,9 @@ async def _resolve_inputs_from_snapshot(
                     )
                     if not expected or installed != [expected]:
                         raise DispatchError("Adopted producer target installation changed")
-                    effective = await canvas_jobs(app, workflow_id, graph)
+                    effective = await canvas_jobs(
+                        app, workflow_id, graph, required_slots={source_gnode}
+                    )
                     if not any(
                         j["graph_node_id"] == source_gnode and j["job_id"] == upstream_job_id
                         for j in effective
