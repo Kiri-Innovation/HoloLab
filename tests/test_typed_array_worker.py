@@ -210,17 +210,16 @@ def test_catalog_array_evidence_is_per_installation(array_installation, tmp_path
     inventory = runtime._pack_inventory()[0]
     assert inventory.array_outputs["out"].type_ref == ref
     registry = NodeRegistry(None)
-    catalog = registry.catalog_json(
-        sessions=[
-            SimpleNamespace(node_id="locked", packs=[inventory], pack_dirs=[], envs={}),
-            SimpleNamespace(
-                node_id="legacy",
-                packs=[inventory.model_copy(update={"array_outputs": {}})],
-                pack_dirs=[],
-                envs={},
-            ),
-        ]
+    registry._sessions.update(
+        locked=SimpleNamespace(node_id="locked", packs=[inventory], pack_dirs=[], envs={}),
+        legacy=SimpleNamespace(
+            node_id="legacy",
+            packs=[inventory.model_copy(update={"array_outputs": {}})],
+            pack_dirs=[],
+            envs={},
+        ),
     )
+    catalog = registry.catalog_json()
     offers = catalog[0]["array_outputs_by_node"]
     assert set(offers) == {"locked"}
     assert offers["locked"]["out"]["type_identities"] == identities
