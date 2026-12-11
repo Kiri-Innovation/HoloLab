@@ -396,7 +396,7 @@ try {
   await earlier.scrollIntoViewIfNeeded();
   await expect(earlier.getByText("该快照没有此节点的已完成结果")).toBeVisible();
   await page.setViewportSize({ width: 390, height: 740 });
-  expect(await matrix.evaluate(el => el.getBoundingClientRect().width)).toBe(390);
+  await expect.poll(() => matrix.evaluate(el => el.getBoundingClientRect().width)).toBe(390);
   await matrix.getByRole("button", { name: "关闭" }).click();
   await expect(matrix).toBeHidden();
   expect(jsErrors).toEqual([]);
