@@ -370,6 +370,7 @@ class WorkflowGraph(ExtensionModel):
     variable_values: dict[str, Any] = Field(default_factory=dict)
     execution: dict[str, Any] | None = None
     pinned_params: dict[str, list[str]] = Field(default_factory=dict)
+    case_preview_nodes: dict[Literal["input", "output"], str] = Field(default_factory=dict)
     nodes: list[GraphNode] = Field(default_factory=list)
     edges: list[GraphEdge] = Field(default_factory=list)
     is_dag: bool | None = Field(default=None, exclude=True)
@@ -385,8 +386,8 @@ def preserve_graph_extensions(previous: BaseModel, incoming: BaseModel):
     """Keep omitted extensions, matching graph residents by stable ID.
 
     Known editable fields still use replacement semantics (including removals
-    from params/maps and deletion of nodes/edges). Device is the one known
-    field whose omission identifies an older client.
+    from params/maps and deletion of nodes/edges). Omitted device and Case
+    preview settings are preserved for older clients.
     """
     result = incoming.model_copy(deep=True)
     extras = copy.deepcopy(previous.model_extra or {})
@@ -395,8 +396,8 @@ def preserve_graph_extensions(previous: BaseModel, incoming: BaseModel):
         object.__setattr__(result, "__pydantic_extra__", extras)
     for name in type(incoming).model_fields:
         old, new = getattr(previous, name), getattr(result, name)
-        if name == "device" and name not in incoming.model_fields_set:
-            result.device = old
+        if name in ("device", "case_preview_nodes") and name not in incoming.model_fields_set:
+            setattr(result, name, old)
         elif isinstance(old, BaseModel) and isinstance(new, BaseModel):
             setattr(result, name, preserve_graph_extensions(old, new))
         elif name in ("nodes", "edges"):
@@ -2488,6 +2489,7 @@ def agent_graph_dict(
         "variables": {k: v.model_dump() for k, v in graph.variables.items()},
         "variable_values": graph.variable_values,
         "pinned_params": graph.pinned_params,
+        "case_preview_nodes": graph.case_preview_nodes,
         "nodes": ordered_nodes,
         "edges": edges_out,
         "is_dag": is_dag,

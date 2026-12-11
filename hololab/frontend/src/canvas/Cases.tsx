@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { CaseCellPreviews } from "./CaseCellPreviews";
 import { CaseDropdown } from "./CaseDropdown";
 import { ApiError, getSnapshot, patchRun } from "../api";
 import { readExactJSON } from "../exactIntegers";
 import { newId } from "../newId";
-import type { SnapshotDetail } from "../wire";
+import type { CasePreviewNodes, SnapshotDetail } from "../wire";
 import "./cases.css";
 
 export const DEFAULT_CASE = "default";
@@ -245,9 +247,29 @@ export function CaseSelector({ cases, beforeRun, onOpen }: {
   </div>;
 }
 
-export function CasesMatrix({ cases, onOpen, beforeRun }: {
+export function CasesMatrix({ cases, onOpen, beforeRun, workflowId, previewNodes }: {
   cases: CasesState; onOpen: (id: string) => void; beforeRun: () => Promise<void>;
+  workflowId: string; previewNodes: CasePreviewNodes;
 }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
+  const scrollRoot = useRef<HTMLDivElement>(null);
+  const [expanded, setExpanded] = useState<string | null>(null);
+  useEffect(() => {
+    const modal = dialog.current;
+    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    modal?.showModal();
+    return () => modal?.close();
+  }, []);
+  const close = () => {
+    dialog.current?.close();
+    opener.current?.focus();
+    cases.setMatrixOpen(false);
+  };
+  const openSnapshot = (id: string) => {
+    close();
+    onOpen(id);
+  };
   const [versionId, setVersionId] = useState<string>();
   const [checked, setChecked] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
@@ -260,10 +282,11 @@ export function CasesMatrix({ cases, onOpen, beforeRun }: {
     history.push(attempt);
     cells.set(key, history);
   }
-  return <section className="hl-cases-matrix nodrag nopan nowheel" aria-label="快照 × Cases">
+  return createPortal(<dialog ref={dialog} className="hl-cases-matrix nodrag nopan nowheel"
+    aria-label="快照 × Cases" onCancel={event => { event.preventDefault(); close(); }}>
     <header><strong>快照 × Cases</strong>
       <label><input type="checkbox" checked={cases.allVersions} onChange={e => cases.setAllVersions(e.target.checked)} />显示全部版本</label>
-      <button type="button" onClick={() => cases.setMatrixOpen(false)}>关闭</button>
+      <button type="button" autoFocus onClick={close}>关闭</button>
     </header>
     <form onSubmit={async event => {
       event.preventDefault();
@@ -280,10 +303,11 @@ export function CasesMatrix({ cases, onOpen, beforeRun }: {
       <button type="submit" value="incremental" disabled={busy || !version || !checked.length}>增量运行所选 Cases</button>
       <button type="submit" value="full" disabled={busy || !version || !checked.length}>全量运行所选 Cases</button>
     </form>
+    {cases.error && <p role="alert">{cases.error}</p>}
     {!versions.length && <p>工作流还没有快照。运行当前画布即可创建版本。</p>}
-    <div className="hl-cases-grid-scroll"><table>
+    <div className="hl-cases-grid-scroll" ref={scrollRoot}><table>
       <thead><tr><th scope="col">Cases</th>{versions.map(v => <th scope="col" key={v.version_id} title={v.version_id}>
-        {v.snapshot_id ? <button type="button" onClick={() => onOpen(v.snapshot_id!)}>{versionLabel(v)}</button> : versionLabel(v)}
+        {v.snapshot_id ? <button type="button" onClick={() => openSnapshot(v.snapshot_id!)}>{versionLabel(v)}</button> : versionLabel(v)}
         <button type="button" aria-label={`${v.favorite ? "取消星标" : "星标"} ${v.version_id.slice(0, 8)}`}
           aria-pressed={v.favorite} onClick={() => void cases.starVersion(v)}>{v.favorite ? "★" : "☆"}</button>
       </th>)}</tr></thead>
@@ -295,28 +319,33 @@ export function CasesMatrix({ cases, onOpen, beforeRun }: {
         </th>
         {versions.map(v => {
           const [attempt, ...history] = cells.get(JSON.stringify([row.case_id, v.version_id])) ?? [];
+          const sid = attempt ? attempt.snapshot_id : row.case_id === DEFAULT_CASE ? v.snapshot_id : null;
           return <td key={v.version_id} title={attempt?.attempt_id} data-case-state={attempt?.state ?? "empty"}>
             {attempt ? <>
-              {attempt.snapshot_id ? <button type="button" onClick={() => onOpen(attempt.snapshot_id!)}>
+              {attempt.snapshot_id ? <button type="button" onClick={() => openSnapshot(attempt.snapshot_id!)}>
                 {attemptLabel(attempt)}
               </button> : attemptLabel(attempt)}
               {attempt.error && <small>{attempt.error}</small>}
               {String(row.revision) !== attempt.case_revision && <small>使用历史 Case 值</small>}
               {!!history.length && <details><summary>较早尝试（{history.length}）</summary>
                 {history.map(item => <div key={item.attempt_id} title={item.error ?? item.attempt_id}>
-                  {item.snapshot_id ? <button type="button" onClick={() => onOpen(item.snapshot_id!)}>
+                  {item.snapshot_id ? <button type="button" onClick={() => openSnapshot(item.snapshot_id!)}>
                     {attemptLabel(item)} · {item.attempt_id.slice(0, 8)}
                   </button> : `${labels[item.state] ?? item.state} · ${item.attempt_id.slice(0, 8)}`}
                 </div>)}
               </details>}
-            </> : row.case_id === DEFAULT_CASE && v.snapshot_id ? <button type="button" onClick={() => onOpen(v.snapshot_id!)}>
+            </> : row.case_id === DEFAULT_CASE && v.snapshot_id ? <button type="button" onClick={() => openSnapshot(v.snapshot_id!)}>
               历史 Run
             </button> : <span aria-label="尚未运行">—</span>}
+            {(previewNodes.input || previewNodes.output) && <CaseCellPreviews
+              key={JSON.stringify([sid, attempt?.state, previewNodes.input, previewNodes.output])}
+              workflowId={workflowId} caseId={row.case_id} versionId={v.version_id} snapshotId={sid}
+              nodes={previewNodes} scrollRoot={scrollRoot} expanded={expanded} onExpand={setExpanded} />}
           </td>;
         })}
       </tr>)}</tbody>
     </table></div>
-  </section>;
+  </dialog>, document.body);
 }
 
 function attemptLabel(attempt: Attempt) {

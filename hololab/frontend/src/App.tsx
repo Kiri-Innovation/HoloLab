@@ -70,6 +70,7 @@ import type {
   NodeOfflinePayload,
   NodeOnlinePayload,
   PreviewReadyPayload,
+  CasePreviewNodes,
   SnapshotDetail,
   SnapshotJob,
   WorkflowGraph,
@@ -573,6 +574,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   const seededSnapshotIdRef = useRef<string | null>(null);
   const [variables, setVariables] = useState<VariableDeclarations>({});
   const [variableValues, setVariableValues] = useState<Record<string, unknown>>({});
+  const [casePreviewNodes, setCasePreviewNodes] = useState<CasePreviewNodes>({});
   const [pinnedParams, setPinnedParams] = useState<Record<string, string[]>>({});
   const [previewOpenByGraphNode, setPreviewOpenByGraphNode] = useState<
     Record<string, string | null>
@@ -1089,6 +1091,9 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         nodes: wire.nodes.filter(node => !ids.has(node.id)),
         edges: wire.edges.filter(edge => !ids.has(edge.source) && !ids.has(edge.target)),
       };
+      setCasePreviewNodes(current => Object.fromEntries(
+        Object.entries(current).filter(([, id]) => !ids.has(id)),
+      ));
       setNodes((current) => current.filter((node) => !ids.has(node.id)));
       setEdges((current) => current.filter((edge) => !ids.has(edge.source) && !ids.has(edge.target)));
     },
@@ -1102,7 +1107,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     const onKeyDown = (event: KeyboardEvent) => {
       if (viewingSnapshot || (event.key !== "Backspace" && event.key !== "Delete")) return;
       const target = event.target as HTMLElement | null;
-      if (target?.closest("input, textarea, [contenteditable='true']")) return;
+      if (target?.closest("dialog[open], input, textarea, [contenteditable='true']")) return;
       const deleted = nodes.filter((node) => node.selected);
       if (deleted.length === 0) return;
       event.preventDefault();
@@ -2652,6 +2657,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       recipe_dependencies: lastHydratedWireRef.current?.recipe_dependencies ?? [],
       execution: lastHydratedWireRef.current?.execution ?? null,
       pinned_params: pinnedParams,
+      case_preview_nodes: casePreviewNodes,
       nodes: nodes.map((n) => {
         if (commentNodeData(n.data)) {
           return {
@@ -2703,13 +2709,14 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       }),
       edges: edges.map(serializeDraftEdge),
     } as unknown as WorkflowGraph;
-  }, [nodes, edges, previewOpenByGraphNode, pinnedParams, variables, variableValues]);
+  }, [nodes, edges, previewOpenByGraphNode, pinnedParams, variables, variableValues, casePreviewNodes]);
 
   const fromGraph = useCallback(
     (graph: WorkflowGraph): void => {
       setVariables(graph.variables ?? {});
       setVariableValues(graph.variable_values ?? {});
       setPinnedParams(graph.pinned_params ?? {});
+      setCasePreviewNodes(graph.case_preview_nodes ?? {});
       // Seed the observer-state map from the graph's own cosmetic
       // fields — this replaces the pre-existing localStorage seed.
       // Any graph node with a stored preview_open opens its drawer on
@@ -2918,6 +2925,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   }, [executionAnalysis.data]);
   const resolvedCanvasContext = useMemo(() => ({
     ...canvasContextValue,
+    casePreviewNodes,
     effectiveParamsByNode: Object.fromEntries(
       (executionAnalysis.isCurrent ? executionAnalysis.data?.graph.nodes ?? [] : []).map(node => {
         if (cases.selected === DEFAULT_CASE) return [node.id, node.params];
@@ -2928,7 +2936,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         return [node.id, params];
       }),
     ),
-  }), [canvasContextValue, executionAnalysis.data, executionAnalysis.isCurrent, cases.selected, visibleCaseValues, variables]);
+  }), [canvasContextValue, casePreviewNodes, executionAnalysis.data, executionAnalysis.isCurrent, cases.selected, visibleCaseValues, variables]);
   const draftDiff: DiffItem[] = executionAnalysis?.data?.diff ?? [];
   useEffect(() => {
     // Keep the last validated selection while the periodic refresh is in
@@ -3399,7 +3407,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     <>
       {workflowId && !viewingSnapshot && <CaseSelector key={workflowId} cases={cases} beforeRun={async () => { await autosave.save(); }}
         onOpen={sid => void onOpenSnapshot(sid)} />}
-      {workflowId && !viewingSnapshot && cases.matrixOpen && <CasesMatrix cases={cases}
+      {workflowId && !viewingSnapshot && cases.matrixOpen && <CasesMatrix key={workflowId} workflowId={workflowId} cases={cases} previewNodes={casePreviewNodes}
         beforeRun={async () => { await autosave.save(); }} onOpen={sid => void onOpenSnapshot(sid)} />}
       {workflowFileError && <div role="alert">{workflowFileError}</div>}
       {autosave.error && <div role="alert">{autosave.error}</div>}
@@ -3495,6 +3503,16 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
           onClose={() => setNodeMenu(null)}
           onDelete={() => onNodesDelete([contextMenuNode])}
           onDuplicate={() => duplicateNodeAtOffset(contextMenuNode)}
+          casePreviewNodes={casePreviewNodes}
+          onToggleCasePreview={contextMenuAlgorithm && !isConstantName(contextMenuAlgorithm.pack.name) ? role => {
+            setCasePreviewNodes(current => {
+              const next = { ...current };
+              if (next[role] === contextMenuNode.id) delete next[role];
+              else next[role] = contextMenuNode.id;
+              return next;
+            });
+          } : undefined}
+          nodeId={contextMenuNode.id}
           onReplace={contextMenuAlgorithm ? () => setReplacementNodeId(contextMenuNode.id) : undefined}
           onRun={contextMenuAlgorithm ? () => {
             if (contextMenuRunning) requestStopNode(contextMenuNode.id);

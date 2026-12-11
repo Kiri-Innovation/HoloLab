@@ -1613,6 +1613,7 @@ def _mount_routes(app: FastAPI) -> None:
                 "related": {
                     "workflow": f"/api/workflows/{row.workflow_id}",
                     "runs": f"/api/workflows/{row.workflow_id}/runs",
+                    "cases": f"/api/workflows/{row.workflow_id}/cases",
                     "run": f"/api/workflows/{row.workflow_id}/run",  # POST to launch
                 },
             }

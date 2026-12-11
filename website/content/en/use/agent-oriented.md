@@ -91,6 +91,29 @@ The skill already includes steps for waiting for a run to finish and collecting 
 
 This asks the agent to read and use the guide for the current task; it does not install it into a persistent skill library. The instance currently has no automatic skill-download or installation endpoint. The skill is an operating guide with links to further documentation, not a bundle containing every manual.
 
+## Compare workflow data with Cases
+
+Resolve `hololab://workflow/<id>` and follow `related.cases`. Join returned
+Cases, versions, and attempts by `case_id` and `version_id` to reconstruct
+the browser matrix. Follow the exact attempt's snapshot for jobs, Handles,
+and inheritance evidence. List and batch status GETs can reconcile
+existing attempts in recovery.
+
+An agent can create and rename Cases, update a named Case's complete
+override map at its current revision, star a version, and submit one cell
+or several using full or incremental execution. The default Case's
+values are edited in the workflow draft. Retain the submission UUID
+when retrying, then poll the batch to read the frozen values and results.
+
+The workflow's `case_preview_nodes` chooses input and output preview
+nodes. The workflow edit API can mark, replace, or clear them. The
+per-cell preview API returns the exact attributed job, output Handles,
+and any inherited source. Browser selection and the open matrix are local
+UI state. Case, attempt, and batch deletion are unavailable.
+
+See the [Cases operating guide](https://github.com/Kiri-Innovation/HoloLab/blob/main/skill/references/experiments.md#cases-and-the-comparison-matrix)
+for the route and request details, error handling, and an executable example.
+
 ## Try a read-only question first
 
 Give an agent with HTTP access your instance address, the skill file and a Job reference. Ask: “Why did this task fail? Read its parameters and logs before suggesting a change.” This makes the first handoff concrete without starting another run.
@@ -105,7 +128,7 @@ These objects are currently supported. The last column describes what resolving 
 
 | Object | Reference format | What you can read |
 |---|---|---|
-| Workflow | `hololab://workflow/<id>` | Draft graph, parameters and latest run summary. |
+| Workflow | `hololab://workflow/<id>` | Draft graph, parameters, latest run summary, and Cases link. |
 | Workflow node | `hololab://graph-node/<workflow-id>/<node-id>` | Parameters, port types when available, connections and latest task outputs. |
 | Run (snapshot) | `hololab://run/<id>` | Graph snapshot, associated tasks and a link for waiting on results. |
 | Job | `hololab://job/<id>` | State, progress, failure details, parameters, inputs, outputs and log link. |
@@ -131,6 +154,9 @@ These read-only interfaces cover the skill’s inspection workflow; dispatching 
 | `GET /api/workflows` | Workflow list and latest run summaries | Find a workflow to work with. |
 | `GET /api/workflows/<id>` | Draft graph and parameters | Inspect the current draft. |
 | `GET /api/workflows/<id>/runs` | Past runs and state rollups | Find a run to investigate. |
+| `GET /api/workflows/<id>/cases?all_versions=true` | Cases, versions, and attempts | Reconstruct the comparison matrix. |
+| `GET /api/workflows/<id>/cases/batches/<batch-id>` | Attempt states, frozen values, and snapshots | Track a batch. |
+| `GET /api/workflows/<id>/cases/previews/<snapshot-id>` | Attributed jobs and outputs | Read a cell with its Case, version and marked node IDs. |
 | `GET /api/snapshots/<id>` | Frozen graph and associated tasks | Inspect what ran. |
 | `GET /api/snapshots/<id>?wait_for_state=done&timeout=1800` | Run details and timeout indicator | Wait for all tasks to succeed; check the returned state on timeout. |
 | `GET /api/jobs?workflow_id=<id>&state=failed&limit=5` | Filtered task list | Narrow down failed tasks. |

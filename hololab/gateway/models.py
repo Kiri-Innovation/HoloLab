@@ -688,6 +688,7 @@ class WorkflowGraphOut(BaseModel):
     variables: dict[str, dict[str, Any]] = Field(default_factory=dict)
     variable_values: dict[str, Any] = Field(default_factory=dict)
     pinned_params: dict[str, list[str]] = Field(default_factory=dict)
+    case_preview_nodes: dict[Literal["input", "output"], str] = Field(default_factory=dict)
     nodes: list[GraphNodeOut]
     edges: list[GraphEdgeOut]
     is_dag: bool = Field(description="False if the graph has a cycle — cannot be run.")

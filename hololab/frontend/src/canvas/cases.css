@@ -1,5 +1,4 @@
-.hl-case-selector,
-.hl-cases-matrix {
+.hl-case-selector {
   position: absolute;
   left: 50%;
   transform: translateX(-50%);
@@ -33,21 +32,59 @@
   overflow-wrap: anywhere;
 }
 .hl-cases-matrix {
-  top: 72px;
-  width: min(800px, calc(100% - 32px));
-  max-height: 70%;
-  overflow: auto;
-  padding: 12px;
+  position: fixed;
+  inset: 0;
+  box-sizing: border-box;
+  width: 100dvw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: var(--space-3);
+  border: 0;
+  background: var(--surface);
+  color: var(--text);
+  overflow: hidden;
 }
+.hl-cases-matrix[open] {
+  display: flex;
+  flex-direction: column;
+}
+.hl-cases-matrix header, .hl-cases-matrix form { flex-wrap: wrap; }
+.hl-cases-matrix select { max-width: min(70vw, 24rem); }
 .hl-cases-matrix header {
   justify-content: space-between;
   margin-bottom: 8px;
 }
-.hl-cases-grid-scroll { overflow: auto; }
+.hl-cases-grid-scroll { flex: 1; min-height: 0; overflow: auto; }
 .hl-cases-matrix table { border-collapse: collapse; margin-top: 10px; width: 100%; }
 .hl-cases-matrix th,
 .hl-cases-matrix td { border: 1px solid var(--border); min-width: 105px; padding: 6px; text-align: left; }
 .hl-cases-matrix small { display: block; overflow-wrap: anywhere; }
+.hl-cases-matrix td { vertical-align: top; }
+.hl-case-cell-previews { display: grid; gap: var(--space-2); margin-top: var(--space-2); }
+.hl-case-cell-preview {
+  width: min(15rem, 65vw);
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+.hl-case-cell-viewer {
+  position: relative;
+  margin-top: var(--space-1);
+  height: 9rem;
+  overflow: auto;
+}
+.hl-case-cell-viewer[data-viewer="text"] { height: auto; max-height: 9rem; }
+.hl-case-preview-badges { display: flex; gap: var(--space-1); flex-wrap: wrap; }
+.hl-case-preview-badges span {
+  padding: 0 var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: 0.75rem;
+}
 .hl-case-lineage { position: relative; }
 .hl-case-lineage ul {
   position: absolute;

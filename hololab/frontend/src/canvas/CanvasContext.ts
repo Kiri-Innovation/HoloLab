@@ -18,7 +18,7 @@
 // are always up-to-date.
 
 import { createContext, useContext } from "react";
-import type { ComputeNode, VariableDeclarations } from "../wire";
+import type { CasePreviewNodes, ComputeNode, VariableDeclarations } from "../wire";
 import type { WorkflowViewerView } from "../api";
 
 export interface CanvasContextValue {
@@ -56,6 +56,7 @@ export interface CanvasContextValue {
   variables?: VariableDeclarations;
   effectiveParamsByNode?: Record<string, Record<string, unknown>>;
   onBindingChange?: (nodeId: string, name: string, variable: string | null) => void;
+  casePreviewNodes?: CasePreviewNodes;
   pinnedParams?: Record<string, string[]>;
   onParamsChange?: (nodeId: string, patch: Record<string, unknown>) => void;
   onInlineValueChange?: (nodeId: string, port: string, value: unknown) => void;

@@ -48,7 +48,7 @@ def fixture_pack(directory: Path, name: str, *, source: bool, reuse: bool = True
         "category": "test",
         "inputs": {} if source else {"data": port},
         "params": params,
-        "outputs": {"result": port},
+        "outputs": {"result": {**port, "preview": {"viewer": "text"}}},
         "runtime": {"env": "cases-fixture"},
         **({"requires": {"python": ">=3.10"}, "case_reuse": True} if reuse else {}),
         "exec": {
@@ -80,6 +80,36 @@ Path(output).write_text(content)
     (directory / "run.py").write_text(script, encoding="utf-8")
 
 
+def image_fixture(directory: Path) -> None:
+    pack = directory / "cases-live-image@0.0.1"
+    pack.mkdir()
+    (pack / "manifest.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "apiVersion": "hololab.dev/v1",
+                "kind": "Algorithm",
+                "name": "community/cases-live-image",
+                "version": "0.0.1",
+                "description": "Local Cases image preview fixture",
+                "category": "test",
+                "outputs": {
+                    "result": {"tags": ["image"], "storage": "file", "preview": {"viewer": "image"}}
+                },
+                "runtime": {"env": "cases-fixture"},
+                "exec": {"shell": 'cp "{{ pack_dir }}/sample.png" "{{ outputs.result }}"'},
+            }
+        ),
+        encoding="utf-8",
+    )
+    from base64 import b64decode
+
+    (pack / "sample.png").write_bytes(
+        b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jfL0AAAAASUVORK5CYII="
+        )
+    )
+
+
 def ports():
     # Reserve two distinct addresses until both have been allocated.
     with socket.socket() as gateway, socket.socket() as files:
@@ -100,6 +130,8 @@ def main() -> None:
         fixture_pack(location / "packs", "cases-live-read", source=True, reuse=incremental)
         fixture_pack(location / "packs", "cases-live-check", source=False, reuse=incremental)
         fixture_pack(location / "packs", "cases-live-opaque", source=False, reuse=False)
+        if incremental:
+            image_fixture(location / "packs")
         gateway, files = ports()
         config = location / "home" / "node" / "config.yaml"
         config.parent.mkdir(parents=True)

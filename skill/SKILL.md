@@ -30,7 +30,9 @@ An instance URL or general operating rules alone count as activation only.
 1. [Start or stop HoloLab](./references/start-stop.md) for service lifecycle
    and readiness.
 2. [Run or inspect an experiment](./references/experiments.md) for workflows,
-   jobs, artifacts, and pasted `hololab://` references.
+   jobs, artifacts, and pasted `hololab://` references. See
+   [Cases and the comparison matrix](./references/experiments.md#cases-and-the-comparison-matrix)
+   for data variants, batch testing, and per-cell previews.
 3. [Turn an algorithm into a Pack](./references/algorithm-to-pack.md) for
    design, adaptation, and a canvas prototype. If the user only wants to
    prepare or publish an existing Pack, go directly to the

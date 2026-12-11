@@ -436,6 +436,7 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
     packDisplayName,
     hydrating,
     upstreamBlockerByNode,
+    casePreviewNodes,
     previewLoadRankByNodeId,
   } = useCanvasContext();
   const previewLoadPriority = previewLoadRankByNodeId?.get(id);
@@ -582,6 +583,11 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
           <NodeRunControl id={id} pending={runClickPending} state={runState} jobId={runtime?.job_id}
             stale={staleness?.kind === "self_dirty"} blockedReason={runBlockReason} onRun={handleRunClick} />
         </>}>
+        {!readOnly && (casePreviewNodes?.input === id || casePreviewNodes?.output === id) &&
+          <div className="hl-case-preview-badges">
+            {casePreviewNodes.input === id && <span>输入预览</span>}
+            {casePreviewNodes.output === id && <span>输出预览</span>}
+          </div>}
         {runErrorMsg && !runBlockReason && (
           <div
             style={{

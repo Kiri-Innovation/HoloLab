@@ -357,6 +357,96 @@ async def get_cases(workflow_id: str, request: Request, all_versions: bool = Fal
     }
 
 
+class CasePreviewOutput(BaseModel):
+    job_id: str
+    source_snapshot_id: str | None
+    arrayed: bool
+    outputs: dict[str, str]
+
+
+@router.get("/previews/{snapshot_id}")
+async def get_case_preview_outputs(
+    workflow_id: str,
+    snapshot_id: str,
+    request: Request,
+    case_id: str,
+    version_id: str,
+    input_node: str | None = None,
+    output_node: str | None = None,
+) -> dict[Literal["input", "output"], CasePreviewOutput | None]:
+    """Project only the marked nodes and their attributed parent outputs."""
+    results = {}
+    async with request.app.state.db.read() as conn:
+        snapshots = await fetch(
+            conn,
+            """
+            SELECT s.case_id,a.version_id
+            FROM snapshots s LEFT JOIN case_attempts a
+              ON a.snapshot_id=s.snapshot_id AND a.workflow_id=s.workflow_id
+              AND a.case_id=s.case_id
+            WHERE s.snapshot_id=? AND s.workflow_id=?
+            """,
+            (snapshot_id, workflow_id),
+        )
+        if not snapshots or tuple(snapshots[0]) not in (
+            (case_id, version_id),
+            (None, None) if case_id == DEFAULT_CASE and version_id == snapshot_id else (),
+        ):
+            raise HTTPException(404, "Snapshot does not belong to this Case and version")
+        for role, node in (("input", input_node), ("output", output_node)):
+            if not node:
+                continue
+            rows = await fetch(
+                conn,
+                """
+                SELECT j.job_id,j.state,COALESCE(ci.source_snapshot_id,j.snapshot_id),
+                       j.expected_shards,j.reused_from_job_id
+                FROM snapshot_jobs sj JOIN jobs j ON j.job_id=sj.job_id
+                LEFT JOIN case_inherited_nodes ci
+                  ON ci.snapshot_id=sj.snapshot_id AND ci.graph_node_id=sj.graph_node_id
+                  AND ci.job_id=sj.job_id
+                WHERE sj.snapshot_id=? AND sj.graph_node_id=? AND j.parent_job_id IS NULL
+                  AND EXISTS (
+                    SELECT 1 FROM snapshots s, json_each(s.graph_json, '$.nodes') n
+                    WHERE s.snapshot_id=sj.snapshot_id AND json_extract(n.value, '$.id')=sj.graph_node_id
+                  )
+                ORDER BY j.created_ts DESC,j.job_id DESC LIMIT 1
+                """,
+                (snapshot_id, node),
+            )
+            if not rows or rows[0][1] != "done":
+                results[role] = None
+                continue
+            job_id, _, source_id, shards, legacy_origin_id = rows[0]
+            handles = await fetch(
+                conn,
+                """
+                SELECT output_port_name,handle_id,deleted_ts FROM handles
+                WHERE job_id=? AND output_port_name IS NOT NULL ORDER BY output_port_name
+                """,
+                (job_id,),
+            )
+            if not handles and legacy_origin_id:
+                origin = await fetch(conn, "SELECT snapshot_id FROM jobs WHERE job_id=?", (legacy_origin_id,))
+                if origin:
+                    source_id = origin[0][0]
+                    handles = await fetch(
+                        conn,
+                        """
+                        SELECT output_port_name,handle_id,deleted_ts FROM handles
+                        WHERE job_id=? AND output_port_name IS NOT NULL ORDER BY output_port_name
+                        """,
+                        (legacy_origin_id,),
+                    )
+            results[role] = CasePreviewOutput(
+                job_id=job_id,
+                source_snapshot_id=source_id if source_id != snapshot_id else None,
+                arrayed=shards is not None,
+                outputs={port: handle for port, handle, deleted in handles if deleted is None},
+            )
+    return results
+
+
 class CaseVersionAnnotation(BaseModel):
     favorite: bool
 
@@ -461,7 +551,7 @@ async def frozen_definition(app, workflow_id, draft, version_id):
     await capture_code_identities(app, definition)
     # Code identity contains effective parameters and may include diagnostic
     # metadata. Only the content hash belongs to the version identity.
-    identity = definition.model_dump(mode="json", exclude={"variable_values"})
+    identity = definition.model_dump(mode="json", exclude={"variable_values", "case_preview_nodes"})
     for node in identity["nodes"]:
         node["code_identity"] = (node.get("code_identity") or {}).get("sha256")
         node.pop("position", None)

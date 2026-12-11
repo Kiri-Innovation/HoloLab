@@ -44,12 +44,26 @@ const graph = {
     id: `edge-${target}`, source: "read", sourceHandle: "result", target, targetHandle: "data",
   })),
 };
-const workflow = await api("/api/workflows", "POST", { name: "Incremental Case fixture", graph });
-const root = `/api/workflows/${workflow.workflow_id}`;
-const cases = `${root}/cases`;
-const beta = (await api(cases, "POST", { name: "Beta" })).case_id;
-const put = (id, revision, values) => api(`${cases}/${id}/values`, "PUT", { revision, values });
-await put(beta, 0, { path: bPath, passes: 7 });
+const { workflows_dir: parent_dir } = await api("/api/workflow-files/config");
+const workflow = await api("/api/workflow-files", "POST", { parent_dir, name: "Incremental Case fixture" });
+const reference = await api(`/api/resolve?${new URLSearchParams({ ref: `hololab://workflow/${workflow.id}` })}`);
+expect(reference.related).toMatchObject({
+  workflow: `/api/workflows/${workflow.id}`,
+  runs: `/api/workflows/${workflow.id}/runs`,
+  run: `/api/workflows/${workflow.id}/run`,
+  cases: `/api/workflows/${workflow.id}/cases`,
+});
+const root = reference.related.workflow;
+await save();
+const cases = reference.related.cases;
+const values = { path: bPath, passes: 7 };
+const { case_id: beta } = await api(cases, "POST", { name: "New data", copy_from: "default" });
+await api(`${cases}/${beta}/name`, "PATCH", { name: "Beta" });
+const listed = (await api(cases)).cases.find(row => row.case_id === beta);
+expect(listed).toMatchObject({ name: "Beta", revision: 0, values: { path: aPath, passes: 2 } });
+const put = (id, revision, values, status = 200) => api(`${cases}/${id}/values`, "PUT", { revision, values }, status);
+await put(beta, listed.revision, { ...listed.values, ...values });
+await put(beta, listed.revision, { ...listed.values, ...values }, 409);
 
 const detail = id => api(`/api/snapshots/${id}`);
 const batch = request => api(`${cases}/batches`, "POST", request, 202);
@@ -70,9 +84,10 @@ async function complete(sent) {
 }
 
 async function save() {
-  const current = await api(root);
-  await api("/api/workflows", "POST", {
-    workflow_id: workflow.workflow_id, name: current.name, base_updated_ts: current.updated_ts, graph,
+  const current = await api(`${root}?canvas=true`);
+  await api(`${root}/content`, "PUT", {
+    id: workflow.id, formatVersion: 1, name: current.name, expected_mtime: current.mtime,
+    base_rev: current.rev, graph,
   });
 }
 const bytes = async job => {
@@ -126,7 +141,17 @@ try {
 
   graph.nodes[2].params.suffix = ":v2";
   await save();
-  await page.goto(`${base}/w/${workflow.workflow_id}`);
+  await page.goto(`${base}/w/${workflow.id}`);
+  // Mark via the real node menus, then verify the authoritative graph and reload.
+  const graphNode = id => page.locator(`[data-graph-node-id="${id}"]`).first();
+  await graphNode("read").click({ button: "right" });
+  await page.getByRole("menuitemcheckbox", { name: "标记为输入预览" }).click();
+  await graphNode("right").click({ button: "right" });
+  await page.getByRole("menuitemcheckbox", { name: "标记为输出预览" }).click();
+  await expect.poll(async () => (await api(root)).graph.case_preview_nodes).toEqual({ input: "read", output: "right" });
+  await page.reload();
+  await expect(graphNode("read").getByText("输入预览", { exact: true })).toBeVisible();
+  await expect(graphNode("right").getByText("输出预览", { exact: true })).toBeVisible();
   const selector = page.getByRole("button", { name: "当前 Case" });
   await selector.click();
   await expect(page.getByRole("dialog", { name: "Cases", exact: true }).getByRole("button", { name: "Beta", exact: true })).toBeVisible();
@@ -142,9 +167,43 @@ try {
   expect(await bytes(alphaV2.jobs.right)).toBe("alpha:2:v2");
 
   await page.getByRole("button", { name: "快照 × Cases", exact: true }).click();
-  const matrix = page.getByRole("region", { name: "快照 × Cases" });
+  const matrix = page.getByRole("dialog", { name: "快照 × Cases" });
   await matrix.getByLabel("显示全部版本").check();
   await expect(matrix.getByRole("columnheader")).toHaveCount(3);
+  expect(await matrix.evaluate(el => {
+    const rect = el.getBoundingClientRect();
+    return rect.x === 0 && rect.y === 0 && rect.width === innerWidth && rect.height === innerHeight;
+  })).toBe(true);
+  const versionCell = (name, column) => matrix.getByRole("row").filter({
+    has: page.getByRole("rowheader").filter({ hasText: name }),
+  }).getByRole("cell").nth(column);
+  const defaultV2 = versionCell("Default", 0);
+  const betaV2 = versionCell("Beta", 0);
+  const betaV1 = versionCell("Beta", 1);
+  await expect(betaV2.getByText("暂无结果")).toHaveCount(2);
+  const previews = (sid, cid, vid, node = "read", status = 200) => api(
+    `${cases}/previews/${sid}?${new URLSearchParams({ case_id: cid, version_id: vid, input_node: node })}`,
+    "GET", undefined, status,
+  );
+  expect((await previews(alphaV2.snapshot_id, "default", v2)).input).toMatchObject({
+    job_id: initial.default.jobs.read.job_id,
+    source_snapshot_id: initial.default.snapshot_id,
+    outputs: { result: initial.default.jobs.read.output_handles.result },
+  });
+  expect((await previews(alphaV2.snapshot_id, "default", v2, "absent")).input).toBeNull();
+  await previews(alphaV2.snapshot_id, beta, v2, "read", 404);
+  await previews(alphaV2.snapshot_id, "default", v1, "read", 404);
+  await expect(defaultV2).toContainText("result");
+  await expect(defaultV2.getByText("alpha:2", { exact: true })).toBeVisible();
+  await expect(defaultV2.getByText(`result · 继承自 ${initial.default.snapshot_id.slice(0, 8)}`, { exact: true })).toBeVisible();
+  await expect(betaV1.getByText("bravo:7", { exact: true })).toHaveCount(2);
+  await expect(betaV1.getByText("alpha:2", { exact: true })).toHaveCount(0);
+  await expect(defaultV2.getByText("alpha:2:v2", { exact: true })).toBeVisible();
+  if (process.env.HOLOLAB_CASES_SCREENSHOT) await page.screenshot({ path: process.env.HOLOLAB_CASES_SCREENSHOT });
+  await page.keyboard.press("Escape");
+  await expect(matrix).toBeHidden();
+  await expect(page.getByRole("button", { name: "快照 × Cases", exact: true })).toBeFocused();
+  await page.getByRole("button", { name: "快照 × Cases", exact: true }).click();
   await matrix.getByLabel("选择 Default 批测").check();
   await matrix.getByLabel("选择 Beta 批测").check();
   await matrix.getByRole("combobox", { name: "批测版本" }).selectOption(v2);
@@ -246,6 +305,31 @@ try {
   const forced = (await complete(await submit("full", v2, ["default"]))).default;
   verifyLineage(forced, configured.default, [], ["read", "left", "right"]);
   expect((await api(`${root}/runs`))).toEqual([]);
+
+  // The file API can replace the markings. A node introduced in this version
+  // has no result in earlier versions, even though it has a result now.
+  graph.nodes = [algorithm("image", "image", 100, 120)];
+  graph.edges = [];
+  graph.case_preview_nodes = { output: "image" };
+  await save();
+  expect((await api(root)).graph.case_preview_nodes).toEqual({ output: "image" });
+  const image = (await complete(await submit("full", null, ["default"]))).default;
+  expect(image.state, image.error).toBe("done");
+  expect(image.version_id).not.toBe(v2);
+  await page.reload();
+  await expect(graphNode("image").getByText("输出预览", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "快照 × Cases", exact: true }).click();
+  await matrix.getByLabel("显示全部版本").check();
+  const rendered = versionCell("Default", 0).locator(".hl-case-cell-viewer img");
+  await expect.poll(async () => rendered.count() ? rendered.evaluate(el => el.naturalWidth) : 0).toBeGreaterThan(0);
+  const priorColumn = await matrix.locator(`th[title="${v2}"]`).evaluate(el => el.cellIndex - 1);
+  const earlier = versionCell("Default", priorColumn);
+  await earlier.scrollIntoViewIfNeeded();
+  await expect(earlier.getByText("该快照没有此节点的已完成结果")).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 740 });
+  expect(await matrix.evaluate(el => el.getBoundingClientRect().width)).toBe(390);
+  await matrix.getByRole("button", { name: "关闭" }).click();
+  await expect(matrix).toBeHidden();
   expect(jsErrors).toEqual([]);
   console.log("Cases incremental live acceptance passed");
 } finally {

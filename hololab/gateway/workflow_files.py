@@ -63,7 +63,7 @@ def serialize(document: WorkflowDocument) -> bytes:
         for key in ("params", "port_values", "param_bindings", "code_identity"):
             if key in node:
                 node[key] = free_mapping(node[key])
-    for key in ("variable_values", "pinned_params", "execution"):
+    for key in ("variable_values", "pinned_params", "execution", "case_preview_nodes"):
         if key in data["graph"]:
             data["graph"][key] = free_mapping(data["graph"][key])
     variables = data["graph"].get("variables", {})
@@ -588,11 +588,12 @@ class WorkflowFiles:
                             "variable_values",
                             "execution",
                             "pinned_params",
+                            "case_preview_nodes",
                         ):
                             raise ValueError("invalid graph field")
                         graph[op["field"]] = op["value"]
                     elif kind == "graph.map.set":
-                        if op["field"] not in ("variables", "variable_values", "pinned_params"):
+                        if op["field"] not in ("variables", "variable_values", "pinned_params", "case_preview_nodes"):
                             raise ValueError("invalid graph mapping")
                         mapping = graph.setdefault(op["field"], {})
                         if op.get("remove"):

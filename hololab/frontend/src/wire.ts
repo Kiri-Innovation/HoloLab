@@ -692,6 +692,7 @@ export interface WorkflowGraph {
   execution?: { resolved_variables?: Record<string, unknown>; [key: string]: unknown };
   /** Cosmetic, scoped to algorithm name@version; frozen with snapshots. */
   pinned_params?: Record<string, string[]>;
+  case_preview_nodes?: CasePreviewNodes;
   nodes: GraphNode[];
   edges: GraphEdge[];
 }
@@ -779,6 +780,9 @@ export interface PublicationNote {
   source: string;
   code_sha256: string;
 }
+
+export type CasePreviewRole = "input" | "output";
+export type CasePreviewNodes = Partial<Record<CasePreviewRole, string>>;
 
 export interface SnapshotDetail {
   snapshot_cosmetics_atomic?: boolean;

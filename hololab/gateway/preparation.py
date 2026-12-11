@@ -91,7 +91,7 @@ def context_revision(
             graph, catalog, issues=[] if tolerate_array_view_errors else None
         )
     recipe, bindings, _ = split_graph(graph)
-    data = recipe.graph.model_dump(exclude={"execution"})
+    data = recipe.graph.model_dump(exclude={"execution", "case_preview_nodes"})
     for node in data["nodes"]:
         node["algorithm_name"] = canonical_name(node.get("algorithm_name"))
         node.pop("code_identity", None)

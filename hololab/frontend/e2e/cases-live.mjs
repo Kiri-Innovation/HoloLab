@@ -224,7 +224,7 @@ try {
   expect(initialVersions).toEqual([secondOrdinary.snapshot_id, ordinary.snapshot_id]);
 
   await page.getByRole("button", { name: "快照 × Cases", exact: true }).click();
-  const matrix = page.getByRole("region", { name: "快照 × Cases" });
+  const matrix = page.getByRole("dialog", { name: "快照 × Cases" });
   const orderedColumns = () => matrix.locator("thead th[title]").evaluateAll(columns => columns.map(column => column.title));
   await expect.poll(orderedColumns).toEqual(initialVersions);
   await matrix.getByRole("button", { name: `取消星标 ${ordinary.snapshot_id.slice(0, 8)}` }).click();
@@ -259,6 +259,7 @@ try {
   expect(await api(`${cases}/batches`, "POST", {
     batch_id: sent.batch_id, version_id: ordinary.snapshot_id, case_ids: [second, "default"],
   }, 202)).toEqual(sent);
+  await matrix.getByRole("button", { name: "关闭", exact: true }).click();
   await choose("Default");
   await expect(passes).toHaveValue("2");
   const batch = id => api(`${cases}/batches/${id}`);

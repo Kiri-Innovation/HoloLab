@@ -90,6 +90,25 @@ agent 可以调用 `GET /api/resolve?ref=hololab://…` 读取对象，再沿返
 
 这让 agent 在当前任务中读取并使用操作指南，不等于安装到它的持久技能库。目前实例没有自动下载或安装技能的端点。这份技能是附带后续文档入口的操作指南，并非把所有手册都打包在一个文件里。
 
+## 用 Cases 对照工作流数据
+
+解析 `hololab://workflow/<id>` 后沿 `related.cases` 进入。用 `case_id`
+和 `version_id` 将 Cases、版本和运行尝试对应到矩阵格位，再读取该次尝试
+的快照、作业、Handle 和继承证据。列表和批次状态 GET 可能推进已有尝试的
+恢复流程。
+
+Agent 可以创建和改名、用最新 revision 更新命名 Case 的完整变量覆盖、
+给版本加星，以及提交单格或批量全量／增量运行。默认 Case 的值在工作流
+草稿中编辑。重试同一次提交时保留原 UUID，再轮询批次来读取冻结值和结果。
+
+工作流的 `case_preview_nodes` 指定输入和输出预览节点。Agent 可通过工作流
+编辑接口设置、更换或取消标记，再从格位预览接口读取实际归属的作业、输出
+Handle 及继承来源。当前 Case 和矩阵开关属于浏览器状态。删除 Case、尝试
+或批次没有接口。
+
+完整路由、请求参数、冲突处理及可执行示例见
+[Cases 操作指南](https://github.com/Kiri-Innovation/HoloLab/blob/main/skill/references/experiments.md#cases-and-the-comparison-matrix)。
+
 ## 先试一个只读问题
 
 把实例地址、技能文件和一条 Job 引用交给能访问该实例 HTTP 接口的 agent，问它：“这个任务为什么失败？先读参数和日志，再建议怎么改。”第一次交接就有了具体对象，也不需要另起一次运行。
@@ -130,6 +149,9 @@ agent 可以调用 `GET /api/resolve?ref=hololab://…` 读取对象，再沿返
 | `GET /api/workflows` | 工作流列表与最近运行摘要 | 找到要处理的工作流。 |
 | `GET /api/workflows/<id>` | 草稿节点图与参数 | 读取当前编辑内容。 |
 | `GET /api/workflows/<id>/runs` | 历史运行与状态汇总 | 找到要回查的运行。 |
+| `GET /api/workflows/<id>/cases?all_versions=true` | Cases、版本及尝试 | 重建对照矩阵。 |
+| `GET /api/workflows/<id>/cases/batches/<batch-id>` | 尝试状态、冻结值与快照 | 跟踪批次。 |
+| `GET /api/workflows/<id>/cases/previews/<snapshot-id>` | 标记节点的归属作业与输出 | 按 Case、版本和节点 ID 读取格位预览。 |
 | `GET /api/snapshots/<id>` | 冻结节点图与关联任务 | 还原某次运行的上下文。 |
 | `GET /api/snapshots/<id>?wait_for_state=done&timeout=1800` | 运行详情与等待是否超时 | 等待全部任务成功；超时后检查返回状态。 |
 | `GET /api/jobs?workflow_id=<id>&state=failed&limit=5` | 按条件筛选的任务列表 | 缩小失败排查范围。 |
