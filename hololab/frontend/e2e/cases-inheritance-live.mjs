@@ -219,25 +219,27 @@ try {
   expect(metadataStarts).toEqual([["default", v2]]);
   metadataStarts.length = 0;
   const scroller = matrix.locator(".hl-cases-grid-scroll");
-  await scroller.evaluate(el => { el.style.maxHeight = "72px"; el.scrollTop = 0; });
+  await scroller.evaluate(el => { el.style.flex = "0 0 1px"; el.style.overflowAnchor = "none"; el.scrollTop = 0; });
   await matrix.getByLabel("显示全部版本").check();
   await expect(matrix.getByRole("columnheader")).toHaveCount(3);
   await expect.poll(() => metadataStarts).toEqual([["default", v2], ["default", v1], [beta, v1]]);
   const summaries = matrix.locator(".hl-case-preview-metadata");
   await expect(summaries).toHaveCount(6);
-  const offscreen = await summaries.last().evaluate(summary => {
+  const offscreen = await summaries.last().evaluate(summary => new Promise(resolve => {
     const scroller = summary.closest(".hl-cases-grid-scroll");
     scroller.scrollTop = 0;
     scroller.scrollLeft = 0;
-    const viewport = scroller.getBoundingClientRect();
-    const bounds = summary.getBoundingClientRect();
-    return bounds.top >= viewport.bottom || bounds.left >= viewport.right;
-  });
+    const observer = new IntersectionObserver(([entry]) => {
+      observer.disconnect();
+      resolve(!entry.isIntersecting);
+    }, { root: scroller });
+    observer.observe(summary);
+  }));
   expect(offscreen).toBe(true);
   await expect(matrix.getByText("alpha:2:v2", { exact: true })).toHaveCount(0);
   releaseMedia();
   await page.unroute(url => url.pathname === slowHandle.proxy_url, delayMedia);
-  await scroller.evaluate(el => { el.style.maxHeight = ""; });
+  await scroller.evaluate(el => { el.style.flex = ""; el.style.overflowAnchor = ""; });
   await page.setViewportSize({ width: 1560, height: 1000 });
   expect(await matrix.evaluate(el => {
     const rect = el.getBoundingClientRect();
