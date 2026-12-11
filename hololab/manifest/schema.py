@@ -22,7 +22,8 @@ from pydantic import (
     model_validator,
 )
 
-from hololab.manifest.array_views import TypeCapability, reject_port_capabilities
+from hololab.array_operation import ArrayOperation
+from hololab.manifest.int64 import parse_int64
 from hololab.manifest.requirements import Requirements
 from hololab.package_identity import validate_name, validate_version
 from hololab.type_pack import TypeRef, check_type_version
@@ -105,11 +106,6 @@ class InputSpec(BaseModel):
     its own collection layers. ``any`` is an explicitly unconstrained leaf.
     Existing ``type`` / ``optional`` legacy fields remain ignored.
     """
-
-    @model_validator(mode="before")
-    @classmethod
-    def _reject_misplaced_array_capability(cls, value):
-        return reject_port_capabilities(value)
 
     model_config = ConfigDict(extra="ignore")
 
@@ -233,11 +229,6 @@ class OutputSpec(BaseModel):
     validation time.
     """
 
-    @model_validator(mode="before")
-    @classmethod
-    def _reject_misplaced_array_capability(cls, value):
-        return reject_port_capabilities(value)
-
     model_config = ConfigDict(extra="ignore")
 
     tags: list[str] = Field(default_factory=list)
@@ -339,6 +330,16 @@ class ParamSpec(BaseModel):
     must_exist: bool | None = Field(default=None, strict=True)
     path_kind: Literal["any", "file", "directory"] | None = None
 
+    def decode_integer_value(self, name: str, value: Any) -> Any:
+        """Decode editor decimal text without changing the persisted draft."""
+        if value is None:
+            return None
+        if self.type is ParamType.INT:
+            return parse_int64(name, value)
+        if self.type is ParamType.ARRAY and self.items is ParamType.INT and isinstance(value, list):
+            return [parse_int64(f"{name}[{index}]", item) for index, item in enumerate(value)]
+        return value
+
     def validate_array_value(self, name: str, value: Any) -> None:
         """Strict native arrays only; existing scalar validation is unchanged."""
         if self.type is not ParamType.ARRAY:
@@ -359,13 +360,16 @@ class ParamSpec(BaseModel):
             }.get(self.items, False)
             if not valid:
                 raise ValueError(f"parameter {label!r}: expected {self.items.value}")
-            if self.items in (ParamType.INT, ParamType.FLOAT):
+            if self.items is ParamType.INT:
+                parse_int64(label, item)
+            if self.items is ParamType.FLOAT:
                 try:
                     finite = math.isfinite(item)
                 except OverflowError:
                     finite = False
                 if not finite:
                     raise ValueError(f"parameter {label!r}: expected a finite number")
+            if self.items in (ParamType.INT, ParamType.FLOAT):
                 if self.min is not None and item < self.min:
                     raise ValueError(f"parameter {label!r}: must be >= {self.min}")
                 if self.max is not None and item > self.max:
@@ -403,6 +407,8 @@ class ParamSpec(BaseModel):
             raise ValueError(
                 f"parameter {name!r}: expected a finite {self.type.value} value, got {value!r}"
             )
+        if self.type is ParamType.INT:
+            parse_int64(name, value)
         if isinstance(value, float) and not math.isfinite(value):
             raise ValueError(
                 f"parameter {name!r}: expected a finite {self.type.value} value, got {value!r}"
@@ -737,29 +743,22 @@ class Manifest(BaseModel):
     # Deprecated: parse unchanged for old pack identities; never apply as a default.
     batch_size: int | None = Field(default=None, ge=1)
 
-    type_capabilities: dict[str, TypeCapability] = Field(default_factory=dict)
+    array_operation: ArrayOperation | None = None
 
-    @model_validator(mode="before")
-    @classmethod
-    def _reject_misplaced_array_hooks(cls, value):
-        if isinstance(value, dict):
-            bad = {
-                "array_views",
-                "array_view",
-                "to_array",
-                "from_array",
-                "array_ops",
-            } & value.keys()
-            if bad:
-                raise ValueError("array hooks must be declared under type_capabilities")
-        return value
+    @model_validator(mode="after")
+    def _check_array_operation(self):
+        from hololab.bundled import is_builtin
 
-    @field_validator("type_capabilities")
-    @classmethod
-    def _capability_tags(cls, value):
-        if any(not tag or tag.strip() != tag for tag in value):
-            raise ValueError("type capabilities require nonempty tags")
-        return value
+        operation = self.array_operation
+        if operation is not None and (
+            not is_builtin(self.name)
+            or set(self.inputs) != {operation.input}
+            or set(self.outputs) != {operation.output}
+            or not self.inputs[operation.input].arrayed
+            or self.arrayable
+        ):
+            raise ValueError("logical array operations require a bundled unary array package")
+        return self
 
     inputs: dict[str, InputSpec] = Field(default_factory=dict)
     outputs: dict[str, OutputSpec]
@@ -898,11 +897,15 @@ class Manifest(BaseModel):
         return self
 
 
-def load_manifest(path: Path) -> tuple[Manifest, str]:
+def load_manifest(
+    path: Path, *, previous: tuple[Manifest, str] | None = None
+) -> tuple[Manifest, str]:
     """Load and validate a ``manifest.yaml``.
 
     Args:
         path: Path to a ``manifest.yaml`` file.
+        previous: A parsed manifest and raw SHA256 from the same installed pack.
+            It is reused only if a fresh read has the exact same bytes by digest.
 
     Returns:
         A tuple of ``(manifest, sha256_hex)`` where the hash covers the raw
@@ -923,6 +926,8 @@ def load_manifest(path: Path) -> tuple[Manifest, str]:
 
     raw = path.read_bytes()
     manifest_hash = hashlib.sha256(raw).hexdigest()
+    if previous is not None and manifest_hash == previous[1]:
+        return previous
 
     try:
         data = yaml.safe_load(raw)

@@ -198,6 +198,7 @@ export interface PreviewProps {
   partial?: PartialArrayedInfo;
   /** Remounting alone does not bypass browser image cache for file handles. */
   refreshToken?: number;
+  matrix?: boolean;
 }
 
 export function Preview({
@@ -212,6 +213,7 @@ export function Preview({
   dimLabels,
   partial,
   refreshToken = 0,
+  matrix = false,
 }: PreviewProps) {
   if (spec?.entry) {
     return <NodeViewerFrame
@@ -221,7 +223,7 @@ export function Preview({
       frames={[{ proxy_url: baseUrl, iteration: null, node_id: null }]}
       historyTarget={handleId ? { handle_id: handleId, proxy_url: baseUrl, node_id: "" } : null}
       running={false} workflowViewLoaded={true} workflowViewManaged={false}
-      refreshToken={refreshToken}
+      refreshToken={refreshToken} suppressAutoplay={matrix}
     />;
   }
   if (spec?.viewer === "colmap4d") {
@@ -381,7 +383,7 @@ export function Preview({
     case "lagsplat":
       return <LagsplatPreview baseUrl={baseUrl} />;
     case "video":
-      return <VideoPreview url={url} />;
+      return <VideoPreview url={url} matrix={matrix} />;
     case "image":
       return <ImagePreview url={url} refreshToken={refreshToken} />;
     case "text":
@@ -731,7 +733,7 @@ function QualityImage({ source, src, thumbnail: Thumbnail = DeferredProxyImage, 
   </>;
 }
 
-function VideoPreview({ url }: { url: string }) {
+function VideoPreview({ url, matrix }: { url: string; matrix: boolean }) {
   const background = useVideoBackground();
   return (
     <div className="hl-video-preview hl-video-native" data-video-background={background} style={{ ...PREVIEW_SHELL, position: "relative" }}>
@@ -741,6 +743,8 @@ function VideoPreview({ url }: { url: string }) {
         preview={mediaVariant(url, "_preview", "320x180", "fps=15&v=3-contain-even")}
         controls
         playsInline
+        muted={matrix || undefined}
+        preload={matrix ? "metadata" : undefined}
         style={{
           display: "block",
           width: "100%",

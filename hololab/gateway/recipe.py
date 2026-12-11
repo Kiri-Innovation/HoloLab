@@ -29,7 +29,7 @@ class ViewState:
 def split_graph(graph: WorkflowGraph) -> tuple[Recipe, Bindings, ViewState]:
     recipe = graph.model_copy(deep=True)
     recipe.variable_values = {}
-    view_ids = {n.id for n in graph.nodes if n.kind == "view"}
+    view_ids = {n.id for n in graph.nodes if n.kind in ("view", "comment")}
     view = WorkflowGraph(
         nodes=[n.model_copy(deep=True) for n in graph.nodes if n.id in view_ids],
         edges=[

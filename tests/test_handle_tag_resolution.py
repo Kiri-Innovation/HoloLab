@@ -227,3 +227,27 @@ async def test_regroup_from_colmap_resolves_to_colmap(store: WorkflowStore) -> N
         raw_tags=["any"],
     )
     assert resolved == ["colmap-cams"], f"got {resolved}"
+
+
+@pytest.mark.asyncio
+async def test_register_concrete_output_skips_producer_catalog():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from hololab.gateway.app import _dispatch_node_frame
+    from hololab.protocol.messages import HandleRegister
+
+    handles = SimpleNamespace(register=AsyncMock())
+    store = SimpleNamespace(get=AsyncMock(side_effect=AssertionError("producer lookup")))
+    registry = SimpleNamespace(catalog_json=Mock(side_effect=AssertionError("catalog lookup")))
+    payload = HandleRegister(
+        handle_id="handle", node_id="node", path="/isolated/result.txt", tags=["text"],
+        storage="file", job_id="job", output_port_name="result",
+    )
+    await _dispatch_node_frame(
+        "handle_register", payload, SimpleNamespace(), store, handles,
+        None, registry, None, SimpleNamespace(),
+    )
+    assert handles.register.await_args.args[0].tags == ["text"]
+    store.get.assert_not_awaited()
+    registry.catalog_json.assert_not_called()

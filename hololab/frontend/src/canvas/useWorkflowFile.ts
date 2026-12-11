@@ -1,7 +1,16 @@
+import { parseExactJSON, readExactJSON } from "../exactIntegers";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { applyOps, diffDocument, type DocumentState } from "./workflowPatch";
 import type { SaveStatus } from "./useDraftAutosave";
+import { workflowDraftUrl } from "../api";
 import { newId } from "../newId";
+
+type WorkflowRead = DocumentState & {
+  rev?: number;
+  missing?: boolean;
+  saving?: boolean;
+  save_error?: string;
+};
 
 export function useWorkflowFile(opts: {
   id: string | null;
@@ -37,13 +46,14 @@ export function useWorkflowFile(opts: {
   const waiters = useRef<
     Array<{ resolve: () => void; reject: (e: Error) => void }>
   >([]);
-  const flush = useRef<() => void>(() => {});
+  const dragTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flush = useRef<(immediate?: boolean) => void>(() => {});
   const fail = useCallback((message: string) => {
     setError(message);
     setStatus("error");
     waiters.current.splice(0).forEach((w) => w.reject(Error(message)));
   }, []);
-  flush.current = () => {
+  flush.current = (immediate = false) => {
     const s = state.current,
       o = options.current;
     if (
@@ -61,6 +71,22 @@ export function useWorkflowFile(opts: {
     if (s.ws?.readyState !== WebSocket.OPEN) {
       setStatus("offline");
       return;
+    }
+    // Coalesce high-frequency drag frames so dragging a node does not flood
+    // the gateway with per-frame WS writes. Semantic edits and explicit save()
+    // flushes still send immediately.
+    const posOnly = ops.every((op) => op.op === "node.pos.set");
+    if (posOnly && !immediate) {
+      if (dragTimer.current) clearTimeout(dragTimer.current);
+      dragTimer.current = setTimeout(() => {
+        dragTimer.current = null;
+        flush.current(true);
+      }, 150);
+      return;
+    }
+    if (dragTimer.current) {
+      clearTimeout(dragTimer.current);
+      dragTimer.current = null;
     }
     const id = newId();
     s.pending = { id, document: current };
@@ -102,8 +128,8 @@ export function useWorkflowFile(opts: {
         // Reconnect always obtains the new gateway's revision and rebases
         // unsent local fields; revisions are scoped to one gateway lifetime.
         if (s.pending) s.pending = null;
-        fetch(`/api/workflows/${encodeURIComponent(options.current.id!)}`)
-          .then((r) => r.json())
+        fetch(workflowDraftUrl(options.current.id!))
+          .then((r) => readExactJSON<WorkflowRead>(r))
           .then((d) => {
             if (disposed || s.ws !== ws || !d.graph) return;
             const local =
@@ -130,13 +156,15 @@ export function useWorkflowFile(opts: {
               s.saved = options.current.snapshot;
               setStatus("saved");
               waiters.current.splice(0).forEach((w) => w.resolve());
+            } else if (!local.length && d.saving) {
+              setStatus("saving");
             }
             bumpSync((n) => n + 1);
           })
           .catch((e) => fail(String(e)));
       };
       ws.onmessage = (event) => {
-        const frame = JSON.parse(event.data);
+        const frame = parseExactJSON(event.data) as { kind: string; payload: any };
         if (frame.kind !== "workflow_changed") return;
         const p = frame.payload;
         if (p.id !== options.current.id) return;
@@ -231,9 +259,73 @@ export function useWorkflowFile(opts: {
       disposed = true;
       s.disposed = true;
       clearTimeout(timer);
+      if (dragTimer.current) {
+        clearTimeout(dragTimer.current);
+        dragTimer.current = null;
+      }
       s.ws?.close();
     };
   }, [opts.id, fail]);
+  // Reconcile stuck "saving" state if a `saved: true` broadcast was missed
+  // across a WS reconnect or delayed server flush.
+  useEffect(() => {
+    if (!opts.id || !opts.enabled || status !== "saving") return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = () => {
+      const s = state.current;
+      if (cancelled || s.disposed || s.pending || syncing.current || !options.current.id) {
+        if (!cancelled) timer = setTimeout(check, 3000);
+        return;
+      }
+      fetch(workflowDraftUrl(options.current.id))
+        .then((r) => (r.ok ? readExactJSON<WorkflowRead>(r) : null))
+        .then((d) => {
+          if (cancelled || !d?.graph) return;
+          const st = state.current;
+          if (st.pending || syncing.current) {
+            timer = setTimeout(check, 3000);
+            return;
+          }
+          const current = options.current.snapshot
+            ? (JSON.parse(options.current.snapshot) as DocumentState)
+            : null;
+          if (!d.saving && (d.rev ?? 0) === st.rev && current && st.base && !diffDocument(st.base, current).length) {
+            st.saved = options.current.snapshot;
+            setStatus("saved");
+            waiters.current.splice(0).forEach((w) => w.resolve());
+            return;
+          }
+          if (!d.saving && (d.rev ?? 0) !== st.rev) {
+            const local = st.base && current ? diffDocument(st.base, current) : [];
+            st.base = { name: d.name, graph: d.graph };
+            st.rev = d.rev ?? 0;
+            if (local.length) {
+              options.current.adopt(applyOps(st.base, local));
+              flush.current(true);
+            } else {
+              if (current && diffDocument(current, st.base).length) {
+                st.baselineNext = true;
+                options.current.adopt(st.base);
+              }
+              st.saved = options.current.snapshot;
+              setStatus("saved");
+              waiters.current.splice(0).forEach((w) => w.resolve());
+              return;
+            }
+          }
+          timer = setTimeout(check, 3000);
+        })
+        .catch(() => {
+          if (!cancelled) timer = setTimeout(check, 3000);
+        });
+    };
+    timer = setTimeout(check, 3000);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [opts.id, opts.enabled, status]);
   useEffect(() => {
     const s = state.current;
     if (!opts.snapshot || !s.base) return;
@@ -261,7 +353,7 @@ export function useWorkflowFile(opts: {
     return () => window.removeEventListener("beforeunload", onUnload);
   }, []);
   const save = useCallback(async () => {
-    flush.current();
+    flush.current(true);
     const s = state.current;
     if (!s.pending && s.saved === options.current.snapshot) return;
     await new Promise<void>((resolve, reject) => {

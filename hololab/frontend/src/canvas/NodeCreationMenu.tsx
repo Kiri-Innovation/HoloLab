@@ -102,7 +102,7 @@ export function NodeCreationMenu({ catalog, anchor, onCreate, onClose }: {
             aria-selected={node === active} className="hl-node-creation-option"
             style={{ paddingLeft: 20 + node.depth * 12 }}
             onMouseMove={() => setSelected(node.path)} onClick={() => onCreate(node)}
-            title={node.kind === "leaf" ? node.pack.description ?? undefined : "Preview an input artifact"}>
+            title={node.kind === "leaf" ? node.pack.description ?? undefined : node.kind === "comment" ? "Standalone canvas comment card" : "Preview an input artifact"}>
             <span>{node.kind === "leaf" ? (node.pack.name === ASSEMBLE ? "array-assemble" : node.pack.name.replace("@builtin/constant-", "")) : node.label}</span>
             {node.kind === "leaf" && <small>v{node.pack.version}</small>}
           </div>

@@ -1,17 +1,23 @@
 """Draft evidence selection; never changes frozen run membership."""
 
 import asyncio
+import json
 import time
+from collections import defaultdict
+from functools import partial
+
+from anyio import to_thread
+from fastapi import HTTPException
 
 from hololab.constants import is_constant
 from hololab.gateway.adoption_evidence import verified_adoptions
-from hololab.gateway.parameter_comparison import parameters_equal
+from hololab.gateway.parameter_comparison import parameter_comparison_batch, parameters_equal
 from hololab.gateway.preparation import (
     changed_nodes,
     comparison_params,
     historical_execution,
 )
-from hololab.gateway.workflows import downstream_closure, topological_order
+from hololab.gateway.workflows import downstream_closures, topological_order
 from hololab.package_identity import same_package
 
 
@@ -81,6 +87,7 @@ async def canvas_state(app, workflow_id, row):
     return await asyncio.shield(flight[1])
 
 
+@parameter_comparison_batch()
 def select_canvas_jobs(
     graph,
     candidates,
@@ -88,6 +95,7 @@ def select_canvas_jobs(
     *,
     adoptions=None,
     accepted_adoptions=None,
+    invalid_by_source=None,
 ):
     """Select one compatible generation per slot, including in-flight attempts.
 
@@ -100,13 +108,17 @@ def select_canvas_jobs(
     for sid, job in candidates:
         chosen.setdefault(job["graph_node_id"], (sid, job))
     accepted = {}
-    invalid_by_source = {}
-    for sid, (frozen, _) in sources.items():
-        dirty = changed_nodes(graph, frozen)
-        for nid in list(dirty):
-            dirty |= downstream_closure(graph, nid) | downstream_closure(frozen, nid)
-        invalid_by_source[sid] = dirty
+    if invalid_by_source is None:
+        invalid_by_source = {}
+        for sid, (frozen, _) in sources.items():
+            dirty = changed_nodes(graph, frozen)
+            dirty |= downstream_closures(graph, dirty) | downstream_closures(frozen, dirty)
+            invalid_by_source[sid] = dirty
     nodes = {n.id: n for n in graph.nodes}
+    incoming = defaultdict(list)
+    for edge in graph.edges:
+        incoming[edge.target].append(edge)
+    parents_by_source = {}
     for nid in topological_order(graph):
         if nid not in chosen:
             continue
@@ -136,15 +148,17 @@ def select_canvas_jobs(
             adopted = (adoptions or {}).get((sid, nid))
             if adopted is None:
                 continue
-        source_parents = {
-            j["graph_node_id"]: j
-            for j in sorted(source_jobs, key=lambda j: (j.get("created_ts", 0), j["job_id"]))
-            if not j.get("parent_job_id")
-        }
+        if sid not in parents_by_source:
+            parents_by_source[sid] = {
+                j["graph_node_id"]: j
+                for j in sorted(source_jobs, key=lambda j: (j.get("created_ts", 0), j["job_id"]))
+                if not j.get("parent_job_id")
+            }
+        source_parents = parents_by_source[sid]
         valid = True
         inputs = {}
-        for edge in graph.edges:
-            if edge.target != nid or is_constant(nodes[edge.source]):
+        for edge in incoming[nid]:
+            if is_constant(nodes[edge.source]):
                 continue
             upstream = accepted.get(edge.source)
             recorded = source_parents.get(edge.source)
@@ -198,7 +212,26 @@ def select_canvas_jobs(
     return result
 
 
-async def canvas_jobs(app, workflow_id, graph, *, accepted_adoptions=None):
+async def canvas_jobs(
+    app, workflow_id, graph, *, accepted_adoptions=None, for_display=False, required_slots=None
+):
+    graph_slots = {node.id for node in graph.nodes}
+    live_slots = graph_slots
+    if required_slots is not None:
+        # Retained results still need their exact upstream generations.
+        incoming = defaultdict(set)
+        for edge in graph.edges:
+            incoming[edge.target].add(edge.source)
+        live_slots = graph_slots & required_slots
+        pending = list(live_slots)
+        while pending:
+            upstream = (incoming[pending.pop()] & graph_slots) - live_slots
+            live_slots.update(upstream)
+            pending.extend(upstream)
+    if not live_slots:
+        return []
+    # Both callers use the same evidence-only projection; this keyword
+    # remains compatible with the deployed display caller.
     # Rank all history without a UI-sized window. Only hydrate snapshots that
     # supply a winning parent, not every snapshot's handles.
     async with (
@@ -211,48 +244,129 @@ async def canvas_jobs(app, workflow_id, graph, *, accepted_adoptions=None):
                    ORDER BY s.created_ts DESC, j.created_ts DESC, j.job_id DESC) rn
           FROM snapshot_jobs sj JOIN snapshots s ON s.snapshot_id=sj.snapshot_id
           JOIN jobs j ON j.job_id=sj.job_id
-          WHERE s.workflow_id=? AND j.parent_job_id IS NULL
+          WHERE s.workflow_id=? AND s.case_id IS NULL AND j.parent_job_id IS NULL
+            AND sj.graph_node_id IN (SELECT value FROM json_each(?))
         ) SELECT snapshot_id, graph_node_id, job_id FROM ranked WHERE rn=1
     """,
-            (workflow_id,),
+            (workflow_id, json.dumps(sorted(live_slots))),
         ) as cur,
     ):
         rows = await cur.fetchall()
 
-    async def load_source(sid):
-        # Every candidate snapshot is independent here.  This used to load
-        # them serially (snapshot -> historical graph -> jobs for each sid),
-        # making a fork's materialization scale with the number of historical
-        # branches.  Parallel reads preserve the exact selection algorithm
-        # below while removing that artificial round-trip chain.
-        snapshot, jobs = await asyncio.gather(
-            app.state.workflows.get_snapshot(sid),
-            app.state.jobs_store.list_by_snapshot(sid),
-        )
-        return sid, (await historical_execution(app, snapshot), jobs)
+    # A removed slot cannot supply a current candidate. Keep complete
+    # membership in each retained source so provenance checks still see all
+    # of its original upstream jobs and shards.
+    source_ids = list(dict.fromkeys(row[0] for row in rows))
 
-    sources = dict(await asyncio.gather(*(load_source(sid) for sid in {row[0] for row in rows})))
+    snapshots, jobs = await asyncio.gather(
+        app.state.workflows.get_snapshots_for_selection(source_ids),
+        app.state.jobs_store.list_by_snapshots(source_ids),
+    )
+    # Legacy graphs can await their original job evidence. Keep those
+    # lookups independent even though the initial hydration is batched.
+    frozen = await asyncio.gather(
+        *(historical_execution(app, snapshots[sid], for_selection=True) for sid in source_ids)
+    )
+    sources = {
+        sid: (frozen_graph, jobs[sid]) for sid, frozen_graph in zip(source_ids, frozen, strict=True)
+    }
     candidates = []
     for sid, _nid, jid in rows:
         job = next((j for j in sources[sid][1] if j["job_id"] == jid), None)
         if job:
             candidates.append((sid, job))
     adoptions = await verified_adoptions(app, workflow_id, graph, candidates, sources)
-    return select_canvas_jobs(
-        graph, candidates, sources, adoptions=adoptions, accepted_adoptions=accepted_adoptions
+    # Only immutable history and request-local projections enter the worker.
+    # Registration, adoption verification and snapshot commits stay on the loop.
+    return await to_thread.run_sync(
+        partial(
+            select_canvas_jobs,
+            graph,
+            candidates,
+            sources,
+            adoptions=adoptions,
+            accepted_adoptions=accepted_adoptions,
+        )
     )
 
 
-async def materialize_current_results(app, workflow_id, graph, snapshot_id, *, cleared):
-    """Make one new snapshot's membership match the canvas result set.
+async def _fork_parent_version(conn, workflow_id, parent_id):
+    rows = await conn.execute_fetchall(
+        "SELECT graph_json FROM snapshots WHERE workflow_id=? AND snapshot_id=?",
+        (workflow_id, parent_id),
+    )
+    if not rows:
+        raise HTTPException(409, "Fork parent was removed")
+    membership = await conn.execute_fetchall(
+        """
+        SELECT sj.graph_node_id,j.job_id,j.state
+        FROM snapshot_jobs sj JOIN jobs j USING (job_id)
+        WHERE sj.snapshot_id=? ORDER BY sj.graph_node_id,j.job_id
+        """,
+        (parent_id,),
+    )
+    return rows[0][0], membership
 
-    ``canvas_jobs`` is the pre-existing authority for a node's *current
-    effective result*.  A run clears its requested topology region; every
-    other completed effective result, including one selected from a sibling
-    branch, is attributed to the new snapshot by original job id.
-    """
+
+async def fork_parent_members(app, workflow_id, graph, baseline, frozen, cleared, changed):
+    """Read one parent version, and return a guard for publishing that exact view."""
+    parent_id = baseline.snapshot_id
+    async with app.state.db.read() as conn:
+        version = await _fork_parent_version(conn, workflow_id, parent_id)
+        if version[0] != baseline.stored_graph_json:
+            raise HTTPException(409, "Fork parent changed")
+        hydrated = await app.state.jobs_store.list_by_snapshots(
+            [parent_id], connection=conn, members_only=True,
+        )
+    jobs = hydrated[parent_id]
+    sources = {parent_id: (frozen, jobs)}
+    newest = {}
+    for job in sorted(jobs, key=lambda entry: (entry["created_ts"], entry["job_id"])):
+        if not job.get("parent_job_id"):
+            newest[job["graph_node_id"]] = job
+    candidates = [
+        (parent_id, job)
+        for job in newest.values()
+        if "deleted" not in job.get("output_handle_states", {}).values()
+    ]
+    verified = await verified_adoptions(app, workflow_id, graph, candidates, sources)
+    accepted_adoptions = {}
+    selected = await to_thread.run_sync(partial(
+        select_canvas_jobs, graph, candidates, sources,
+        adoptions=verified, accepted_adoptions=accepted_adoptions,
+        invalid_by_source=None if changed is None else {parent_id: changed},
+    ))
+    inherited = {
+        slot: receipt for slot, receipt in accepted_adoptions.items() if slot not in cleared
+    }
+    # Keep the actual parent membership, including a legacy explicit reference.
+    # Never turn a reference into a new attribution to an absent origin.
+    members = [
+        (job["job_id"], job["graph_node_id"])
+        for job in selected if job["graph_node_id"] not in cleared
+    ]
+
+    async def check_version(conn):
+        if await _fork_parent_version(conn, workflow_id, parent_id) != version:
+            raise HTTPException(409, "Fork parent changed")
+        if inherited:
+            latest = await verified_adoptions(
+                app, workflow_id, graph, candidates, sources, connection=conn,
+            )
+            if any(latest.get((parent_id, slot)) != receipt for slot, receipt in inherited.items()):
+                raise HTTPException(409, "Fork adoption changed")
+
+    ready_slots = {
+        job["graph_node_id"] for job in selected
+        if not job.get("parent_job_id") and job["state"] == "done"
+        and job["graph_node_id"] not in cleared
+    }
+    return members, inherited, ready_slots, check_version
+
+
+async def materialization_members(app, selected, cleared):
+    """Resolve inherited membership to original producer IDs."""
     cleared = set(cleared)
-    selected = await canvas_jobs(app, workflow_id, graph)
     parents = [
         job
         for job in selected
@@ -262,6 +376,28 @@ async def materialize_current_results(app, workflow_id, graph, snapshot_id, *, c
     # the many-to-many membership on the origin job just as rerun-from did.
     from fastapi import HTTPException
 
+    db = getattr(app.state, "db", None)
+    lineage_links: dict[str, str | None] = {}
+    if db is not None and parents:
+        pending = {job["job_id"] for job in parents}
+        async with db.read() as conn:
+            while pending:
+                batch = sorted(pending)
+                pending = set()
+                placeholders = ",".join("?" for _ in batch)
+                async with conn.execute(
+                    f"SELECT job_id, reused_from_job_id, parent_job_id FROM jobs WHERE job_id IN ({placeholders})",
+                    batch,
+                ) as cur:
+                    rows = await cur.fetchall()
+                for jid, reused, parent in rows:
+                    related = reused or parent
+                    lineage_links[jid] = related
+                    if related and related not in lineage_links:
+                        pending.add(related)
+                for jid in batch:
+                    lineage_links.setdefault(jid, None)
+
     materialized = []
     for job in parents:
         origin_id = job["job_id"]
@@ -270,24 +406,69 @@ async def materialize_current_results(app, workflow_id, graph, snapshot_id, *, c
             if origin_id in seen:
                 raise HTTPException(409, "artifact producer lineage contains a cycle")
             seen.add(origin_id)
-            origin = await app.state.jobs_store.get(origin_id)
-            related = (origin.reused_from_job_id or origin.parent_job_id) if origin else None
+            if db is not None:
+                related = lineage_links.get(origin_id)
+            else:
+                origin = await app.state.jobs_store.get(origin_id)
+                related = (origin.reused_from_job_id or origin.parent_job_id) if origin else None
             if not related:
                 break
             origin_id = related
         materialized.append({**job, "job_id": origin_id})
+    return materialized
+
+
+async def materialize_current_results(
+    app,
+    workflow_id,
+    graph,
+    snapshot_id,
+    *,
+    cleared,
+    selected=None,
+    include_outputs: bool = True,
+):
+    """Make one new snapshot's membership match the canvas result set.
+
+    ``canvas_jobs`` is the pre-existing authority for a node's *current
+    effective result*.  A run clears its requested topology region; every
+    other completed effective result, including one selected from a sibling
+    branch, is attributed to the new snapshot by original job id.
+    """
+    if selected is None:
+        selected = await canvas_jobs(app, workflow_id, graph)
+    materialized = await materialization_members(app, selected, cleared)
+    db = getattr(app.state, "db", None)
     await app.state.snapshot_jobs.attribute_many(
         snapshot_id,
         [(job["job_id"], job["graph_node_id"]) for job in materialized],
     )
+    if not include_outputs:
+        return {}
     outputs = {}
-    for job in materialized:
-        if job.get("state") != "done":
-            continue
-        produced = await app.state.handles.list_by_job(job["job_id"])
-        outputs[job["graph_node_id"]] = {
-            handle.output_port_name: handle.handle_id
-            for handle in produced
-            if handle.output_port_name
-        }
+    done_jobs = [job for job in materialized if job.get("state") == "done"]
+    if db is not None and done_jobs:
+        done_ids = sorted({job["job_id"] for job in done_jobs})
+        placeholders = ",".join("?" for _ in done_ids)
+        handles_by_job: dict[str, dict[str, str]] = {}
+        async with (
+            db.read() as conn,
+            conn.execute(
+                f"SELECT job_id, output_port_name, handle_id FROM handles WHERE job_id IN ({placeholders})",
+                done_ids,
+            ) as cur,
+        ):
+            for jid, port_name, handle_id in await cur.fetchall():
+                if port_name:
+                    handles_by_job.setdefault(jid, {})[port_name] = handle_id
+        for job in done_jobs:
+            outputs[job["graph_node_id"]] = dict(handles_by_job.get(job["job_id"], {}))
+    else:
+        for job in done_jobs:
+            produced = await app.state.handles.list_by_job(job["job_id"])
+            outputs[job["graph_node_id"]] = {
+                handle.output_port_name: handle.handle_id
+                for handle in produced
+                if handle.output_port_name
+            }
     return outputs

@@ -1,6 +1,6 @@
-# col4d/colmap4d-to-array@0.1.0
+# col4d/colmap4d-to-array@0.1.1
 
-Declares the type-owned `colmap4d/exposure_groups` view. Produces a real
+Materializes exposure groups as a real
 one-dimensional `arrayed<colmap4d>[frame]`, ordered by original int64 ns. Equal
 exposure times form one group; positions are zero based, not IMAGE_IDs.
 
@@ -28,4 +28,4 @@ Validation: `python -m unittest discover -s <this directory> -p test_convert.py`
 Requires the declared colmap4d, numpy and pillow environment. Large models use
 array/mmap records; restore currently holds concatenated/sorted point arrays in
 memory and needs substantially more than the file size. This is not a streaming
-low-memory merger. Converter copies in both providers must remain byte-identical.
+low-memory merger.

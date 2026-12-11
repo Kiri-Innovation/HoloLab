@@ -100,9 +100,18 @@ def _fake_online_node(client: TestClient) -> None:
         protocol_v=1,
     )
     client.app.state.registry._sessions[session.node_id] = session
-    client.app.state.registry.catalog_json = lambda: [
+    client.app.state.registry.catalog_json = lambda *, keys=None, sessions=None: _catalog_keys([
         {"name": name, "version": "0.1.0", "inputs": {}, "outputs": {}, "params": {}}
         for name in ("demo-echo", "demo-replacement")
+    ], keys)
+
+
+def _catalog_keys(catalog, keys):
+    from hololab.package_identity import package_key
+
+    return [
+        entry for entry in catalog
+        if keys is None or package_key(entry["name"], entry["version"]) in keys
     ]
 
 
@@ -182,6 +191,36 @@ def test_dispatch_continues_when_slot_empty(tmp_path: Path) -> None:
         members = {j["graph_node_id"]: j["job_id"] for j in detail["jobs"]}
         assert members == {"A": f"{base[:8]}-A", "B": f"{base[:8]}-B", "C": body["job_id"]}
         assert body["job_id"]  # a fresh job id was minted
+
+
+
+@pytest.mark.parametrize(("target", "recorded", "expected_scope"), [
+    ("C", ["A", "B"], {"A", "B"}),
+    ("A", [], None),
+])
+def test_continue_limits_history_to_upstream_slots(tmp_path, monkeypatch, target, recorded, expected_scope):
+    from hololab.gateway import canvas_jobs
+
+    original = canvas_jobs.canvas_jobs
+    scopes = []
+
+    async def select(*args, **kwargs):
+        scopes.append(kwargs.get("required_slots"))
+        return await original(*args, **kwargs)
+
+    graph = _linear_graph()
+    graph.nodes.append(graph.nodes[0].model_copy(update={"id": "unrelated"}))
+    with TestClient(create_app(db_path=tmp_path / "scope.sqlite")) as client:
+        _fake_online_node(client)
+        wid = "upstream-scope"
+        base = _seed_snapshot_with_jobs(
+            client, workflow_id=wid, graph=graph, done_at=[*recorded, "unrelated"],
+        )
+        monkeypatch.setattr(canvas_jobs, "canvas_jobs", select)
+        response = client.post(f"/api/workflows/{wid}/dispatch/{target}", params={"base_snapshot_id": base})
+        assert response.status_code == 200, response.text
+        assert response.json()["operation"] == "continue"
+        assert scopes == ([expected_scope] if expected_scope else [])
 
 
 def _save_draft(client: TestClient, workflow_id: str, graph: WorkflowGraph) -> None:
@@ -298,20 +337,19 @@ def test_changing_recorded_upstream_forks_then_blocks_stale_downstream(tmp_path:
         )
         assert response.status_code == 400, response.text
         assert "上游节点 'B' 没有可用于本次运行的产物" in response.json()["detail"]
-        runs = _run_ids(client, wid)
-        assert base in runs
-        child_ids = runs - {base}
-        assert len(child_ids) == 1
-        child = child_ids.pop()
+        assert _run_ids(client, wid) == {base}
+        original = client.get(f"/api/snapshots/{base}").json()
+        assert {job["graph_node_id"] for job in original["jobs"]} == {"A", "B"}
 
-        async def read_parent() -> str | None:
-            return (await client.app.state.workflows.get_snapshot(child)).parent_snapshot_id
-
-        assert client.portal.call(read_parent) == base
-        detail = client.get(f"/api/snapshots/{child}").json()
-        # The fork materialized no stale A/B output into the child, and C was
-        # never submitted because its direct input was unavailable.
-        assert detail["jobs"] == []
+        rerun = client.post(
+            f"/api/workflows/{wid}/dispatch/A", params={"base_snapshot_id": base}
+        )
+        assert rerun.status_code == 200, rerun.text
+        body = rerun.json()
+        assert body["operation"] == "fork"
+        assert body["parent_snapshot_id"] == base
+        detail = client.get(f"/api/snapshots/{body['snapshot_id']}").json()
+        assert {job["job_id"] for job in detail["jobs"]} == {body["job_id"]}
 
 
 def test_replacing_unrecorded_node_continues_same_run(tmp_path: Path) -> None:
@@ -1186,8 +1224,8 @@ def test_continue_preserves_normalized_upstream_paths(tmp_path):
         assert client.portal.call(read).graph.nodes[0].params == {"path": "/workspace/input"}
 
 
-def test_sibling_input_requires_new_membership_snapshot(tmp_path):
-    """Keep 4778241's ability to bring a valid sibling result into a new run."""
+def test_fork_does_not_automatically_import_sibling_input(tmp_path):
+    """Missing parent input fails before publishing a snapshot or dispatching."""
     with TestClient(create_app(db_path=tmp_path / "sibling.sqlite")) as client:
         _fake_online_node(client)
         wid = "sibling"
@@ -1206,17 +1244,25 @@ def test_sibling_input_requires_new_membership_snapshot(tmp_path):
         response = client.post(
             f"/api/workflows/{wid}/dispatch/C", params={"base_snapshot_id": active}
         )
-        assert response.status_code == 200, response.text
-        body = response.json()
-        assert body["operation"] == "fork"
-        assert body["parent_snapshot_id"] == active
-        detail = client.get(f"/api/snapshots/{body['snapshot_id']}").json()
-        assert {j["job_id"] for j in detail["jobs"]} == {
+        assert response.status_code == 400, response.text
+        assert "指定父快照" in response.json()["detail"]
+        assert {j["job_id"] for j in client.get(f"/api/snapshots/{active}").json()["jobs"]} == {
             f"{base[:8]}-A",
-            f"{base[:8]}-B",
-            body["job_id"],
         }
-        assert len(client.get(f"/api/snapshots/{active}").json()["jobs"]) == 1
+        assert {j["job_id"] for j in client.get(f"/api/snapshots/{base}").json()["jobs"]} == {
+            f"{base[:8]}-A", f"{base[:8]}-B",
+        }
+        assert set(_run_ids(client, wid)) == {active, base}
+        explicit = client.post(
+            f"/api/workflows/{wid}/dispatch/C", params={"base_snapshot_id": base}
+        )
+        assert explicit.status_code == 200, explicit.text
+        body = explicit.json()
+        assert body["operation"] == "fork"
+        assert body["parent_snapshot_id"] == base
+        assert {j["job_id"] for j in client.get(f"/api/snapshots/{body['snapshot_id']}").json()["jobs"]} == {
+            f"{base[:8]}-A", f"{base[:8]}-B", body["job_id"],
+        }
 
 
 def test_continue_does_not_compete_with_whole_graph_runner(tmp_path):
@@ -1268,10 +1314,10 @@ def test_environment_probe_timestamp_does_not_fork_or_lose_upstream(tmp_path):
         base = _seed_snapshot_with_jobs(
             client, workflow_id="probe-only", graph=graph, done_at=["A", "B"]
         )
-        client.app.state.registry.catalog_json = lambda: [
+        client.app.state.registry.catalog_json = lambda *, keys=None, sessions=None: _catalog_keys([
             {**pack, "environment_by_node": {"node-a": {"status": "satisfied", "checked_at": 999}}}
             for pack in catalog()
-        ]
+        ], keys)
         response = client.post(
             "/api/workflows/probe-only/dispatch/C", params={"base_snapshot_id": base}
         )
@@ -1327,3 +1373,71 @@ def test_retry_uses_code_content_not_probe_time_or_environment(tmp_path, monkeyp
         assert response.json()["operation"] == expected
         if change == "metadata":
             assert response.json()["snapshot_id"] == base
+
+
+def test_compact_prepare_keeps_token_blockers_and_dispatch_receipt(tmp_path, monkeypatch):
+    import uuid
+
+    monkeypatch.setenv("HOLOLAB_RUN_TIMING", "1")
+    app = create_app(db_path=tmp_path / "compact.sqlite")
+    with TestClient(app) as client:
+        _fake_online_node(client)
+        wid = "compact-preparation"
+        _save_draft(client, wid, _linear_graph())
+        body = {"node_id": "A"}
+        route = f"/api/workflows/{wid}/prepare"
+        full = client.post(route, json=body)
+        timing = str(uuid.uuid4())
+        run_headers = {"Origin": "http://testserver", "X-HoloLab-Timing-ID": timing}
+        compact = client.post(
+            route, json=body,
+            headers={**run_headers, "X-HoloLab-Preparation-Response": "dispatch"},
+        )
+        assert full.status_code == compact.status_code == 200
+        projected = compact.json()
+        assert set(projected) == {"token", "revision", "run_blockers", "environment_checks"}
+        assert "graph" in full.json()
+        assert "gateway;dur=" in compact.headers["Server-Timing"]
+        for key in set(projected) - {"token"}:
+            assert projected[key] == full.json()[key]
+        headers = {
+            **run_headers, "X-Preparation-Token": projected["token"],
+            "X-Request-ID": str(uuid.uuid4()), "X-HoloLab-Run-Timing": "1",
+        }
+        dispatch = f"/api/workflows/{wid}/dispatch/A?hl_timing={timing}"
+        accepted = client.post(dispatch, headers=headers)
+        assert accepted.status_code == 200, accepted.text
+        replay = client.post(dispatch, headers=headers)
+        assert replay.status_code == 200
+        assert replay.json() == accepted.json()
+        assert len(_run_ids(client, wid)) == 1
+
+
+@pytest.mark.asyncio
+async def test_fork_rolls_back_snapshot_if_producer_is_missing(tmp_path):
+    from fastapi import HTTPException
+
+    from hololab.gateway.workflows import WorkflowStore
+    from hololab.persistence.db import Database
+
+    database = Database(tmp_path / "atomic-fork.sqlite")
+    await database.open()
+    try:
+        store = WorkflowStore(database)
+        graph = WorkflowGraph()
+        draft = await store.save_draft(workflow_id=None, name="fork", graph=graph)
+        base = await store.create_snapshot(workflow_id=draft.workflow_id, graph=graph)
+        with pytest.raises(HTTPException, match="artifact producer was removed"):
+            await store.create_snapshot(
+                workflow_id=draft.workflow_id,
+                graph=graph,
+                parent_snapshot_id=base.snapshot_id,
+                inherited_members=[("missing-job", "A")],
+            )
+        async with database.read() as connection:
+            rows = await connection.execute_fetchall(
+                "SELECT snapshot_id FROM snapshots WHERE workflow_id=?", (draft.workflow_id,)
+            )
+        assert rows == [(base.snapshot_id,)]
+    finally:
+        await database.close()

@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import type { CasePreviewNodes, CasePreviewRole } from "../wire";
+import { CASE_PREVIEW_ROLES, CASE_PREVIEW_LABELS } from "./casePreviewRoles";
 
 export type NodeMenuPosition = { x: number; y: number };
 
@@ -16,6 +18,9 @@ export function NodeContextMenu({
   onRefreshVisualizations,
   canRefreshVisualizations,
   packHref,
+  nodeId,
+  casePreviewNodes,
+  onToggleCasePreview,
 }: {
   position: NodeMenuPosition;
   canRun: boolean;
@@ -29,13 +34,16 @@ export function NodeContextMenu({
   onRefreshVisualizations?: () => Promise<void>;
   canRefreshVisualizations?: boolean;
   packHref?: string;
+  nodeId?: string;
+  casePreviewNodes?: CasePreviewNodes;
+  onToggleCasePreview?: (role: CasePreviewRole) => void;
 }) {
   const menu = useRef<HTMLDivElement>(null);
   const priorFocus = useRef<HTMLElement | null>(document.activeElement instanceof HTMLElement ? document.activeElement : null);
   const pointerStartedOutside = useRef(false);
   const id = useId();
   const left = Math.max(8, Math.min(position.x, window.innerWidth - 208));
-  const top = Math.max(8, Math.min(position.y, window.innerHeight - 272));
+  const top = Math.max(8, Math.min(position.y, window.innerHeight - (onToggleCasePreview ? 344 : 272)));
   const [refreshing, setRefreshing] = useState(false);
 
   useEffect(() => {
@@ -90,6 +98,13 @@ export function NodeContextMenu({
       {onRun && <button role="menuitem" type="button" disabled={!canRun} title={hasPack ? undefined : "算法未安装，无法运行"} onClick={action(onRun)}>{running ? "停止运行" : "运行"}</button>}
       {onRefreshVisualizations && <button role="menuitem" type="button" disabled={!canRefreshVisualizations || refreshing} title={canRefreshVisualizations ? undefined : "该节点尚无可刷新的结果"} onClick={() => { void refresh().catch(() => {}); }}>{refreshing ? "刷新中…" : "刷新结果可视化"}</button>}
       {packHref && <a role="menuitem" href={packHref} target="_blank" rel="noopener" onClick={onClose}>在包管理器里查看</a>}
+      {onToggleCasePreview && CASE_PREVIEW_ROLES.map(role => {
+        const marked = casePreviewNodes?.[role] === nodeId;
+        return <button key={role} role="menuitemcheckbox" aria-checked={marked} type="button"
+          onClick={action(() => onToggleCasePreview(role))}>
+          {marked ? "取消" : "标记为"}{CASE_PREVIEW_LABELS[role]}
+        </button>;
+      })}
       <div role="separator" className="hl-node-context-menu-separator" />
       <button role="menuitem" type="button" className="hl-node-context-menu-danger" onClick={action(onDelete)}>删除</button>
     </div>,

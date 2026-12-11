@@ -18,7 +18,7 @@
 // are always up-to-date.
 
 import { createContext, useContext } from "react";
-import type { ComputeNode, VariableDeclarations } from "../wire";
+import type { CasePreviewNodes, ComputeNode, VariableDeclarations } from "../wire";
 import type { WorkflowViewerView } from "../api";
 
 export interface CanvasContextValue {
@@ -56,10 +56,13 @@ export interface CanvasContextValue {
   variables?: VariableDeclarations;
   effectiveParamsByNode?: Record<string, Record<string, unknown>>;
   onBindingChange?: (nodeId: string, name: string, variable: string | null) => void;
+  casePreviewNodes?: CasePreviewNodes;
   pinnedParams?: Record<string, string[]>;
   onParamsChange?: (nodeId: string, patch: Record<string, unknown>) => void;
   onInlineValueChange?: (nodeId: string, port: string, value: unknown) => void;
   onInspectInput?: (nodeId: string, port: string) => void;
+  /** Persist plain-text changes for standalone ``kind: "comment"`` cards. */
+  onCommentNodeChange?: (nodeId: string, comment: string | null) => void;
   /** The workflow-wide default view, read once by each viewer at open time. */
   viewer_view: WorkflowViewerView | null;
   /** True once the server lookup completed (including an empty default). */

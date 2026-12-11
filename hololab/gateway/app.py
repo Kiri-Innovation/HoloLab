@@ -22,8 +22,9 @@ from typing import Any
 
 import aiosqlite
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from starlette.middleware.gzip import GZipMiddleware
+from starlette.websockets import WebSocketState
 
 from hololab import PROTOCOL_V_MAX, PROTOCOL_V_MIN
 from hololab.gateway.derived_cache import DerivedPreviewCache
@@ -99,6 +100,8 @@ from hololab.gateway.registry import (
     reset_all_online_flags,
 )
 from hololab.gateway.run_adoption import AdoptRun, adopt, require_operator
+from hololab.gateway.run_timing import browser_timing_id, queue_job_link
+from hololab.gateway.run_timing import install as install_run_timing
 from hololab.gateway.spa_staticfiles import SPAStaticFiles
 from hololab.gateway.tunnel import TunnelConnection, TunnelRegistry
 from hololab.gateway.workflows import (
@@ -107,10 +110,8 @@ from hololab.gateway.workflows import (
     WorkflowPreconditionRequired,
     WorkflowStore,
     agent_graph_dict,
-    issues_to_json,
     packs_by_key_from_catalog,
     resolve_handle_output_tags,
-    validate_snapshot,
 )
 from hololab.logging import get_logger
 from hololab.package_identity import (
@@ -275,7 +276,7 @@ def create_app(
 
     app = FastAPI(title="HoloLab Gateway", version="0.0.1")
     app.state.run_maintenance_token = os.environ.pop("HOLOLAB_RUN_MAINTENANCE_TOKEN", None)
-    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    install_run_timing(app, db_path or gateway_sqlite_path(), os.getenv("HOLOLAB_RUN_TIMING") == "1")
 
     @app.exception_handler(sqlite3.IntegrityError)
     async def namespace_conflict(request, exc):
@@ -340,6 +341,12 @@ def create_app(
 
         if enabled():
             app.state.latency_task = asyncio.create_task(monitor_loop(), name="latency-monitor")
+        elif os.environ.get("HOLOLAB_LOOP_SAMPLES") == "1":
+            async def sample_loop():
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(monitor_loop(), timeout=900)
+
+            app.state.latency_task = asyncio.create_task(sample_loop(), name="latency-monitor")
 
         app.state.db = db
         try:
@@ -480,6 +487,7 @@ def create_app(
             lambda keys: usage_catalog_revision(app.state.registry, keys),
         )
         app.state.hub = FrontendHub()
+        await start_cases(app)
         # A gateway restart loses the in-memory fan-out pool.  Any parent
         # that was terminalised before a prior process died can therefore
         # have PENDING shard rows that no scheduler will ever dispatch.
@@ -515,6 +523,7 @@ def create_app(
         app.state.pending_path_browses = {}
         app.state.pending_parameter_preparations = {}
         app.state.pending_code_identities = {}
+        app.state.pending_case_data_identities = {}
         app.state.pending_capabilities = {}
         app.state.pending_pack_status = {}
         app.state.pending_pack_installs = {}
@@ -561,6 +570,7 @@ def create_app(
 
     @app.on_event("shutdown")
     async def _shutdown() -> None:
+        await stop_cases(app)
         app.state.workflow_files.stop_event.set()
         await app.state.workflow_files.close()
         for attr in (
@@ -592,7 +602,10 @@ def create_app(
     # Routes MUST be registered before the ``/`` static mount, since starlette
     # dispatches in registration order and a ``Mount("/")`` catches every path.
     from hololab.gateway.artifact_migrations import router as artifact_migrations_router
+    from hololab.gateway.cases import router as cases_router
+    from hololab.gateway.cases import start_cases, stop_cases
 
+    app.include_router(cases_router)
     app.include_router(artifact_migrations_router)
     app.include_router(library_management_router)
     app.include_router(library_download_router)
@@ -609,6 +622,12 @@ def create_app(
         _mount_static(app)
     else:
         _mount_dev_landing(app)
+    # The submission guard persists the JSON receipt. Compress only after
+    # that receipt has been read and stored as text.
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    from hololab.gateway.run_boundary import RunBoundary
+
+    app.add_middleware(RunBoundary, gateway=app)
     return app
 
 
@@ -1483,9 +1502,9 @@ def _mount_routes(app: FastAPI) -> None:
             if not separator or not name or not version:
                 raise HTTPException(422, "包引用必须包含名称和版本。")
             return await _catalog_with_central(
-                app, registry.catalog_json(keys={(canonical_name(name), version)})
+                app, await registry.catalog_projection(keys={(canonical_name(name), version)})
             )
-        return await _catalog_with_central(app, registry.catalog_json())
+        return await _catalog_with_central(app, await registry.catalog_projection())
 
     async def workflow_last_run(workflow_id: str) -> dict[str, Any] | None:
         """Latest snapshot and job rollup shared by Gallery and references."""
@@ -1594,6 +1613,8 @@ def _mount_routes(app: FastAPI) -> None:
                 "related": {
                     "workflow": f"/api/workflows/{row.workflow_id}",
                     "runs": f"/api/workflows/{row.workflow_id}/runs",
+                    "run_pool": f"/api/workflows/{row.workflow_id}/runs?include_cases=true",
+                    "cases": f"/api/workflows/{row.workflow_id}/cases",
                     "run": f"/api/workflows/{row.workflow_id}/run",  # POST to launch
                 },
             }
@@ -1857,7 +1878,7 @@ def _mount_routes(app: FastAPI) -> None:
                         SELECT sj.job_id, sj.snapshot_id, s.created_ts
                         FROM snapshot_jobs sj
                         JOIN snapshots s ON s.snapshot_id = sj.snapshot_id
-                        WHERE s.workflow_id = ?
+                        WHERE s.workflow_id = ? AND s.case_id IS NULL
                           AND sj.graph_node_id = ?
                         ORDER BY s.created_ts DESC
                         LIMIT 1
@@ -2187,6 +2208,9 @@ def _mount_routes(app: FastAPI) -> None:
     from hololab.gateway.submission import install_submission_guard
 
     install_submission_guard(app)
+    from hololab.gateway.preview_work import PreviewWorkBudget
+
+    app.add_middleware(PreviewWorkBudget)
 
     @app.post("/api/workflows/{workflow_id}/analyze", tags=["workflows"])
     async def analyze_workflow(workflow_id: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -2195,9 +2219,9 @@ def _mount_routes(app: FastAPI) -> None:
         if await app.state.workflows.get_draft(workflow_id) is None:
             raise HTTPException(status_code=404, detail="workflow not found")
         try:
-            return await analyze_execution(
-                app, workflow_id, WorkflowGraph.model_validate(body["graph"])
-            )
+            graph = WorkflowGraph.model_validate(body["graph"])
+            catalog = await app.state.registry.catalog_projection()
+            return await analyze_execution(app, workflow_id, graph, display_catalog=catalog)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -2235,44 +2259,54 @@ def _mount_routes(app: FastAPI) -> None:
         book: HandleBook = app.state.handles
         registry: NodeRegistry = app.state.registry
         jobs_store: JobsStore = app.state.jobs_store
-        for fact in facts:
-            handle_id = fact["handle_id"]
-            if fact["status"] != "pending" or handle_id in pending:
-                continue
-            handle = await book.get(handle_id)
-            if handle is None:
-                continue
-            pending.add(handle_id)
+        limiter = getattr(app.state, "handle_facts_backfill_limiter", None)
+        if limiter is None:
+            limiter = app.state.handle_facts_backfill_limiter = asyncio.Semaphore(2)
 
-            async def backfill(h: Handle, hid: str) -> None:
-                try:
+        async def backfill(handle_id: str) -> None:
+            try:
+                async with limiter:
+                    handle = await book.get(handle_id)
+                    if handle is None:
+                        return
                     _preview, labels, _sizes, _tags = await _resolve_handle_display_meta(
-                        h,
+                        handle,
                         registry=registry,
                         jobs_store=jobs_store,
                         workflows=app.state.workflows,
                         measure_dimensions=False,
                     )
-                    await persist(app, h, labels)
-                finally:
-                    pending.discard(hid)
+                    await persist(app, handle, labels)
+            except Exception as exc:
+                log.debug("artifact facts backfill failed", error_type=type(exc).__name__)
+            finally:
+                pending.discard(handle_id)
 
-            task = asyncio.create_task(backfill(handle, handle_id))
-            task.add_done_callback(lambda _task: None)
+        for fact in facts:
+            handle_id = fact["handle_id"]
+            if fact["status"] != "pending" or handle_id in pending:
+                continue
+            pending.add(handle_id)
+            asyncio.create_task(backfill(handle_id))
         return {"facts": facts}
 
     @app.post("/api/workflows/{workflow_id}/prepare", tags=["workflows"])
-    async def prepare_workflow(workflow_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    async def prepare_workflow(
+        workflow_id: str, body: dict[str, Any], request: Request, response: Response
+    ) -> dict[str, Any]:
+        started = time.monotonic()
         from hololab.gateway.preparation import prepare_execution
 
         row = await app.state.workflows.get_draft(workflow_id)
         if row is None:
             raise HTTPException(status_code=404, detail="workflow not found")
+        draft_ready = time.monotonic()
+        timing_id = browser_timing_id(app, request)
         graph = WorkflowGraph.model_validate(body["graph"]) if "graph" in body else row.graph
         required = (
             {body["node_id"]}
             if body.get("node_id")
-            else {n.id for n in graph.nodes if n.kind != "view"}
+            else {n.id for n in graph.nodes if n.kind not in ("view", "comment")}
         )
         try:
             prepared = await prepare_execution(
@@ -2281,9 +2315,11 @@ def _mount_routes(app: FastAPI) -> None:
                 required=required,
                 strict=bool(body.get("node_id")),
                 workflow_id=workflow_id,
+                timing_id=timing_id,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        prepared_at = time.monotonic()
         from hololab.gateway.capabilities import environment_errors
 
         errors = environment_errors(prepared.execution["environment_checks"])
@@ -2293,6 +2329,8 @@ def _mount_routes(app: FastAPI) -> None:
             if not issue.get("node_id") or issue["node_id"] in required
         )
         token = str(uuid.uuid4())
+        prepared_json = prepared.model_dump_json()
+        queued_at = time.monotonic()
 
         async def write(conn):
             await conn.execute(
@@ -2301,22 +2339,43 @@ def _mount_routes(app: FastAPI) -> None:
                     token,
                     workflow_id,
                     prepared.execution["revision"],
-                    prepared.model_dump_json(),
+                    prepared_json,
                     time.time(),
                 ),
             )
 
         await app.state.db.write(write)
-        return {
+        committed_at = time.monotonic()
+        compact = bool(body.get("node_id")) and (
+            request.headers.get("X-HoloLab-Preparation-Response") == "dispatch"
+        )
+        result = {
             "token": token,
             "run_blockers": errors,
             "environment_checks": prepared.execution["environment_checks"],
             "revision": prepared.execution["revision"],
-            "graph": prepared.model_dump(),
-            "environment_params": prepared.execution["environment_params"],
-            "sources": prepared.execution["sources"],
-            "issues": prepared.execution["issues"],
         }
+        if not compact:
+            result.update(
+                graph=prepared.model_dump(),
+                environment_params=prepared.execution["environment_params"],
+                sources=prepared.execution["sources"],
+                issues=prepared.execution["issues"],
+            )
+        finished = time.monotonic()
+        response.headers["Server-Timing"] = f"gateway;dur={(finished - started) * 1000:.1f}"
+        if timing_id:
+            log.info(
+                "preparation HTTP profile",
+                timing_id=timing_id, workflow_id=workflow_id, compact=compact,
+                draft_s=round(draft_ready - started, 4),
+                prepare_execution_s=round(prepared_at - draft_ready, 4),
+                serialize_s=round(queued_at - prepared_at, 4),
+                persist_s=round(committed_at - queued_at, 4),
+                response_projection_s=round(finished - committed_at, 4),
+                total_s=round(finished - started, 4),
+            )
+        return result
 
     @app.get("/api/workflows/{workflow_id}/viewer-view", tags=["workflows"])
     async def get_workflow_viewer_view(workflow_id: str) -> dict[str, Any]:
@@ -2706,13 +2765,34 @@ def _mount_routes(app: FastAPI) -> None:
         tags=["workflows"],
         summary="One workflow draft with agent-shaped graph (topological order + labels + topology_text).",
     )
-    async def get_workflow(workflow_id: str) -> dict[str, Any]:
+    async def get_workflow(workflow_id: str, canvas: bool = False):
+        files = app.state.workflow_files
         try:
-            row = await app.state.workflows.get_draft(workflow_id)
+            with phase("workflow_draft"):
+                if canvas:
+                    async with files.lock:
+                        row = await app.state.workflows.get_draft(workflow_id)
+                        metadata = await files.metadata(workflow_id) if row else {}
+                else:
+                    row = await app.state.workflows.get_draft(workflow_id)
         except (ValueError, OSError) as exc:
             raise HTTPException(422, f"配方文件无法打开: {exc}") from exc
         if row is None:
             raise HTTPException(status_code=404, detail="workflow not found")
+        if canvas:
+            # Use the original draft wire format, including opaque extensions.
+            # The agent response model adds derived fields and drops extensions.
+            with phase("workflow_canvas_encode"):
+                return JSONResponse(
+                    {
+                        **metadata,
+                        "workflow_id": row.workflow_id,
+                        "name": row.name,
+                        "graph": row.graph.model_dump(mode="json", exclude_none=True),
+                        "created_ts": row.created_ts,
+                        "updated_ts": row.updated_ts,
+                    }
+                )
         registry: NodeRegistry = app.state.registry
         # A canvas only needs manifests used by its own graph.  Fetching the
         # complete inventory is for the palette, which the frontend loads in
@@ -2722,18 +2802,22 @@ def _mount_routes(app: FastAPI) -> None:
             for node in row.graph.nodes
             if node.kind == "algorithm" and node.algorithm_name and node.algorithm_version
         }
-        packs_by_key = packs_by_key_from_catalog(registry.catalog_json(keys=graph_keys))
+        with phase("workflow_pack_metadata"):
+            packs_by_key = packs_by_key_from_catalog(registry.catalog_json(keys=graph_keys))
         from hololab.gateway.workflows import latest_runs_for_workflow
 
-        latest_runs = await latest_runs_for_workflow(
-            workflow_id,
-            db=app.state.db,
-            book=app.state.handles,
-            registry=registry,
-            cache=app.state.summary_cache,
-            graph=row.graph,
-            packs_by_key=packs_by_key,
-        )
+        with phase("workflow_history"):
+            latest_runs = await latest_runs_for_workflow(
+                workflow_id,
+                db=app.state.db,
+                book=app.state.handles,
+                registry=registry,
+                cache=app.state.summary_cache,
+                graph=row.graph,
+                packs_by_key=packs_by_key,
+            )
+        with phase("workflow_agent_graph"):
+            graph = agent_graph_dict(row.graph, packs_by_key, latest_runs=latest_runs)
         return {
             # Full recipe diagnostics resolve every node separately.  The
             # canvas has no consumer for them, so keep them on explicit
@@ -2742,14 +2826,14 @@ def _mount_routes(app: FastAPI) -> None:
             **await app.state.workflow_files.metadata(workflow_id),
             "workflow_id": row.workflow_id,
             "name": row.name,
-            "graph": agent_graph_dict(row.graph, packs_by_key, latest_runs=latest_runs),
+            "graph": graph,
             "created_ts": row.created_ts,
             "updated_ts": row.updated_ts,
         }
 
     @app.post("/api/workflows/{workflow_id}/reload", tags=["workflows"])
-    async def reload_workflow_file(workflow_id: str):
-        return await get_workflow(workflow_id)
+    async def reload_workflow_file(workflow_id: str, canvas: bool = False):
+        return await get_workflow(workflow_id, canvas=canvas)
 
     @app.post(
         "/api/workflows",
@@ -3029,25 +3113,13 @@ def _mount_routes(app: FastAPI) -> None:
 
         registry: NodeRegistry = app.state.registry
 
-        from hololab.gateway.array_views import compile_array_views
-
-        try:
-            execution_graph, _ = compile_array_views(row.graph, registry.catalog_json())
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        execution_graph = row.graph
 
         try:
             validate_graph_identities(execution_graph)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        # Build validation inputs from the catalog + connected sessions.
-        packs_by_key = packs_by_key_from_catalog(registry.catalog_json())
-        online_node_ids = {s.node_id for s in registry.all_sessions()}
-        packs_offered_by_node: dict[str, set[tuple[str, str]]] = {}
-        for session in registry.all_sessions():
-            packs_offered_by_node[session.node_id] = {(p.name, p.version) for p in session.packs}
-
-        from hololab.gateway.preparation import submitted_execution
+        from hololab.gateway.preparation import submitted_execution, validate_prepared_graph
         from hololab.gateway.workflows import is_task_node
 
         prepared = (
@@ -3055,28 +3127,7 @@ def _mount_routes(app: FastAPI) -> None:
             if any(is_task_node(n) for n in execution_graph.nodes)
             else execution_graph
         )
-        issues = validate_snapshot(
-            prepared,
-            packs_by_key=packs_by_key,
-            online_node_ids=online_node_ids,
-            packs_offered_by_node=packs_offered_by_node,
-        )
-        for node in prepared.nodes:
-            if node.kind == "intrinsic":
-                session = registry.get_session(node.assigned_node_id)
-                if session is not None and node.operation not in session.intrinsics:
-                    from hololab.gateway.workflows import ValidationIssue
-
-                    issues.append(
-                        ValidationIssue(
-                            where=f"node:{node.id}",
-                            message="compute node must be upgraded to support array-assemble",
-                        )
-                    )
-        if issues:
-            raise HTTPException(status_code=422, detail={"issues": issues_to_json(issues)})
-
-        from hololab.gateway.workflows import is_task_node
+        validate_prepared_graph(registry, prepared)
 
         if not any(is_task_node(n) for n in execution_graph.nodes):
             return {
@@ -3100,6 +3151,8 @@ def _mount_routes(app: FastAPI) -> None:
             prepared,
             snapshot.snapshot_id,
             cleared={node.id for node in prepared.nodes},
+            selected=[],
+            include_outputs=False,
         )
 
         async def _run() -> None:
@@ -3145,7 +3198,9 @@ def _mount_routes(app: FastAPI) -> None:
         tags=["runs"],
         summary="Every historical run of one workflow, newest first, with state rollup.",
     )
-    async def list_workflow_runs(workflow_id: str) -> list[dict[str, Any]]:
+    async def list_workflow_runs(
+        workflow_id: str, include_cases: bool = False, case_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Every historical run of one workflow, newest first.
 
         A "run" is one snapshot + all its jobs. We aggregate job states
@@ -3178,8 +3233,9 @@ def _mount_routes(app: FastAPI) -> None:
                 WITH run_snapshots AS (
                   SELECT snapshot_id, workflow_id, created_ts,
                          COALESCE(json_array_length(graph_json, '$.nodes'), 0) AS node_count,
-                         favorite, note
+                         favorite, note, case_id, parent_snapshot_id
                   FROM snapshots WHERE workflow_id=?
+                  AND (? OR case_id IS NULL) AND (? IS NULL OR case_id=?)
                 ), members AS (
                   SELECT s.snapshot_id, j.job_id, j.state
                   FROM run_snapshots s
@@ -3194,13 +3250,15 @@ def _mount_routes(app: FastAPI) -> None:
                   FROM members GROUP BY snapshot_id, state
                 )
                 SELECT s.snapshot_id, s.workflow_id, s.created_ts, s.node_count,
-                       s.favorite, s.note, e.message, c.state, c.count
+                       s.favorite, s.note, e.message, c.state, c.count,
+                       s.case_id,s.parent_snapshot_id,a.version_id,a.target_node_id,a.state
                 FROM run_snapshots s
                 LEFT JOIN snapshot_preparation_errors e ON e.snapshot_id=s.snapshot_id
                 LEFT JOIN counts c ON c.snapshot_id=s.snapshot_id
+                LEFT JOIN case_attempts a ON a.snapshot_id=s.snapshot_id
                 ORDER BY s.created_ts DESC
                 """,
-                    (workflow_id,),
+                    (workflow_id, include_cases or case_id is not None, case_id, case_id),
                 ) as cur,
             ):
                 return await cur.fetchall()
@@ -3224,6 +3282,7 @@ def _mount_routes(app: FastAPI) -> None:
                 error,
                 state,
                 count,
+                run_case_id, parent_id, version_id, target_id, attempt_state,
             ) = row
             summary = summaries.setdefault(
                 snapshot_id,
@@ -3235,6 +3294,11 @@ def _mount_routes(app: FastAPI) -> None:
                     "favorite": bool(favorite),
                     "note": note,
                     "preparation_failure": error,
+                    "case_id": run_case_id,
+                    "parent_snapshot_id": parent_id,
+                    "version_id": version_id,
+                    "target_node_id": target_id,
+                    "attempt_state": attempt_state,
                     "state_counts": {},
                 },
             )
@@ -3264,6 +3328,10 @@ def _mount_routes(app: FastAPI) -> None:
                 rollup = "pending"
             if summary["preparation_failure"]:
                 rollup = "failed"
+            if summary["attempt_state"] is not None:
+                rollup = summary["attempt_state"]
+                if rollup == "done" and summary["target_node_id"] is not None:
+                    rollup = "partial"
             out.append(
                 {
                     "snapshot_id": summary["snapshot_id"],
@@ -3278,6 +3346,9 @@ def _mount_routes(app: FastAPI) -> None:
                     ),
                     "favorite": summary["favorite"],
                     "note": summary["note"],
+                    **{key: summary[key] for key in (
+                        "case_id", "parent_snapshot_id", "version_id", "target_node_id", "attempt_state",
+                    )},
                 }
             )
         log.info(
@@ -3449,7 +3520,14 @@ def _mount_routes(app: FastAPI) -> None:
                 jobs = await store.list_by_snapshot(snapshot_id)
 
         registry: NodeRegistry = app.state.registry
-        packs_by_key = packs_by_key_from_catalog(registry.catalog_json())
+        graph_keys = {
+            (node.algorithm_name, node.algorithm_version)
+            for node in snap.graph.nodes
+            if node.kind == "algorithm" and node.algorithm_name and node.algorithm_version
+        }
+        packs_by_key = packs_by_key_from_catalog(
+            await registry.catalog_projection(keys=graph_keys)
+        )
         from hololab.gateway.workflows import latest_runs_for_snapshot
 
         latest_runs = await latest_runs_for_snapshot(
@@ -3469,6 +3547,38 @@ def _mount_routes(app: FastAPI) -> None:
             ) as cur,
         ):
             error_row = await cur.fetchone()
+        case_evidence = None
+        if snap.case_id is not None:
+            async with (
+                app.state.db.read() as conn,
+                conn.execute(
+                    "SELECT attempt_id,version_id,batch_id,case_revision,mode,target_node_id FROM case_attempts WHERE snapshot_id=?",
+                    (snapshot_id,),
+                ) as cur,
+            ):
+                if row := await cur.fetchone():
+                    case_evidence = dict(
+                        zip(("attempt_id", "version_id", "batch_id", "revision", "mode", "target_node_id"), row, strict=True)
+                    )
+            if case_evidence is not None:
+                if case_evidence["target_node_id"] is not None:
+                    case_evidence["mode"] = "manual"
+                async with (
+                    app.state.db.read() as conn,
+                    conn.execute(
+                        "SELECT graph_node_id,job_id,source_snapshot_id,source_version_id,"
+                        "origin_snapshot_id,origin_version_id,witness_sha256 "
+                        "FROM case_inherited_nodes WHERE snapshot_id=? ORDER BY graph_node_id",
+                        (snapshot_id,),
+                    ) as cur,
+                ):
+                    fields = (
+                        "graph_node_id", "job_id", "source_snapshot_id", "source_version_id",
+                        "origin_snapshot_id", "origin_version_id", "witness_sha256",
+                    )
+                    case_evidence["inherited_nodes"] = [
+                        dict(zip(fields, item, strict=True)) for item in await cur.fetchall()
+                    ]
         from hololab.gateway.preparation import snapshot_code_evidence, snapshot_variable_evidence
         from hololab.publication_notes import notes_for
 
@@ -3482,6 +3592,9 @@ def _mount_routes(app: FastAPI) -> None:
             "variable_evidence": snapshot_variable_evidence(snap.graph),
             "preparation_error": error_row[0] if error_row else None,
             "snapshot_id": snap.snapshot_id,
+            "case_id": snap.case_id,
+            "case_evidence": case_evidence,
+            "parent_snapshot_id": snap.parent_snapshot_id,
             "workflow_id": snap.workflow_id,
             "created_ts": snap.created_ts,
             "snapshot_cosmetics_atomic": True,
@@ -3513,6 +3626,8 @@ def _mount_routes(app: FastAPI) -> None:
         snap = await app.state.workflows.get_snapshot(snapshot_id)
         if snap is None:
             raise HTTPException(status_code=404, detail="snapshot not found")
+        if snap.case_id is not None:
+            raise HTTPException(409, "Case snapshots cannot overwrite the shared draft")
         if snap.workflow_id != workflow_id:
             raise HTTPException(
                 status_code=400,
@@ -3619,6 +3734,9 @@ def _mount_routes(app: FastAPI) -> None:
         if old_snap is None:
             raise HTTPException(status_code=404, detail="snapshot not found")
 
+        if old_snap.case_id is not None:
+            raise HTTPException(409, "Case snapshots only support full-graph execution")
+
         node_ids = {n.id for n in old_snap.graph.nodes}
         if graph_node_id not in node_ids:
             raise HTTPException(
@@ -3666,7 +3784,9 @@ def _mount_routes(app: FastAPI) -> None:
         from hololab.gateway.canvas_jobs import canvas_jobs, materialize_current_results
 
         accepted_adoptions = {}
-        await canvas_jobs(app, old_snap.workflow_id, frozen, accepted_adoptions=accepted_adoptions)
+        selected = await canvas_jobs(
+            app, old_snap.workflow_id, frozen, accepted_adoptions=accepted_adoptions
+        )
         # This child is an execution plan. Only its retained producers may
         # inherit adoption; the source Run's authorization stays on that Run.
         frozen.execution.pop("result_adoption", None)
@@ -3684,7 +3804,12 @@ def _mount_routes(app: FastAPI) -> None:
         )
 
         inherited_outputs = await materialize_current_results(
-            app, old_snap.workflow_id, frozen, new_snapshot.snapshot_id, cleared=to_rerun
+            app,
+            old_snap.workflow_id,
+            frozen,
+            new_snapshot.snapshot_id,
+            cleared=to_rerun,
+            selected=selected,
         )
 
         async def _run() -> None:
@@ -3734,6 +3859,7 @@ def _mount_routes(app: FastAPI) -> None:
         ),
     )
     async def dispatch_single_node(
+        request: Request,
         workflow_id: str,
         graph_node_id: str,
         base_snapshot_id: str | None = None,
@@ -3797,6 +3923,8 @@ def _mount_routes(app: FastAPI) -> None:
             )
         except DispatchError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        queue_job_link(app, request, result["job_id"])
 
         # Expose the gateway portion directly in Chromium's Network timing
         # view.  It makes a long client request distinguishable from time
@@ -4069,6 +4197,7 @@ def _mount_routes(app: FastAPI) -> None:
         algorithm_name: str | None = None,
         limit: int = 200,
         order: str = "desc",
+        include_cases: bool = True,
     ) -> list[dict[str, Any]]:
         """Filters (all optional) AND-compose. ``order=asc|desc`` (default
         desc = newest first, matching the panel + Gallery).
@@ -4091,6 +4220,7 @@ def _mount_routes(app: FastAPI) -> None:
             state=state,
             algorithm_name=algorithm_name,
             order=order,
+            include_cases=include_cases,
         )
 
     @app.post("/api/nodes/{node_id}/code-baseline", tags=["packs"])
@@ -4502,6 +4632,7 @@ async def _handle_node_socket(app: FastAPI, ws: WebSocket) -> None:
         session.intrinsics = list(payload.intrinsics)
         session.library_wakeup = payload.library_wakeup
         session.content_identity = payload.content_identity
+        session.case_data_identity = payload.case_data_identity
         session.environment_checks = payload.environment_checks
         session.registry_v1 = payload.registry_v1
         session.pack_install_v1 = payload.pack_install_v1
@@ -4534,9 +4665,15 @@ async def _handle_node_socket(app: FastAPI, ws: WebSocket) -> None:
         await asyncio.to_thread(_reload_gateway_types)
         await _reconcile_orphaned_on_register(store, hub, session, payload.running_jobs)
 
-        # Step 2: process subsequent frames until disconnect.
-        while True:
-            raw = await ws.receive_text()
+        # A concurrent sender can observe the close before the receive
+        # loop. In that case Starlette rejects another receive_text call.
+        while ws.application_state is WebSocketState.CONNECTED:
+            try:
+                raw = await ws.receive_text()
+            except RuntimeError:
+                if ws.application_state is WebSocketState.DISCONNECTED:
+                    break
+                raise
             if registry.get_session(session.node_id) is not session:
                 await ws.close()
                 break
@@ -4629,6 +4766,7 @@ async def _await_node_reply(
         "pending_path_browses",
         "pending_parameter_preparations",
         "pending_code_identities",
+        "pending_case_data_identities",
         "pending_capabilities",
         "pending_pack_status",
         "pending_pack_installs",
@@ -4699,16 +4837,23 @@ async def _resolve_handle_tags(
     job = await jobs_store.get(handle.job_id)
     if job is None:
         return list(handle.tags)
-    packs_by_key = packs_by_key_from_catalog(registry.catalog_json())
-    return await resolve_handle_output_tags(
-        workflows,
-        packs_by_key,
-        snapshot_id=job.snapshot_id,
-        workflow_id=job.workflow_id,
-        graph_node_id=job.graph_node_id,
-        port_name=handle.output_port_name,
-        raw_tags=list(handle.tags),
-    )
+    graph = await _handle_producer_graph(job, workflows)
+    if graph is None or job.graph_node_id is None:
+        return list(handle.tags)
+    node_by_id = {node.id: node for node in graph.nodes}
+    node = node_by_id.get(job.graph_node_id)
+    if node is None:
+        return list(handle.tags)
+    from hololab.gateway.array_assemble import port_view
+    from hololab.gateway.workflows import effective_output_tags
+
+    keys = _upstream_output_pack_keys(graph, node.id)
+    packs_by_key = packs_by_key_from_catalog(registry.catalog_json(keys=keys))
+    pack = port_view(node, packs_by_key)
+    if pack is None:
+        return list(handle.tags)
+    resolved = effective_output_tags(node, pack, handle.output_port_name, graph, node_by_id, packs_by_key)
+    return resolved or list(handle.tags)
 
 
 async def _resolve_handle_display_meta(
@@ -4837,15 +4982,7 @@ async def _resolve_derived_dim_labels(
         packs_by_key_from_catalog,
     )
 
-    graph = None
-    if job.snapshot_id:
-        snap = await workflows.get_snapshot(job.snapshot_id)
-        if snap is not None:
-            graph = snap.graph
-    if graph is None and job.workflow_id:
-        draft = await workflows.get_draft(job.workflow_id)
-        if draft is not None:
-            graph = draft.graph
+    graph = await _handle_producer_graph(job, workflows)
     if graph is None or job.graph_node_id is None:
         return None
 
@@ -4854,7 +4991,8 @@ async def _resolve_derived_dim_labels(
     if graph_node is None:
         return None
 
-    packs_by_key = packs_by_key_from_catalog(registry.catalog_json())
+    keys = _upstream_output_pack_keys(graph, graph_node.id)
+    packs_by_key = packs_by_key_from_catalog(registry.catalog_json(keys=keys))
     from hololab.gateway.array_assemble import port_view
 
     pack = port_view(graph_node, packs_by_key)
@@ -4873,6 +5011,37 @@ async def _resolve_derived_dim_labels(
     return effective_output_dim_labels(
         graph_node, pack, output_port_name, graph, node_by_id, packs_by_key
     )
+
+
+async def _handle_producer_graph(job: Job, workflows: WorkflowStore) -> WorkflowGraph | None:
+    if job.snapshot_id:
+        graph = await workflows.get_snapshot_preview_graph(job.snapshot_id)
+        if graph is not None:
+            return graph
+    if job.workflow_id:
+        draft = await workflows.get_draft(job.workflow_id)
+        if draft is not None:
+            return draft.graph
+    return None
+
+
+def _upstream_output_pack_keys(graph: WorkflowGraph, graph_node_id: str) -> set[tuple[str, str]]:
+    """Tags and labels only follow incoming wires from the producing node."""
+    incoming: dict[str, list[str]] = {}
+    for edge in graph.edges:
+        incoming.setdefault(edge.target, []).append(edge.source)
+    related = {graph_node_id}
+    pending = [graph_node_id]
+    while pending:
+        for parent in incoming.get(pending.pop(), ()):
+            if parent not in related:
+                related.add(parent)
+                pending.append(parent)
+    return {
+        (node.algorithm_name, node.algorithm_version)
+        for node in graph.nodes
+        if node.id in related and node.kind == "algorithm" and node.algorithm_name
+    }
 
 
 def _artifact_row_to_json(row: Any) -> dict[str, Any]:
@@ -4965,6 +5134,7 @@ async def _dispatch_node_frame(
     if kind in (
         "prepare_params_resp",
         "code_identity_resp",
+        "case_data_identity_resp",
         "capability_resp",
         "pack_status_resp",
         "pack_install_resp",
@@ -4981,6 +5151,8 @@ async def _dispatch_node_frame(
             if kind == "capability_resp"
             else app.state.pending_code_identities
             if kind == "code_identity_resp"
+            else app.state.pending_case_data_identities
+            if kind == "case_data_identity_resp"
             else app.state.pending_parameter_preparations
         )
         future = pending.get(payload.req_id)
@@ -5224,6 +5396,7 @@ async def _dispatch_node_frame(
 
     if kind == "job_done":
         assert isinstance(payload, JobDone)
+        terminal_received_ts = time.time()
         job = await store.get(payload.job_id)
         if job is None:
             return
@@ -5242,6 +5415,8 @@ async def _dispatch_node_frame(
         new = JobStateMachine.transition(job, JobState.DONE)
         kind_ev, ev_payload = event_from_transition(job, new)
         await store.update(new, kind_ev, ev_payload)
+        log.info("job terminal committed", job_id=new.job_id,
+                 frame_received_ts=terminal_received_ts, committed_ts=time.time())
         # V8 attribution: record this done job in the snapshot_jobs
         # bridge so Continue/Fork dispatch and list_by_snapshot see it.
         # ``run_snapshot`` writes the same row (belt-and-braces —
@@ -5311,7 +5486,7 @@ async def _dispatch_node_frame(
         # path — GET /api/handles/{id}, /summary, artifacts — then sees the
         # concrete class without recomputing. Skipped for concrete tags.
         resolved_tags = payload.tags
-        if payload.job_id and payload.output_port_name:
+        if "any" in payload.tags and payload.job_id and payload.output_port_name:
             job_row = await store.get(payload.job_id)
             if job_row is not None:
                 catalog_json = registry.catalog_json()
@@ -5835,6 +6010,7 @@ def _push_job_update(
         algorithm_version=job.algorithm_version,
         graph_node_id=job.graph_node_id,
         snapshot_id=job.snapshot_id,
+        case_id=hub.case_snapshots.get(job.snapshot_id) if job.snapshot_id else None,
         output_handles=output_handles,
         started_ts=job.started_ts,
         parent_job_id=job.parent_job_id,

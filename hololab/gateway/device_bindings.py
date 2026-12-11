@@ -28,23 +28,21 @@ class DeviceBindingStore:
 
     @staticmethod
     async def _read(conn, workflow_id):
-        async with conn.execute(
-            "SELECT 1 FROM workflows WHERE workflow_id=?", (workflow_id,)
-        ) as cursor:
-            if await cursor.fetchone() is None:
-                raise KeyError(workflow_id)
-        async with conn.execute(
-            "SELECT revision FROM workflow_device_binding_revisions WHERE workflow_id=?",
+        rows = await conn.execute_fetchall(
+            """SELECT COALESCE(r.revision,0), b.logical_id, b.node_id
+               FROM workflows w
+               LEFT JOIN workflow_device_binding_revisions r USING (workflow_id)
+               LEFT JOIN workflow_device_bindings b USING (workflow_id)
+               WHERE w.workflow_id=? ORDER BY b.logical_id""",
             (workflow_id,),
-        ) as cursor:
-            row = await cursor.fetchone()
-        async with conn.execute(
-            "SELECT logical_id,node_id FROM workflow_device_bindings "
-            "WHERE workflow_id=? ORDER BY logical_id",
-            (workflow_id,),
-        ) as cursor:
-            bindings = dict(await cursor.fetchall())
-        return {"workflow_id": workflow_id, "revision": row[0] if row else 0, "bindings": bindings}
+        )
+        if not rows:
+            raise KeyError(workflow_id)
+        return {
+            "workflow_id": workflow_id,
+            "revision": rows[0][0],
+            "bindings": {logical: node for _, logical, node in rows if logical is not None},
+        }
 
     async def get(self, workflow_id):
         async with self.db.read() as conn:
@@ -95,6 +93,7 @@ async def resolve_devices(
     probe=True,
     strict=True,
     fresh=True,
+    prefer_idle=True,
 ):
     """Resolve into an execution copy only; never persist an automatic assignment.
 
@@ -103,35 +102,48 @@ async def resolve_devices(
     pass the declared capability contract, and are ordered by active job count.
     """
     from hololab.gateway.capabilities import check_workflow
+    from hololab.gateway.logical_arrays import verify_execution_offer
     from hololab.gateway.workflows import WorkflowGraph, is_task_node
-    from hololab.package_identity import offered_identity
+    from hololab.package_identity import offered_identity, package_key
 
     state = (
         await DeviceBindingStore(app.state.db).get(workflow_id)
         if workflow_id
         else {"revision": None, "bindings": {}}
     )
-    async with (
-        app.state.db.read() as conn,
-        conn.execute(
-            "SELECT node_id,COUNT(*) FROM jobs "
-            "WHERE state IN ('pending','assigned','running','orphaned') "
-            "GROUP BY node_id"
-        ) as cursor,
-    ):
-        loads = dict(await cursor.fetchall())
-    sessions = sorted(
-        app.state.registry.all_sessions(), key=lambda s: (loads.get(s.node_id, 0), s.node_id)
-    )
+    tasks = [node for node in graph.nodes if is_task_node(node)]
+    operation_bindings = {}
+    source_bindings = {}
+    for node in tasks:
+        plan = getattr(node, "logical_array", None)
+        if plan:
+            operation_bindings[node.id] = plan
+            source_bindings.setdefault(plan["source_node_id"], []).append(plan)
+    bindings = state["bindings"]
+    sessions = []
+    if any(not (bindings.get(node.device) or node.assigned_node_id) for node in tasks):
+        loads = {}
+        if prefer_idle:
+            async with app.state.db.read() as conn:
+                loads = dict(await conn.execute_fetchall(
+                    "SELECT node_id,COUNT(*) FROM jobs "
+                    "WHERE state IN ('pending','assigned','running','orphaned') GROUP BY node_id"
+                ))
+        sessions = sorted(
+            app.state.registry.all_sessions(), key=lambda session: (loads.get(session.node_id, 0), session.node_id)
+        )
+
+    offerings = {}
     reports, issues, assignments, routing = {}, [], {}, {}
-    for node in graph.nodes:
-        if not is_task_node(node):
-            continue
+    for node in tasks:
         needed = required is None or node.id in required
-        bound = state["bindings"].get(node.device)
+        bound = bindings.get(node.device)
         target = bound or node.assigned_node_id
         routing[node.id] = "binding" if bound else "legacy" if target else "automatic"
         candidates = [app.state.registry.get_session(target)] if target else sessions
+        operation = operation_bindings.get(node.id)
+        if operation and not target and (producer := assignments.get(operation["source_node_id"])):
+            candidates = sorted(candidates, key=lambda session: session.node_id != producer)
         failures = []
         selected = None
         unavailable_report = None
@@ -139,18 +151,34 @@ async def resolve_devices(
             if session is None:
                 failures.append(f"compute node {target!r} is not online")
                 continue
+            try:
+                for plan in source_bindings.get(node.id, ()):
+                    verify_execution_offer(plan, session)
+                if operation is not None:
+                    verify_execution_offer(operation, session)
+            except ValueError as exc:
+                failures.append(f"{session.node_id}: {exc}")
+                continue
             if node.kind == "intrinsic":
                 if node.operation not in session.intrinsics:
                     failures.append(f"{session.node_id}: operation {node.operation} unavailable")
                     continue
             else:
+                cached = offerings.get(id(session))
+                if cached is None or cached[0] is not session.packs:
+                    by_key = {}
+                    for pack in session.packs:
+                        by_key.setdefault(package_key(pack.name, pack.version), []).append(pack)
+                    cached = session.packs, by_key
+                    offerings[id(session)] = cached
+                matching = cached[1].get(package_key(node.algorithm_name, node.algorithm_version), ())
                 try:
-                    offered_identity(session.packs, node.algorithm_name, node.algorithm_version)
+                    offered_identity(matching, node.algorithm_name, node.algorithm_version)
                 except ValueError as exc:
                     failures.append(f"{session.node_id}: {exc}")
                     continue
-            candidate = node.model_copy(update={"assigned_node_id": session.node_id})
             if needed and probe and node.kind == "algorithm" and not target:
+                candidate = node.model_copy(update={"assigned_node_id": session.node_id})
                 checked = await check_workflow(app, WorkflowGraph(nodes=[candidate]), fresh=fresh)
                 report = checked[node.id]
                 if report["status"] in ("missing", "unknown"):

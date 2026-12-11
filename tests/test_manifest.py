@@ -374,3 +374,20 @@ def test_output_tags_from_rejects_unknown_input(tmp_path: Path) -> None:
     data["outputs"] = {"model": {"tags": ["stg_model"], "tags_from": "nonexistent"}}
     with pytest.raises(ValueError, match="tags_from"):
         load_manifest(_write(tmp_path, data))
+
+
+def test_manifest_reuses_parse_only_for_the_same_raw_bytes(tmp_path):
+    import os
+
+    path = _write(tmp_path, VALID_MANIFEST)
+    original = load_manifest(path)
+    assert load_manifest(path, previous=original) is original
+    stamp = path.stat()
+    _write(tmp_path, {**VALID_MANIFEST, "description": "An edited declaration."})
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    updated, sha = load_manifest(path, previous=original)
+    assert updated.description == "An edited declaration."
+    assert sha != original[1]
+    path.write_text("[malformed")
+    with pytest.raises(ValueError, match="YAML parse error"):
+        load_manifest(path, previous=original)

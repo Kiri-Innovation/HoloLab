@@ -45,10 +45,11 @@ from typing import Any
 from fastapi import FastAPI
 
 from hololab.array_positions import decode_position, encode_position, enumerate_array_entries
+from hololab.gateway.case_reuse import CaseReuse
 from hololab.gateway.handles import Handle, HandleBook
 from hololab.gateway.hub import FrontendHub
 from hololab.gateway.jobs import Job, JobState, JobStateMachine, event_from_transition
-from hololab.gateway.parameter_comparison import requests_equal
+from hololab.gateway.parameter_comparison import requests_equal, strict_value_equal
 from hololab.gateway.registry import JobsStore, NodeRegistry, SnapshotJobsStore
 from hololab.gateway.workflows import (
     GraphNode,
@@ -92,6 +93,8 @@ async def run_snapshot(
     job_timeout_s: float = 24 * 3600,
     skip_graph_nodes: set[str] | None = None,
     seed_outputs: dict[str, dict[str, str]] | None = None,
+    case_reuse: CaseReuse | None = None,
+    on_job=None,
 ) -> list[str]:
     """Execute a snapshot end-to-end. Returns the list of job ids in order.
 
@@ -169,6 +172,7 @@ async def run_snapshot(
                 input_handles=input_handles,
                 graph=graph,
                 job_timeout_s=job_timeout_s,
+                on_job=on_job,
             )
             job_ids.append(parent_job_id)
             # Attribution already written at parent-job creation inside
@@ -178,6 +182,12 @@ async def run_snapshot(
             outputs_by_graph_node[graph_node_id] = parent_outputs
             continue
 
+        witness = None
+        if case_reuse is not None and gnode.kind == "algorithm":
+            inherited, witness = await case_reuse.before(gnode, pack_entry, input_handles)
+            if inherited is not None:
+                outputs_by_graph_node[graph_node_id] = inherited
+                continue
         job_id = await _dispatch_job(
             registry=registry,
             store=store,
@@ -189,6 +199,8 @@ async def run_snapshot(
             pack_entry=pack_entry,
             snapshot_jobs=snapshot_jobs,
         )
+        if on_job is not None:
+            on_job(job_id)
         job_ids.append(job_id)
 
         # Wait for terminal state.
@@ -204,7 +216,10 @@ async def run_snapshot(
         # needed here — the sequential runner's downstream nodes will see
         # the attributed row + the now-DONE state via ``get_job_at`` +
         # ``jobs_store.get``.
-        outputs_by_graph_node[graph_node_id] = await _collect_output_handles(handles, job_id)
+        outputs = await _collect_output_handles(handles, job_id)
+        outputs_by_graph_node[graph_node_id] = outputs
+        if case_reuse is not None and witness is not None:
+            await case_reuse.after(gnode, pack_entry, job_id, input_handles, outputs, witness)
 
     return job_ids
 
@@ -882,6 +897,7 @@ async def _run_fanout_node(
     input_handles: dict[str, str],
     job_timeout_s: float,
     graph: WorkflowGraph | None = None,
+    on_job=None,
 ) -> tuple[str, dict[str, str]]:
     """Blocking fan-out — used by :func:`run_snapshot` where the caller
     waits for every shard to finish before proceeding to the next node.
@@ -899,6 +915,8 @@ async def _run_fanout_node(
         input_handles=input_handles,
         graph=graph,
     )
+    if on_job is not None:
+        on_job(plan.parent_job.job_id)
     outputs = await _execute_fanout_body(
         app,
         snapshot_id=snapshot_id,
@@ -1436,6 +1454,15 @@ async def _dispatch_job(
     if gnode.kind == "intrinsic" and gnode.operation not in session.intrinsics:
         raise WorkflowRunError("compute node must be upgraded to support array-assemble")
 
+    logical_array = getattr(gnode, "logical_array", None)
+    if logical_array:
+        from hololab.gateway.logical_arrays import verify_execution_offer
+
+        try:
+            logical_array = verify_execution_offer(logical_array, session)
+        except ValueError as exc:
+            raise WorkflowRunError(str(exc)) from exc
+
     wire_name, wire_version = (
         (gnode.algorithm_name, gnode.algorithm_version)
         if gnode.kind == "intrinsic"
@@ -1456,22 +1483,16 @@ async def _dispatch_job(
         input_handles=input_handles,
         graph_node_id=gnode.id,
     )
-    await store.create(job)
-    await store.set_code_identity(job.job_id, gnode.code_identity)
-    # Attribute at creation, not at DONE (see the block comment on the
-    # ``snapshot_jobs`` parameter above). Skipped when the caller didn't
-    # pass a store — ad-hoc jobs typically don't belong to a snapshot.
-    if snapshot_jobs is not None:
-        await snapshot_jobs.attribute(snapshot_id, job.job_id, gnode.id)
+    assigned = await store.create_assigned(
+        job, node_id=session.node_id, code_identity=gnode.code_identity,
+        attribute=snapshot_jobs is not None,
+    )
     _push_update(hub, job)
-
-    assigned = JobStateMachine.transition(job, JobState.ASSIGNED, node_id=session.node_id)
-    kind, payload = event_from_transition(job, assigned)
-    await store.update(assigned, kind, payload)
     _push_update(hub, assigned)
 
     assign_msg = JobAssign(
         code_identity=gnode.code_identity,
+        logical_array=logical_array,
         job_id=assigned.job_id,
         workflow_id=assigned.workflow_id,
         algorithm_name=wire_name,
@@ -1653,7 +1674,7 @@ async def _dispatch_graph_node(
 
     started = time.monotonic()
     spans: dict[str, float] = {}
-    from hololab.gateway.workflows import WorkflowStore, downstream_closure
+    from hololab.gateway.workflows import WorkflowStore, downstream_closure, downstream_closures
 
     snapshot_jobs: SnapshotJobsStore = app.state.snapshot_jobs
     workflows_store: WorkflowStore = app.state.workflows
@@ -1670,7 +1691,9 @@ async def _dispatch_graph_node(
     if is_constant(gnode):
         raise DispatchError("常量无需运行, 请运行消费节点")
     if gnode.kind not in ("algorithm", "intrinsic"):
-        raise DispatchError(f"graph node {graph_node_id!r} is a view and cannot be dispatched")
+        raise DispatchError(
+            f"graph node {graph_node_id!r} is a {gnode.kind} and cannot be dispatched"
+        )
 
     from hololab.gateway.preparation import (
         changed_nodes,
@@ -1684,20 +1707,46 @@ async def _dispatch_graph_node(
     lineage_spans: dict[str, float] = {}
     lineage_started = time.monotonic()
     baseline = await workflows_store.get_snapshot(base_snapshot_id) if base_snapshot_id else None
+    if baseline and baseline.case_id is not None:
+        raise DispatchError("Case snapshots only support full-graph execution")
     if base_snapshot_id and (baseline is None or baseline.workflow_id != workflow_id):
         raise DispatchError("base snapshot does not belong to this workflow")
-    frozen_base = await historical_execution(app, baseline) if baseline else None
+    frozen_base = await historical_execution(app, baseline, for_selection=True) if baseline else None
     lineage_spans["baseline_load"] = time.monotonic() - lineage_started
     decision_started = time.monotonic()
-    comparison = prepared.model_copy(deep=True)
+    decision_step_started = decision_started
+
+    def finish_decision_step(name: str) -> None:
+        nonlocal decision_step_started
+        now = time.monotonic()
+        lineage_spans[f"decision_{name}"] = now - decision_step_started
+        decision_step_started = now
+
+    existing_id, existing_state, retryable, head, frozen_case_version = (
+        await snapshot_jobs.dispatch_slot_with_head(workflow_id, base_snapshot_id, graph_node_id)
+        if base_snapshot_id
+        else (None, None, True, None, False)
+    )
+    if existing_state in (
+        JobState.PENDING,
+        JobState.ASSIGNED,
+        JobState.RUNNING,
+        JobState.ORPHANED,
+    ):
+        raise DispatchError(f"node {graph_node_id!r} already has an active job {existing_id}")
+    finish_decision_step("target_slot")
+    comparison = prepared
     if frozen_base:
         old_nodes = {n.id: n for n in frozen_base.nodes}
         before_requests = (frozen_base.execution or {}).get("requested_nodes", {})
         after_requests = (prepared.execution or {}).get("requested_nodes", {})
-        for node in comparison.nodes:
+        comparison_nodes = []
+        for node in prepared.nodes:
             if (
                 node.id != graph_node_id
                 and node.id in before_requests
+                and node.id in old_nodes
+                and not strict_value_equal(node.params, old_nodes[node.id].params)
                 and requests_equal(
                     prepared,
                     node,
@@ -1709,34 +1758,26 @@ async def _dispatch_graph_node(
             ):
                 # Only the target was path-normalized this submission. Equal
                 # effective requests retain the upstream's recorded paths.
-                node.params = old_nodes[node.id].params
+                node = node.model_copy(update={"params": old_nodes[node.id].params})
+            comparison_nodes.append(node)
+        if any(new is not old for new, old in zip(comparison_nodes, prepared.nodes, strict=True)):
+            comparison = prepared.model_copy(update={"nodes": comparison_nodes})
     changed = changed_nodes(comparison, frozen_base) if frozen_base else set()
     graph = prepared
-    existing_id = (
-        await snapshot_jobs.get_job_at(base_snapshot_id, graph_node_id)
-        if base_snapshot_id
-        else None
+    finish_decision_step("recipe_comparison")
+    # A non-retryable slot already forces a fork. Protected membership cannot
+    # change that decision or the fork's inherited-result selection.
+    protected = (
+        await jobs_store.protected_graph_nodes(base_snapshot_id)
+        if baseline and retryable and head == base_snapshot_id and not frozen_case_version
+        and not (frozen_base.execution or {}).get("result_adoption") else set()
     )
-    existing = await jobs_store.get(existing_id) if existing_id else None
-    if existing and existing.state in (
-        JobState.PENDING,
-        JobState.ASSIGNED,
-        JobState.RUNNING,
-        JobState.ORPHANED,
-    ):
-        raise DispatchError(f"node {graph_node_id!r} already has an active job {existing.job_id}")
-    retryable = existing is None or (
-        existing.state in (JobState.FAILED, JobState.CANCELLED)
-        and not await app.state.handles.list_by_job(existing.job_id)
-    )
-    members = await jobs_store.list_by_snapshot(base_snapshot_id) if baseline else []
-    # Protect every recorded attempt and its dependency facts, including failed
-    # attempts. Only untouched regions may acquire new preparation evidence.
-    protected = {j["graph_node_id"] for j in members if j.get("graph_node_id")}
+    finish_decision_step("protected_membership")
     if frozen_base:
-        for nid in list(changed):
-            changed |= downstream_closure(frozen_base, nid) | downstream_closure(prepared, nid)
-    head = await snapshot_jobs.get_latest_snapshot_for_workflow(workflow_id)
+        changed |= downstream_closures(frozen_base, changed) | downstream_closures(
+            prepared, changed
+        )
+    finish_decision_step("downstream_changes")
     # A Fork is not merely a boolean outcome: retain the first proven reason
     # on the child snapshot.  This makes an old run explainable without
     # reverse-engineering whichever live catalog happened to be available
@@ -1744,13 +1785,15 @@ async def _dispatch_graph_node(
     # is the initial snapshot).
     fork_reason: dict[str, Any] | None = None
     if baseline:
-        if head != base_snapshot_id:
+        if frozen_case_version:
+            fork_reason = {"kind": "frozen_case_version"}
+        elif head != base_snapshot_id:
             fork_reason = {"kind": "run_head_changed", "head_snapshot_id": head}
         elif not retryable:
             fork_reason = {
                 "kind": "target_slot_not_retryable",
                 "graph_node_id": graph_node_id,
-                "state": existing.state.value if existing else None,
+                "state": existing_state.value if existing_state else None,
             }
         elif changed & protected:
             fork_reason = {
@@ -1766,7 +1809,7 @@ async def _dispatch_graph_node(
     can_continue = bool(baseline and fork_reason is None)
     # Whole-graph/rerun orchestrators own their not-yet-dispatched slots too.
     # They run beyond the HTTP lock; never append into their frozen run plan.
-    if any(
+    if can_continue and any(
         not task.done()
         and task.get_name()
         in (f"hololab-run-{base_snapshot_id}", f"hololab-rerun-{base_snapshot_id}")
@@ -1775,6 +1818,7 @@ async def _dispatch_graph_node(
         can_continue = False
         if baseline and fork_reason is None:
             fork_reason = {"kind": "base_run_still_orchestrating"}
+    finish_decision_step("head_and_run_policy")
     if can_continue:
         old_packs = (frozen_base.execution or {}).get("packs", [])
         new_packs = (prepared.execution or {}).get("packs", [])
@@ -1826,7 +1870,7 @@ async def _dispatch_graph_node(
     # identity evidence in this preparation (for example a legacy/unverified
     # node).  It must not turn unrelated protected nodes into a fork.  A real
     # newly captured identity remains a strict comparison against the record.
-    if existing and retryable and frozen_base:
+    if existing_id and retryable and frozen_base:
         old_node = next(n for n in frozen_base.nodes if n.id == graph_node_id)
         new_node = next(n for n in prepared.nodes if n.id == graph_node_id)
         if new_node.code_identity is not None and _code_declaration(
@@ -1838,7 +1882,12 @@ async def _dispatch_graph_node(
                 "graph_node_id": graph_node_id,
             }
 
+    finish_decision_step("pack_and_retry_identity")
+
     from hololab.gateway.canvas_jobs import canvas_jobs
+
+    finish_decision_step("loader_setup")
+    upstream_checked = can_continue
 
     if can_continue:
         # A canvas input from a sibling branch cannot be appended over an
@@ -1850,27 +1899,39 @@ async def _dispatch_graph_node(
                 break
             upstream |= parents
         upstream.discard(graph_node_id)
-        selected = await canvas_jobs(app, workflow_id, prepared)
-        for job in selected:
-            nid = job["graph_node_id"]
-            if (
-                nid in upstream
-                and not job.get("parent_job_id")
-                and await snapshot_jobs.get_job_at(base_snapshot_id, nid) != job["job_id"]
-            ):
-                can_continue = False
-                fork_reason = {
-                    "kind": "upstream_selected_from_other_run",
-                    "graph_node_id": nid,
-                    "job_id": job["job_id"],
-                }
-                break
+        finish_decision_step("upstream_topology")
+        selected = (
+            await canvas_jobs(app, workflow_id, prepared, required_slots=upstream)
+            if upstream else []
+        )
+        finish_decision_step("upstream_history")
+        upstream_jobs = [
+            job for job in selected
+            if job["graph_node_id"] in upstream and not job.get("parent_job_id")
+        ]
+        if upstream_jobs:
+            # One read snapshot for the decision. Keep the same attribution
+            # and reuse-origin rules as the frozen input resolver.
+            async with app.state.db.read() as conn:
+                for job in upstream_jobs:
+                    nid = job["graph_node_id"]
+                    if await snapshot_jobs.get_job_at(base_snapshot_id, nid, conn=conn) != job["job_id"]:
+                        can_continue = False
+                        fork_reason = {
+                            "kind": "upstream_selected_from_other_run",
+                            "graph_node_id": nid,
+                            "job_id": job["job_id"],
+                        }
+                        break
+
+        finish_decision_step("upstream_membership")
 
     lineage_spans["continue_fork_decision"] = time.monotonic() - decision_started
     mutation_started = time.monotonic()
     materialize_s = 0.0
     input_catalog = None
     parent_snapshot_id = None
+    committed_snapshot = None
     if can_continue:
         # Constants and other dependency nodes are also frozen evidence.
         while True:
@@ -1925,35 +1986,66 @@ async def _dispatch_graph_node(
             # field on child snapshots only; a first snapshot is a normal
             # initial Continue, not a Fork to explain.
             graph.execution["fork_reason"] = fork_reason or {"kind": "unknown"}
-        accepted_adoptions = {}
-        await canvas_jobs(app, workflow_id, graph, accepted_adoptions=accepted_adoptions)
-        inherited = {
-            nid: record for nid, record in accepted_adoptions.items() if nid not in cleared
-        }
+        selection_started = time.monotonic()
+        check_parent = None
+        if baseline is not None:
+            from hololab.gateway.canvas_jobs import fork_parent_members
+
+            members, inherited, ready_slots, check_parent = await fork_parent_members(
+                app, workflow_id, graph, baseline, frozen_base, cleared,
+                changed if comparison is graph else None,
+            )
+            lineage_spans["fork_result_selection"] = time.monotonic() - selection_started
+            for edge in graph.edges:
+                if (
+                    edge.target == graph_node_id
+                    and edge.source not in ready_slots
+                    and not is_constant(node_by_id[edge.source])
+                ):
+                    raise DispatchError(
+                        f"上游节点 {edge.source!r} 没有可用于本次运行的产物。"
+                        "指定父快照中没有可用结果。"
+                        "请选择包含该上游结果的快照，或先运行上游节点。"
+                    )
+        else:
+            from hololab.gateway.canvas_jobs import materialization_members
+
+            accepted_adoptions = {}
+            selected = await canvas_jobs(
+                app, workflow_id, graph, accepted_adoptions=accepted_adoptions,
+                required_slots={node.id for node in graph.nodes} - cleared,
+            )
+            lineage_spans["fork_result_selection"] = time.monotonic() - selection_started
+            inherited = {
+                nid: record for nid, record in accepted_adoptions.items() if nid not in cleared
+            }
+            materialize_started = time.monotonic()
+            materialized = await materialization_members(app, selected, cleared)
+            members = [(job["job_id"], job["graph_node_id"]) for job in materialized]
+            materialize_s = time.monotonic() - materialize_started
         if inherited:
             graph.execution["inherited_adoptions"] = inherited
+
+        snapshot_started = time.monotonic()
         snap = await workflows_store.create_snapshot(
             workflow_id=workflow_id,
             graph=graph,
             parent_snapshot_id=parent_snapshot_id,
+            inherited_members=members,
+            check_fork_parent=check_parent,
+            inherited_write_span=lineage_spans,
+            owns_prepared_graph=True,
         )
+        lineage_spans["fork_snapshot_commit"] = time.monotonic() - snapshot_started
         lineage_spans["create_extend_snapshot"] = time.monotonic() - mutation_started
+        committed_snapshot = snap
         target_snapshot_id = snap.snapshot_id
         operation = "fork" if base_snapshot_id is not None else "continue"
-        from hololab.gateway.canvas_jobs import materialize_current_results
-
-        # This helper is intentionally only used for NEW snapshots. Existing
-        # membership must never gain a different generation from another branch.
-        materialize_started = time.monotonic()
-        await materialize_current_results(
-            app, workflow_id, graph, target_snapshot_id, cleared=cleared
-        )
-        materialize_s = time.monotonic() - materialize_started
     lineage_spans["materialize"] = materialize_s
     spans["snapshot_and_lineage"] = time.monotonic() - started - spans["submitted_execution"]
 
-    frozen_snapshot = await workflows_store.get_snapshot(target_snapshot_id)
-    graph = await historical_execution(app, frozen_snapshot)
+    frozen_snapshot = committed_snapshot or await workflows_store.get_snapshot(target_snapshot_id)
+    graph = await historical_execution(app, frozen_snapshot, for_selection=True)
     gnode = next(node for node in graph.nodes if node.id == graph_node_id)
     # All dispatch configuration comes from the selected frozen record; input bindings
     # always come from the selected immutable snapshot. Historical reruns use
@@ -2098,6 +2190,7 @@ async def _dispatch_graph_node(
         graph_node_id=graph_node_id,
         job_id=job_id,
         fork_reason=fork_reason,
+        decision_upstream_checked=upstream_checked,
         lock_wait_s=round(lock_wait_s, 4),
         total_s=round(time.monotonic() - started, 4),
         **{f"{name}_s": round(value, 4) for name, value in spans.items()},
@@ -2170,7 +2263,8 @@ async def _resolve_inputs_from_snapshot(
     # contention that made even one-input nodes spend hundreds of milliseconds
     # awaiting the database pool. Keep the exact parent-preferred selection,
     # but resolve the complete direct-upstream set through one read connection.
-    async with app.state.db.read() as conn:
+    upstream_read = app.state.db.read() if upstream_edges else contextlib.nullcontext()
+    async with upstream_read as conn:
         for edge in upstream_edges:
             source_gnode = edge.source
             async with conn.execute(
@@ -2230,7 +2324,9 @@ async def _resolve_inputs_from_snapshot(
                     )
                     if not expected or installed != [expected]:
                         raise DispatchError("Adopted producer target installation changed")
-                    effective = await canvas_jobs(app, workflow_id, graph)
+                    effective = await canvas_jobs(
+                        app, workflow_id, graph, required_slots={source_gnode}
+                    )
                     if not any(
                         j["graph_node_id"] == source_gnode and j["job_id"] == upstream_job_id
                         for j in effective
@@ -2298,13 +2394,11 @@ async def _resolve_inputs_from_snapshot(
 
     try:
         wired = await ensure_inline_inputs(app, target_snapshot_id, consumer, wired)
+        consumer_key = package_key(consumer.algorithm_name, consumer.algorithm_version)
+        if catalog is None:
+            catalog = app.state.registry.catalog_json(keys={consumer_key})
         entry = next(
-            (
-                p
-                for p in (catalog if catalog is not None else app.state.registry.catalog_json())
-                if package_key(p["name"], p["version"])
-                == package_key(consumer.algorithm_name, consumer.algorithm_version)
-            ),
+            (p for p in catalog if package_key(p["name"], p["version"]) == consumer_key),
             None,
         )
         if entry:

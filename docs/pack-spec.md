@@ -596,6 +596,14 @@ params:
     default: "quality"
 ```
 
+An `int` parameter is a signed 64-bit integer. JSON integer values remain
+supported. Web clients use exact decimal strings for magnitudes at or above
+`2^53`, including in integer arrays and workflow variables bound to integer
+parameters. A decimal string has an optional minus sign and no leading zeros,
+fraction, exponent or whitespace. The gateway decodes it to a native integer
+before comparing effective settings or dispatching a job. Old drafts and
+snapshots with JSON integers require no rewrite.
+
 ### Native array parameters (IR semantics)
 
 Declare `type: array` and `items: int|float|bool|string|enum|path`. Values and

@@ -225,6 +225,26 @@ class HandleBook:
 
         return [self._row_to_handle(row) for row in rows]
 
+    async def list_by_jobs(self, job_ids: list[str]) -> dict[str, list[Handle]]:
+        """Read output inventories for multiple jobs from one DB snapshot."""
+        grouped: dict[str, list[Handle]] = {}
+        unique_ids = list(dict.fromkeys(job_ids))
+        if not unique_ids:
+            return grouped
+
+        async with self._db.read() as conn:
+            for offset in range(0, len(unique_ids), 500):
+                batch = unique_ids[offset : offset + 500]
+                placeholders = ",".join("?" for _ in batch)
+                async with conn.execute(
+                    f"SELECT {self._COLS} FROM handles "
+                    f"WHERE job_id IN ({placeholders}) ORDER BY created_ts",
+                    batch,
+                ) as cur:
+                    for row in await cur.fetchall():
+                        grouped.setdefault(row[2], []).append(self._row_to_handle(row))
+        return grouped
+
     async def list_by_snapshot(self, snapshot_id: str) -> list[Handle]:
         """Recorded output family membership, including inherited results."""
         from hololab.gateway.artifact_lifecycle import ArtifactIndex
@@ -338,26 +358,14 @@ class HandleBook:
         if len(workflows) != 1:
             raise ValueError("snapshot artifact counts must belong to one workflow")
         index = await ArtifactIndex.load_for_workflow(self._db, workflows[0])
-        return {
-            snapshot_id: {
-                "total": len(rows := index.logical(index.snapshot_handles(snapshot_id))),
-                "deleted": sum(handle.deleted_ts is not None for handle in rows),
-            }
-            for snapshot_id in snapshot_ids
-        }
+        return index.snapshot_artifact_counts(snapshot_ids)
 
     async def count_by_workflow_snapshots(self, workflow_id: str) -> dict[str, dict[str, int]]:
         """All run artifact counts for one workflow from one scoped survey."""
         from hololab.gateway.artifact_lifecycle import ArtifactIndex
 
         index = await ArtifactIndex.load_for_workflow(self._db, workflow_id)
-        return {
-            snapshot_id: {
-                "total": len(rows := index.logical(index.snapshot_handles(snapshot_id))),
-                "deleted": sum(handle.deleted_ts is not None for handle in rows),
-            }
-            for snapshot_id in index.snapshots
-        }
+        return index.snapshot_artifact_counts(index.snapshots)
 
 
 def _normalize_storage(raw: str | None) -> str:

@@ -54,6 +54,7 @@ export function NodeViewerFrame({
   sceneUrl,
   assetUrl,
   refreshToken = 0,
+  suppressAutoplay = false,
 }: {
   viewer: NodeViewerSpec;
   packName: string;
@@ -72,6 +73,7 @@ export function NodeViewerFrame({
   sceneUrl?: string;
   /** Type-owned viewer assets use the same message protocol and host. */
   assetUrl?: string;
+  suppressAutoplay?: boolean;
   /** Explicit node-local refresh; does not restart the live-glob poller. */
   refreshToken?: number;
 }) {
@@ -402,6 +404,7 @@ export function NodeViewerFrame({
       src={src}
       title={viewer.title ?? viewer.id}
       sandbox="allow-scripts allow-same-origin"
+      allow={suppressAutoplay ? "autoplay 'none'" : undefined}
       onLoad={() => { setLoaded(true); onFrameLoad(); connectViewerBus(); }}
       style={{ width: "100%", height: squareViewport ? "auto" : viewerHeight, aspectRatio: squareViewport ? "1 / 1" : undefined, boxSizing: "border-box", ...viewerInteractionStyle(activated && (!squareViewport || !dualFocusReady || focusDomain === 'canvas')), borderRadius: "var(--radius-sm)", display: "block", background: "#101216" }}
     />

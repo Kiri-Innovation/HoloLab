@@ -175,7 +175,16 @@ def test_resolve_workflow(tmp_path: Path) -> None:
         body = r.json()
         assert body["kind"] == "workflow"
         assert body["resource"]["name"] == "cc-e2e-refs"
-        assert "runs" in body["related"]
+        root = "/api/workflows/11111111-1111-1111-1111-111111111111"
+        assert body["related"] == {
+            "workflow": root,
+            "runs": f"{root}/runs",
+            "run": f"{root}/run",
+            "cases": f"{root}/cases",
+        }
+        cases = client.get(body["related"]["cases"])
+        assert cases.status_code == 200
+        assert [row["case_id"] for row in cases.json()["cases"]] == ["default"]
         # agent-shaped graph is present.
         assert body["resource"]["graph"]["is_dag"] is True
         assert body["resource"]["last_run"] is None

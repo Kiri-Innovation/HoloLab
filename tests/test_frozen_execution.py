@@ -245,8 +245,12 @@ def test_single_node_prepare_refreshes_evidence_before_dispatch(
             }
         )
 
-        def catalog_json():
+        def catalog_json(*, keys=None, sessions=None):
+            from hololab.package_identity import package_key
+
             pack = session.packs[0]
+            if keys is not None and package_key(pack.name, pack.version) not in keys:
+                return []
             return [
                 {
                     **deepcopy(catalog[0]),

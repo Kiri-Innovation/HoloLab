@@ -1,3 +1,8 @@
+import { BottomDock } from "./canvas/BottomDock";
+import { useDockPreference } from "./canvas/useDockPreference";
+import { initRunTiming, linkRunJob, reportRunTiming, reportRunningTiming, startRunTiming } from "./runTiming";
+import { parseExactJSON } from "./exactIntegers";
+import { CasesMatrix, CaseSelector, DEFAULT_CASE, useCases } from "./canvas/Cases";
 import { listWorkflowRuns } from "./api";
 import { capturePersistedInterface, readInterface, recoverHistoricalInterface } from "./canvas/interfaceSnapshot";
 import { WorkflowDevices, useWorkflowDevices, logicalDevices, deviceRoute } from "./canvas/WorkflowDevices";
@@ -65,6 +70,7 @@ import type {
   NodeOfflinePayload,
   NodeOnlinePayload,
   PreviewReadyPayload,
+  CasePreviewNodes,
   SnapshotDetail,
   SnapshotJob,
   WorkflowGraph,
@@ -74,7 +80,6 @@ import {
   dispatchNode,
   getComputeNodes,
   getJob,
-  getCanvasState,
   getHandle,
   invalidateTypeMetadata,
   getHandleFacts,
@@ -82,7 +87,7 @@ import {
   getPackCatalog,
   getRecentJobs,
   getSnapshot,
-  getWorkflow,
+  getWorkflowDraft,
   getWorkflowViewerView,
   rerunFromNode,
   runWorkflow,
@@ -110,12 +115,16 @@ import {
   type RunNodeDetail,
 } from "./canvas/AlgorithmNode";
 import type { LiveViewerFrame } from "./canvas/NodeViewerFrame";
+import { CommentNode, type CommentNodeData } from "./canvas/CommentNode";
 import { ViewNode, type ViewNodeData } from "./canvas/ViewNode";
 import { NodeCommentField, normalizeNodeComment } from "./canvas/NodeCommentBanner";
 import { canvasDocumentTitle, DEFAULT_DOCUMENT_TITLE } from "./documentTitle";
 import {
   algorithmDataForNode,
   algorithmNodeData,
+  commentNodeData,
+  isCommentGraphNode,
+  isNonExecutingGraphNode,
   isViewGraphNode,
 } from "./canvas/nodeMeta";
 import { Artifacts } from "./Artifacts";
@@ -171,7 +180,7 @@ import {
   type RecentJobRow,
 } from "./canvas/RecentJobsPanel";
 
-const NODE_TYPES = { algorithm: ExecutableNode, view: ViewNode };
+const NODE_TYPES = { algorithm: ExecutableNode, view: ViewNode, comment: CommentNode };
 
 // Cheap value-level equality for the aggregated NodeRuntime so the
 // setNodes runtime-sync effect can keep node identity stable across
@@ -413,9 +422,8 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   const leftDock = useResizableSlot("hl-layout-left", 300, 180, 420);
   const rightDock = useResizableSlot("hl-layout-inspector-right", 380, 320, 400);
   const bottomDock = useResizableSlot("hl-layout-bottom", 400, 160, Number.POSITIVE_INFINITY);
-  const [bottomTab, setBottomTab] = useState<"pulse" | "jobs">("pulse");
   const [rightTab, setRightTab] = useState<"inspector" | "runs">("runs");
-  const [leftTab, setLeftTab] = useState<"workflow" | "packs">("packs");
+  const [leftTab, setLeftTab] = useDockPreference("hl-layout-left-tab", ["workflow", "packs"] as const, "workflow");
   const [minimapOpen, setMinimapOpen] = useState(false);
 
   // Bumped by the WS lifecycle on true reconnects (previously connected →
@@ -444,7 +452,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // gateway across history after configuration and upstream provenance checks.
   // jobsById is the independent recent activity feed.
   const [latestSnapshotJobs, setLatestSnapshotJobs] = useState<SnapshotJob[]>([]);
-  const [canvasJobs, setCanvasJobs] = useState<CanvasJob[]>([]);
+  const [ordinaryCanvasJobs, setCanvasJobs] = useState<CanvasJob[]>([]);
   const [previewLoadingByGraphNode, setPreviewLoadingByGraphNode] = useState<Record<string, Record<string, boolean>>>({});
   const [previewFactsPendingByGraphNode, setPreviewFactsPendingByGraphNode] = useState<Record<string, Record<string, boolean>>>({});
   const [previewFactsFailedByGraphNode, setPreviewFactsFailedByGraphNode] = useState<Record<string, Record<string, string>>>({});
@@ -468,7 +476,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   //     shard array is non-empty.
   //   * previewOpenByGraphNode: which drawer is currently expanded per node
   //     (null / missing = collapsed).
-  const [previewsByGraphNode, setPreviewsByGraphNode] = useState<
+  const [storedPreviewsByGraphNode, setPreviewsByGraphNode] = useState<
     Record<string, Record<string, PreviewTarget>>
   >({});
   const [previewShardsByGraphNode, setPreviewShardsByGraphNode] = useState<
@@ -495,18 +503,6 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // protects every event source (context menu and preview controls included)
   // before React has committed the optimistic state.
   const dispatchInFlightByGraphNodeRef = useRef(new Set<string>());
-  // Used only for user-visible timing diagnostics. The REST acknowledgement
-  // creates the row, while the later RUNNING WS frame is the truthful blue
-  // state; retaining both timestamps exposes any gap between them.
-  const dispatchResponseAtByJobIdRef = useRef<Record<string, number>>({});
-  // Physical input time travels with a run through the DOM event bridge. It
-  // lets the RUNNING/paint diagnostic include time lost before App's handler
-  // was even scheduled, rather than pretending that the handler was the click.
-  const dispatchInputAtByJobIdRef = useRef<Record<string, number>>({});
-  // RUNNING may win the race against the initiating tab's REST response. Keep
-  // the input time by graph node for that short interval, then bind it to the
-  // authoritative job id as soon as either path identifies the job.
-  const pendingDispatchInputAtByGraphNodeRef = useRef<Record<string, number>>({});
   // A node viewer describes one execution, rather than an ever-growing
   // scrapbook of every execution of the graph node.  When a new run starts,
   // discard the previous run's restored output history before its first live
@@ -566,6 +562,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   const seededSnapshotIdRef = useRef<string | null>(null);
   const [variables, setVariables] = useState<VariableDeclarations>({});
   const [variableValues, setVariableValues] = useState<Record<string, unknown>>({});
+  const [casePreviewNodes, setCasePreviewNodes] = useState<CasePreviewNodes>({});
   const [pinnedParams, setPinnedParams] = useState<Record<string, string[]>>({});
   const [previewOpenByGraphNode, setPreviewOpenByGraphNode] = useState<
     Record<string, string | null>
@@ -576,7 +573,9 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // placeholder during that window instead of the flicker sequence
   // "尚未运行 → 产物已被清理 → 蓝色 loading" the persisted
   // ``preview_open`` slot produced on every cold load.
-  const [hydrating, setHydrating] = useState<boolean>(false);
+  const [hydratingPreviews, setHydrating] = useState(false);
+  const [awaitingInitialEvidence, setAwaitingInitialEvidence] = useState(false);
+  const hydrating = awaitingInitialEvidence || hydratingPreviews;
   // Initial REST and the first WS ``node_online`` often arrive together.
   // Coalesce their catalog refreshes so the second result cannot restart the
   // workflow hydrator while its first request is still in flight.
@@ -691,7 +690,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       ws.onerror = () => ws.close();
       ws.onmessage = (evt) => {
         try {
-          const env = JSON.parse(evt.data) as Envelope;
+          const env = parseExactJSON(evt.data) as Envelope;
           handle(env);
         } catch (e) {
           console.warn("bad wire frame", e);
@@ -727,11 +726,27 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
               : next;
           return { ...prev, [nid]: trimmed };
         });
+      } else if (env.kind === "run_timing_link") {
+        const link = env.payload as { timing_id: string; job_id: string };
+        linkRunJob(link.timing_id, link.job_id);
       } else if (env.kind === "job_update") {
         analysisMetrics.ws++;
         const p = env.payload as JobUpdatePayload;
+        if (p.workflow_id === workflowIdRef.current && p.state === "running" && p.graph_node_id && p.snapshot_id) {
+          reportRunningTiming({
+            workflowId: p.workflow_id, nodeId: p.graph_node_id, snapshotId: p.snapshot_id, jobId: p.job_id,
+          });
+        }
+        if (p.case_id) {
+          setViewingSnapshot(previous => previous && previous.snapshot_id === p.snapshot_id
+            ? { ...previous, jobs: mergeSnapshotJobUpdate(previous.jobs, p) }
+            : previous);
+          return;
+        }
+        if (p.workflow_id !== workflowIdRef.current) return;
         if (p.graph_node_id) graphNodeByJobIdRef.current[p.job_id] = p.graph_node_id;
         if (
+          !caseScopeRef.current &&
           p.graph_node_id &&
           (p.state === "queued" || p.state === "running") &&
           viewerRunByGraphNodeRef.current[p.graph_node_id] !== p.job_id
@@ -824,62 +839,37 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         // A graph node can have older attempts and fan-out shards; replacing
         // by graph node would let an unrelated generation steal the card.
         const currentSnapshotId = p.snapshot_id;
-        if (
-          p.workflow_id === workflowIdRef.current
-          && currentSnapshotId
-          && currentSnapshotId === latestSnapshotIdRef.current
-        ) {
-          setCanvasJobs((prev) => {
-            const index = prev.findIndex((job) => job.job_id === p.job_id);
-            if (index >= 0) {
-              const merged = mergeSnapshotJobUpdate([prev[index]], p)[0];
-              const next = prev.slice();
-              next[index] = { ...merged, snapshot_id: prev[index].snapshot_id };
-              return next;
-            }
-            return prev.concat({
-              ...mergeSnapshotJobUpdate([], p)[0],
-              snapshot_id: currentSnapshotId,
-            });
-          });
-        }
-        if (p.state === "running" && p.graph_node_id) {
-          const wsReceivedAt = performance.now();
-          const responseAt = dispatchResponseAtByJobIdRef.current[p.job_id];
-          const inputAt =
-            dispatchInputAtByJobIdRef.current[p.job_id]
-            ?? pendingDispatchInputAtByGraphNodeRef.current[p.graph_node_id];
-          if (inputAt != null) {
-            dispatchInputAtByJobIdRef.current[p.job_id] = inputAt;
-            delete pendingDispatchInputAtByGraphNodeRef.current[p.graph_node_id];
-          }
-          const observePaint = (framesLeft: number) => {
-            requestAnimationFrame(() => {
-              const card = Array.from(
-                document.querySelectorAll<HTMLElement>('[data-hololab-node="algorithm"]'),
-              ).find((element) => element.dataset.graphNodeId === p.graph_node_id);
-              if (card?.dataset.state === "running") {
-                const paintedAt = performance.now();
-                console.info("[hololab job visual timing]", {
-                  graph_node_id: p.graph_node_id,
-                  job_id: p.job_id,
-                  rest_response_to_ws_running_ms: responseAt == null ? null : wsReceivedAt - responseAt,
-                  ws_running_to_dom_ms: paintedAt - wsReceivedAt,
-                  rest_response_to_dom_running_ms: responseAt == null ? null : paintedAt - responseAt,
-                  input_to_ws_running_ms: inputAt == null ? null : wsReceivedAt - inputAt,
-                  input_to_dom_running_ms: inputAt == null ? null : paintedAt - inputAt,
-                });
-                delete dispatchResponseAtByJobIdRef.current[p.job_id];
-                delete dispatchInputAtByJobIdRef.current[p.job_id];
-              } else if (framesLeft > 0) {
-                observePaint(framesLeft - 1);
+        if (p.workflow_id === workflowIdRef.current && currentSnapshotId) {
+          if (currentSnapshotId === latestSnapshotIdRef.current) {
+            setCanvasJobs((prev) => {
+              const index = prev.findIndex((job) => job.job_id === p.job_id);
+              if (index >= 0) {
+                const merged = mergeSnapshotJobUpdate([prev[index]], p)[0];
+                const next = prev.slice();
+                next[index] = { ...merged, snapshot_id: prev[index].snapshot_id };
+                return next;
               }
+              return prev.concat({
+                ...mergeSnapshotJobUpdate([], p)[0],
+                snapshot_id: currentSnapshotId,
+              });
             });
-          };
-          observePaint(5);
+          } else if (
+            p.graph_node_id &&
+            (dispatchInFlightByGraphNodeRef.current.has(p.graph_node_id) ||
+              p.state === "running" ||
+              p.state === "done")
+          ) {
+            // A Fork from another tab or from a slow dispatch whose HTTP
+            // response hasn't returned yet moved the head snapshot forward.
+            // Refresh so canvasJobs / analysis catch up instead of dropping
+            // the new snapshot's WS progress frames.
+            setSnapshotRefreshTick((tick) => tick + 1);
+          }
         }
       } else if (env.kind === "preview_ready") {
         const p = env.payload as PreviewReadyPayload;
+        if (caseScopeRef.current) return;
         const graphNodeId = graphNodeByJobIdRef.current[p.job_id];
         if (!graphNodeId) return;
         const frame: LiveViewerFrame = {
@@ -916,7 +906,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   const workflowDevices = useWorkflowDevices(workflowId, reconnectTick);
   const [addedDevices, setAddedDevices] = useState<string[]>([]);
   useEffect(() => { setAddedDevices([]); }, [workflowId]);
-  const workflowLoadRef = useRef<{ id: string; promise: Promise<void> } | null>(null);
+  const workflowLoadRef = useRef<{ id: string; abort: AbortController; promise: Promise<void> } | null>(null);
   const [viewerView, setViewerView] = useState<WorkflowViewerView | null>(null);
   const [viewerViewLoaded, setViewerViewLoaded] = useState(false);
   const [viewerViewManaged, setViewerViewManaged] = useState(false);
@@ -1056,6 +1046,9 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         nodes: wire.nodes.filter(node => !ids.has(node.id)),
         edges: wire.edges.filter(edge => !ids.has(edge.source) && !ids.has(edge.target)),
       };
+      setCasePreviewNodes(current => Object.fromEntries(
+        Object.entries(current).filter(([, id]) => !ids.has(id)),
+      ));
       setNodes((current) => current.filter((node) => !ids.has(node.id)));
       setEdges((current) => current.filter((edge) => !ids.has(edge.source) && !ids.has(edge.target)));
     },
@@ -1069,7 +1062,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     const onKeyDown = (event: KeyboardEvent) => {
       if (viewingSnapshot || (event.key !== "Backspace" && event.key !== "Delete")) return;
       const target = event.target as HTMLElement | null;
-      if (target?.closest("input, textarea, [contenteditable='true']")) return;
+      if (target?.closest("dialog[open], input, textarea, [contenteditable='true']")) return;
       const deleted = nodes.filter((node) => node.selected);
       if (deleted.length === 0) return;
       event.preventDefault();
@@ -1119,6 +1112,26 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // Incremented after every single-node dispatch so RunsPanel re-fetches its
   // list and shows the new snapshot row without requiring a manual Refresh.
   const [runsPanelRefreshToken, setRunsPanelRefreshToken] = useState(0);
+
+  const cases = useCases(workflowId, reconnectTick + runsPanelRefreshToken);
+  const canvasJobs = cases.caseScoped ? cases.canvasJobs : ordinaryCanvasJobs;
+  const previewsByGraphNode = useMemo(() => {
+    if (!cases.caseScoped && cases.data.cases.length <= 1) return storedPreviewsByGraphNode;
+    const visible = new Set(canvasJobs.flatMap(job => Object.values(job.output_handles ?? {})));
+    return Object.fromEntries(Object.entries(storedPreviewsByGraphNode).map(([node, ports]) => [
+      node, Object.fromEntries(Object.entries(ports).filter(([, preview]) => visible.has(preview.handle_id))),
+    ]));
+  }, [canvasJobs, cases.caseScoped, cases.data.cases.length, storedPreviewsByGraphNode]);
+  const visibleCaseValues = useMemo(() => Object.fromEntries(
+    Object.entries(variables).flatMap(([name, declaration]) => {
+      const key = declaration.case_value_key || name;
+      return Object.hasOwn(cases.values, key) ? [[name, cases.values[key]]] : [];
+    }),
+  ), [variables, cases.values]);
+  const caseNodeRunnerRef = useRef<typeof cases.runNode | null>(null);
+  caseNodeRunnerRef.current = cases.caseScoped ? cases.runNode : null;
+  const caseScopeRef = useRef(false);
+  caseScopeRef.current = cases.caseScoped;
 
   // Node runtime = aggregate of the visible snapshot's jobs (draft view →
   // validated history; snapshot view → viewingSnapshot). Fan-out aggregation
@@ -1296,7 +1309,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // node identities. See ``canvas/CanvasContext.ts``.
   const updateNodeParams = useCallback((nodeId: string, patch: Record<string, unknown>) => {
     setNodes(current => current.map(node => {
-      if (node.id !== nodeId || (node.data as ViewNodeData).kind === "view") return node;
+      if (node.id !== nodeId || (node.data as ViewNodeData).kind === "view" || commentNodeData(node.data)) return node;
       const data = node.data as AlgorithmNodeData;
       return { ...node, data: { ...data, params: mergeParameterPatch(data.pack, data.params ?? {}, patch) } };
     }));
@@ -1304,7 +1317,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
 
   const updateParameterBinding = useCallback((nodeId: string, name: string, variable: string | null) => {
     setNodes(current => current.map(node => {
-      if (node.id !== nodeId) return node;
+      if (node.id !== nodeId || !algorithmNodeData(node.data)) return node;
       const data = node.data as AlgorithmNodeData;
       const bindings = {...data.param_bindings};
       if (variable === null) delete bindings[name]; else bindings[name] = variable;
@@ -1315,9 +1328,19 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   const updateInlineValue = useCallback((nodeId: string, port: string, value: unknown) => {
     if (viewingSnapshot) return;
     setNodes(current => current.map(node => {
-      if (node.id !== nodeId || (node.data as ViewNodeData).kind === "view") return node;
+      if (node.id !== nodeId || (node.data as ViewNodeData).kind === "view" || commentNodeData(node.data)) return node;
       const data = node.data as AlgorithmNodeData;
       return { ...node, data: { ...data, port_values: { ...data.port_values, [port]: value } } };
+    }));
+  }, [setNodes, viewingSnapshot]);
+
+  const updateCommentNodeText = useCallback((nodeId: string, comment: string | null) => {
+    if (viewingSnapshot) return;
+    setNodes(current => current.map(node => {
+      if (node.id !== nodeId || !commentNodeData(node.data)) return node;
+      const normalized = normalizeNodeComment(comment);
+      if ((node.data.comment ?? null) === normalized) return node;
+      return { ...node, data: { ...node.data, comment: normalized } };
     }));
   }, [setNodes, viewingSnapshot]);
 
@@ -1417,13 +1440,13 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     const sourceNodes = nodes.length > 0
       ? nodes.map((n) => ({
         id: n.id,
-        kind: (n.data as ViewNodeData).kind === "view" ? "view" : "algorithm",
+        kind: (n.data as ViewNodeData).kind === "view" ? "view" : commentNodeData(n.data) ? "comment" : "algorithm",
         position: n.position,
         previewOpen: Boolean(previewOpenByGraphNode[n.id]),
       }))
       : (lastHydratedWireRef.current?.nodes ?? []).map((gn) => ({
         id: gn.id,
-        kind: isViewGraphNode(gn) ? "view" : "algorithm",
+        kind: isViewGraphNode(gn) ? "view" : isCommentGraphNode(gn) ? "comment" : "algorithm",
         position: gn.position,
         previewOpen: Boolean(previewOpenByGraphNode[gn.id] ?? gn.preview_open),
       }));
@@ -1469,13 +1492,14 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       onParamsChange: updateNodeParams,
       onInlineValueChange: updateInlineValue,
       onInspectInput: inspectInput,
+      onCommentNodeChange: updateCommentNodeText,
       viewer_view: viewerView,
       viewer_view_loaded: viewerViewLoaded,
       viewer_view_managed: viewerViewManaged,
       setViewerDefault: setWorkflowViewerDefault,
       previewLoadRankByNodeId: previewNodeOrder.rankByNodeId,
     }),
-    [workflowId, workflowName, computeNodesById, workflowDevices.state?.bindings, packDisplayName, hydrating, trackpadNavigation, viewingSnapshot?.snapshot_id, latestSnapshotId, upstreamBlockerByNode, pinnedParams, variables, updateParameterBinding, updateNodeParams, updateInlineValue, inspectInput, viewerView, viewerViewLoaded, viewerViewManaged, setWorkflowViewerDefault, previewNodeOrder],
+    [workflowId, workflowName, computeNodesById, workflowDevices.state?.bindings, packDisplayName, hydrating, trackpadNavigation, viewingSnapshot?.snapshot_id, latestSnapshotId, upstreamBlockerByNode, pinnedParams, variables, updateParameterBinding, updateNodeParams, updateInlineValue, inspectInput, updateCommentNodeText, viewerView, viewerViewLoaded, viewerViewManaged, setWorkflowViewerDefault, previewNodeOrder],
   );
 
   // Push job runtime + resolved previews + previewOpen into each node's
@@ -1506,26 +1530,37 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     outputHandleIdsByGraphNodeRef.current = changed ? stable : previous;
     return outputHandleIdsByGraphNodeRef.current;
   }, [canvasJobs]);
+  const visibleShardHandles = useMemo(() => new Set(canvasJobs
+    .filter(job => job.parent_job_id)
+    .flatMap(job => Object.values(job.output_handles ?? {}))), [canvasJobs]);
   useEffect(() => {
     setNodes((current) =>
       current.map((n) => {
+        if (commentNodeData(n.data)) return n;
         if ((n.data as ViewNodeData).kind === "view") {
           const edge = edges.find((e) => e.target === n.id && e.targetHandle === "in");
-          const target = edge ? previewsByGraphNode[edge.source]?.[edge.sourceHandle ?? ""] ?? null : null;
+          const preview = edge ? previewsByGraphNode[edge.source]?.[edge.sourceHandle ?? ""] : undefined;
+          const target = edge && preview && preview.handle_id === outputHandleIdsByGraphNode[edge.source]?.[edge.sourceHandle ?? ""] ? preview : null;
           if ((n.data as ViewNodeData).target === target) return n;
           return { ...n, data: { ...n.data, target } };
         }
         const d = n.data as AlgorithmNodeData;
         const outputHandleIds = outputHandleIdsByGraphNode[n.id];
         const rt = runtimeByGraphNode[n.id];
-        const pv = previewsByGraphNode[n.id];
-        const ps = previewShardsByGraphNode[n.id];
+        const candidatePreviews = previewsByGraphNode[n.id];
+        const pv = candidatePreviews && Object.entries(candidatePreviews).every(
+          ([port, preview]) => preview.handle_id === outputHandleIds?.[port],
+        ) ? candidatePreviews : undefined;
+        const candidateShards = previewShardsByGraphNode[n.id];
+        const ps = candidateShards && Object.values(candidateShards).every(shards =>
+          shards.every(shard => visibleShardHandles.has(shard.handle_id)),
+        ) ? candidateShards : undefined;
         const pl = previewLoadingByGraphNode[n.id];
         const pf = previewFactsPendingByGraphNode[n.id];
         const pff = previewFactsFailedByGraphNode[n.id];
         const pfa = previewFactsByGraphNode[n.id];
         const pe = previewLoadErrorsByGraphNode[n.id];
-        const nv = nodeViewerFramesByGraphNode[n.id];
+        const nv = cases.caseScoped ? undefined : nodeViewerFramesByGraphNode[n.id];
         const pr = previewRefreshByGraphNode[n.id] ?? 0;
         const po = previewOpenByGraphNode[n.id] ?? null;
         // Value-level runtime compare so a WS update that keeps a node's
@@ -1574,6 +1609,8 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     runtimeByGraphNode,
     previewsByGraphNode,
     previewShardsByGraphNode,
+    visibleShardHandles,
+    cases.caseScoped,
     previewLoadingByGraphNode,
     previewFactsPendingByGraphNode,
     previewFactsFailedByGraphNode,
@@ -1612,12 +1649,24 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // palette drop, no save yet) we reject so the placeholder can show
   // an error instead of silently doing nothing.
   useEffect(() => {
+    initRunTiming();
     const onRun = (evt: Event) => {
       const detail = (evt as CustomEvent<RunNodeDetail>).detail;
       // Ack the event synchronously so ``dispatchRunNode`` can tell "no
       // listener registered" (would silently hang) from "listener took
       // over but the fetch is still pending". See RunNodeDetail.handled.
       detail.handled = true;
+      const runCaseNode = caseNodeRunnerRef.current;
+      if (runCaseNode) {
+        void runCaseNode(detail.graph_node_id, () => saveRecipeRef.current(), {
+          inputAt: detail.input_at,
+          setTimeoutHandler: callback => { detail.onTimeout = callback; },
+        }).then(
+          () => detail.resolve(),
+          error => detail.reject(error instanceof Error ? error.message : String(error)),
+        );
+        return;
+      }
       const {
         graph_node_id,
         optimistic_job_id,
@@ -1642,6 +1691,12 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         return;
       }
       dispatchInFlightByGraphNodeRef.current.add(graph_node_id);
+      const timingOperation = startRunTiming(wid, graph_node_id, input_at);
+      if (timingOperation) {
+        detail.onTimeout = () => reportRunTiming(timingOperation, "timeout", {
+          ui_timeout_ms: performance.now() - input_at,
+        });
+      }
       // The browser owns this acknowledgement, so render it before starting
       // any save/prepare work. It is intentionally not a canvas runtime job.
       optimisticJobByGraphNodeRef.current[graph_node_id] = optimistic_job_id;
@@ -1666,12 +1721,12 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       // until the dispatchRunNode timeout kicks in.
       try {
         const handlerStartedAt = performance.now();
+        const clickedEpoch = Date.now() / 1000;
         // ``input_at`` is captured on the node button's pointerdown (or click
         // for keyboard activation), before a busy main thread can delay React
         // and this App-level CustomEvent handler. Chromium event.timeStamp and
         // performance.now() share the high-resolution time origin.
         const clickedAt = input_at;
-        pendingDispatchInputAtByGraphNodeRef.current[graph_node_id] = clickedAt;
         // Saving is the revision boundary for a preparation token. After a
         // dirty save, prepare the server's persisted draft rather than a
         // client-side reconstruction: persistence moves local bindings out of
@@ -1679,7 +1734,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         const saveStartedAt = performance.now();
         saveRecipeRef.current().then(async () => {
           const saveCompletedAt = performance.now();
-          const result = await dispatchNode(wid, graph_node_id);
+          const result = await dispatchNode(wid, graph_node_id, { timing: timingOperation });
           const dispatchedAt = performance.now();
           // Chromium DevTools exposes this as a DOM event and console record.
           // It intentionally has no workflow content or input paths, only
@@ -1693,15 +1748,23 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             ...result.client_timing,
             click_to_dispatch_response_ms: dispatchedAt - clickedAt,
           };
+          reportRunTiming(timingOperation, "summary", {
+            job_id: result.job_id, outcome: "accepted",
+            input_delay_ms: timing.input_delay_ms,
+            click_to_save_ms: timing.click_to_save_ms,
+            save_duration_ms: timing.save_duration_ms,
+            preparation_ms: timing.preparation_ms,
+            attempts: timing.preparation_attempts,
+            dispatch_request_ms: timing.dispatch_request_ms,
+            stale_retry: timing.stale_retry,
+            click_to_dispatch_response_ms: timing.click_to_dispatch_response_ms,
+          });
           console.info("[hololab dispatch timing]", timing);
           window.dispatchEvent(new CustomEvent("hololab-dispatch-timing", { detail: timing }));
           return result;
         }).then(
           (result) => {
             dispatchInFlightByGraphNodeRef.current.delete(graph_node_id);
-            dispatchResponseAtByJobIdRef.current[result.job_id] = performance.now();
-            dispatchInputAtByJobIdRef.current[result.job_id] = clickedAt;
-            delete pendingDispatchInputAtByGraphNodeRef.current[graph_node_id];
             // The gateway persisted this in-flight state before returning.
             // Seed it only when the earlier WS frame has not already staged
             // a newer state; this avoids a REST/WS ordering regression from
@@ -1773,7 +1836,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             setLatestSnapshotJobs(() =>
               Array.from(staged.values()).reduce(mergeSnapshotJobUpdate, [] as SnapshotJob[]),
             );
-            resetNodeViewerForRun(graph_node_id, result.job_id);
+            if (!caseScopeRef.current) resetNodeViewerForRun(graph_node_id, result.job_id);
             setLatestSnapshotId(result.snapshot_id);
             // Explicit dispatch refresh must bypass the cold-load hydration skip.
             seededSnapshotIdRef.current = null;
@@ -1782,8 +1845,8 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             resolve();
           },
           async (err: Error) => {
+            reportRunTiming(timingOperation, "summary", { outcome: "unknown" });
             dispatchInFlightByGraphNodeRef.current.delete(graph_node_id);
-            delete pendingDispatchInputAtByGraphNodeRef.current[graph_node_id];
             const optimistic = optimisticJobByGraphNodeRef.current[graph_node_id];
             delete optimisticJobByGraphNodeRef.current[graph_node_id];
             if (optimistic) setJobsById((prev) => {
@@ -1791,18 +1854,24 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
               delete next[optimistic];
               return next;
             });
-            // A lost response, an old tab, or an earlier rapid duplicate can
-            // reach the gateway after this node was accepted.  The gateway
-            // names the active job in its 409; attach to that job instead of
-            // presenting a red failure for work that is actually running.
-            // Reconcile conflicts by authoritative job state, regardless of
-            // which submission layer rejected this attempt or its wording.
+            // A lost response, an old tab, a client dispatch timeout on a slow
+            // Fork, or an earlier rapid duplicate can reach the gateway after
+            // this node was accepted. Reconcile by authoritative job state so
+            // work that actually started (or already finished) on the gateway
+            // is adopted onto the canvas instead of leaving the node grey.
             let activeJobId: string | undefined;
-            if (err instanceof ApiError && err.status === 409) {
+            const shouldReconcile =
+              (err instanceof ApiError && err.status === 409) ||
+              !(err instanceof ApiError);
+            if (shouldReconcile) {
               const jobs = await getRecentJobs().catch(() => []);
+              const isConflict = err instanceof ApiError && err.status === 409;
               activeJobId = jobs
                 .filter(job => job.workflow_id === wid && job.graph_node_id === graph_node_id
-                  && ["pending", "assigned", "running", "orphaned"].includes(String(job.state)))
+                  && (
+                    ["pending", "assigned", "running", "orphaned"].includes(String(job.state)) ||
+                    (!isConflict && String(job.state) === "done" && Number(job.created_ts) >= clickedEpoch - 2)
+                  ))
                 .sort((a, b) => Number(b.created_ts) - Number(a.created_ts))
                 .map(job => String(job.job_id))[0];
             }
@@ -1868,6 +1937,14 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
 
   // Workflow-scoped jobs feed the RecentJobsPanel and summary chip.
   const workflowJobs = useMemo<RecentJobRow[]>(() => {
+    if (viewingSnapshot?.case_id || cases.caseScoped) return (viewingSnapshot?.jobs ?? cases.canvasJobs).map(job => ({
+      ...job,
+      workflow_id: workflowId,
+      created_ts: job.created_ts ?? 0,
+      updated_ts: job.updated_ts ?? 0,
+      progress: job.progress ?? null,
+      fail_reason: job.fail_reason ?? null,
+    })).sort((a, b) => b.created_ts - a.created_ts);
     const all = Object.values(jobsById);
     const scoped = workflowId
       ? all.filter(
@@ -1876,7 +1953,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         )
       : all;
     return scoped.sort((a, b) => b.created_ts - a.created_ts);
-  }, [jobsById, workflowId]);
+  }, [jobsById, workflowId, cases.caseScoped, cases.canvasJobs, viewingSnapshot]);
 
   const runSummary = useMemo(() => summarise(workflowJobs), [workflowJobs]);
 
@@ -1888,8 +1965,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         position: n.position, params: omitEmptyOptionalPaths(d.pack.params, d.params ?? {}), port_values: (d as AlgorithmNodeData).port_values ?? {}, arrayed_toggle: d.arrayed_toggle,
         assigned_node_id: d.assigned_node_id }] : [];
     }),
-    // Conversion providers need not be visible nodes on this canvas. Keep the
-    // full inventory, with on-canvas declarations taking precedence as before.
+    // Prefer on-canvas declarations for nodes with a frozen interface.
     catalogByKey: new Map([...catalogByKey, ...nodes.flatMap(n => {
       const d = algorithmDataForNode(n);
       return d ? [[`${d.pack.name}@${d.pack.version}`, d.pack] as const] : [];
@@ -2008,20 +2084,28 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // Both palette drops and context-menu choices use the same viewport conversion
   // and node defaults. The menu retains the original screen anchor when clamped.
   const createNodeAtScreen = useCallback(
-    (screen: { x: number; y: number }, choice: { name: string; version: string } | null) => {
+    (screen: { x: number; y: number }, choice: "view" | "comment" | { name: string; version: string }) => {
       if (!rfInstance || !rfWrapper.current) return;
       // Cancel the initial deferred fit when the first node is user-created.
       // Otherwise an empty workflow jumps away from the requested drop point.
       setFitInitialGraph(false);
       const position = rfInstance.screenToFlowPosition(screen);
-      const view = choice === null;
-      if (view) {
+      if (choice === "view") {
         setNodes((ns) => ns.concat({
           id: mintId("view"),
           type: "view",
           position,
           dragHandle: ".hl-view-drag-handle",
           data: { kind: "view", title: "visualize" },
+        }));
+        return;
+      }
+      if (choice === "comment") {
+        setNodes((ns) => ns.concat({
+          id: mintId("comment"),
+          type: "comment",
+          position,
+          data: { kind: "comment", comment: null } as CommentNodeData,
         }));
         return;
       }
@@ -2049,10 +2133,14 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
 
   const onDrop = useCallback((e: React.DragEvent) => {
     e.preventDefault();
+    const comment = e.dataTransfer.getData("application/hololab-comment");
     const view = e.dataTransfer.getData("application/hololab-view");
     const raw = e.dataTransfer.getData("application/hololab-pack");
-    if (!raw && !view) return;
-    createNodeAtScreen({ x: e.clientX, y: e.clientY }, view ? null : JSON.parse(raw));
+    if (!raw && !view && !comment) return;
+    createNodeAtScreen(
+      { x: e.clientX, y: e.clientY },
+      comment ? "comment" : view ? "view" : JSON.parse(raw),
+    );
   }, [createNodeAtScreen]);
 
   const [replacementNodeId, setReplacementNodeId] = useState<string | null>(null);
@@ -2236,7 +2324,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         edges: graphEdges,
         catalogByKey,
       });
-      // Preparation owns array-view provenance; use its per-edge verdict.
+      // Show the edge issue reported by execution analysis.
       const invalidReason = edgeIssues.find(issue => issue.kind === 'invalid_edge' && issue.edge_id === e.id)?.message;
       const label = formatTypeLabel(t);
       const labelLong = formatTypeLabelLong(t);
@@ -2286,7 +2374,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     const gn = viewingSnapshot.graph.nodes.find(
       (n) => n.id === snapshotSelectedGraphNodeId,
     );
-    if (!gn || isViewGraphNode(gn)) return null;
+    if (!gn || isNonExecutingGraphNode(gn)) return null;
     return catalogByKey.get(`${gn.algorithm_name}@${gn.algorithm_version}`) ?? null;
   }, [viewingSnapshot, snapshotSelectedGraphNodeId, catalogByKey]);
 
@@ -2305,7 +2393,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       if (!ge) return null;
       const srcNode = viewingSnapshot.graph.nodes.find((n) => n.id === ge.source);
       const tgtNode = viewingSnapshot.graph.nodes.find((n) => n.id === ge.target);
-      if (!srcNode || !tgtNode || isViewGraphNode(srcNode) || isViewGraphNode(tgtNode)) return null;
+      if (!srcNode || !tgtNode || isNonExecutingGraphNode(srcNode) || isNonExecutingGraphNode(tgtNode)) return null;
       const srcPack =
         catalogByKey.get(
           `${srcNode.algorithm_name}@${srcNode.algorithm_version}`,
@@ -2462,6 +2550,15 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       setNodes((ns) =>
         ns.map((n) => {
           if (n.id !== selectedNode.id) return n;
+          if (commentNodeData(n.data)) {
+            return {
+              ...n,
+              data: {
+                ...n.data,
+                ...(patch.comment !== undefined ? { comment: patch.comment } : {}),
+              },
+            };
+          }
           if ((n.data as ViewNodeData).kind === "view") {
             return {
               ...n,
@@ -2518,7 +2615,16 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       recipe_dependencies: lastHydratedWireRef.current?.recipe_dependencies ?? [],
       execution: lastHydratedWireRef.current?.execution ?? null,
       pinned_params: pinnedParams,
+      case_preview_nodes: casePreviewNodes,
       nodes: nodes.map((n) => {
+        if (commentNodeData(n.data)) {
+          return {
+            id: n.id,
+            kind: "comment" as const,
+            comment: normalizeNodeComment(n.data.comment),
+            position: { x: n.position.x, y: n.position.y },
+          };
+        }
         if ((n.data as ViewNodeData).kind === "view") {
           const d = n.data as ViewNodeData;
           return {
@@ -2561,13 +2667,14 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       }),
       edges: edges.map(serializeDraftEdge),
     } as unknown as WorkflowGraph;
-  }, [nodes, edges, previewOpenByGraphNode, pinnedParams, variables, variableValues]);
+  }, [nodes, edges, previewOpenByGraphNode, pinnedParams, variables, variableValues, casePreviewNodes]);
 
   const fromGraph = useCallback(
     (graph: WorkflowGraph): void => {
       setVariables(graph.variables ?? {});
       setVariableValues(graph.variable_values ?? {});
       setPinnedParams(graph.pinned_params ?? {});
+      setCasePreviewNodes(graph.case_preview_nodes ?? {});
       // Seed the observer-state map from the graph's own cosmetic
       // fields — this replaces the pre-existing localStorage seed.
       // Any graph node with a stored preview_open opens its drawer on
@@ -2608,6 +2715,14 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       const missingPacks: string[] = [];
       const hydratedNodes = graph.nodes
         .map((gn) => {
+          if (isCommentGraphNode(gn)) {
+            return {
+              id: gn.id,
+              type: "comment",
+              position: gn.position,
+              data: { kind: "comment", comment: gn.comment ?? null } as CommentNodeData,
+            } as Node<any>;
+          }
           if (isViewGraphNode(gn)) {
             return {
               id: gn.id,
@@ -2760,16 +2875,26 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // when no snapshot exists yet or when the draft matches (structural only —
   // position / preview_open excluded). Passed to RunsPanel to drive both the
   // sentinel row visibility and the "检查" modal content.
-  const analysisGraph = toGraph();
+  const analysisGraph = useMemo(toGraph, [toGraph, lastHydratedWireRef.current]);
   const capabilityChecks = useCapabilityChecks(analysisGraph, JSON.stringify([catalog.map(p => [p.name, p.version, p.manifest_hash]), computeNodes.map(n => n.node_id), reconnectTick, workflowDevices.state?.revision]), !viewingSnapshot, workflowId);
   const executionAnalysis = useExecutionAnalysis(workflowId, analysisGraph, {snapshotId:latestSnapshotId, snapshotGraph:latestSnapshotGraph, jobs:latestSnapshotJobs, catalog, devices:computeNodes, reconnect:reconnectTick + snapshotRefreshTick + (workflowDevices.state?.revision ?? 0)});
   useEffect(() => {
     if (executionAnalysis.data) setEdgeIssues(executionAnalysis.data.issues ?? []);
   }, [executionAnalysis.data]);
-  const [firstPaintStaleness, setFirstPaintStaleness] = useState<Record<string, NodeStaleness | null>>({});
-  const resolvedCanvasContext = useMemo(() => ({...canvasContextValue,
-    effectiveParamsByNode: Object.fromEntries((executionAnalysis.isCurrent ? executionAnalysis.data?.graph.nodes ?? [] : []).map(n => [n.id, n.params])),
-  }), [canvasContextValue, executionAnalysis.data, executionAnalysis.isCurrent]);
+  const resolvedCanvasContext = useMemo(() => ({
+    ...canvasContextValue,
+    casePreviewNodes,
+    effectiveParamsByNode: Object.fromEntries(
+      (executionAnalysis.isCurrent ? executionAnalysis.data?.graph.nodes ?? [] : []).map(node => {
+        if (cases.selected === DEFAULT_CASE) return [node.id, node.params];
+        const params = { ...node.params };
+        for (const [parameter, variable] of Object.entries(node.param_bindings ?? {})) {
+          params[parameter] = Object.hasOwn(visibleCaseValues, variable) ? visibleCaseValues[variable] : variables[variable]?.default;
+        }
+        return [node.id, params];
+      }),
+    ),
+  }), [canvasContextValue, casePreviewNodes, executionAnalysis.data, executionAnalysis.isCurrent, cases.selected, visibleCaseValues, variables]);
   const draftDiff: DiffItem[] = executionAnalysis?.data?.diff ?? [];
   useEffect(() => {
     // Keep the last validated selection while the periodic refresh is in
@@ -2779,11 +2904,13 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       setCanvasJobs((current) =>
         retainLiveCanvasJobs(analysed, current, latestSnapshotIdRef.current),
       );
+      setAwaitingInitialEvidence(false);
     }
   }, [executionAnalysis.data, executionAnalysis.isCurrent]);
 
   useEffect(() => {
     if (executionAnalysis.status === "error") {
+      setAwaitingInitialEvidence(false);
       setHydrating(false);
     }
   }, [executionAnalysis.status]);
@@ -2799,6 +2926,9 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     const changedGenerations = new Set<string>();
     for (const [nodeId, generation] of Object.entries(generationByNode)) {
       if (previewGenerationByNodeRef.current[nodeId] && previewGenerationByNodeRef.current[nodeId] !== generation) changedGenerations.add(nodeId);
+    }
+    for (const nodeId of Object.keys(previewGenerationByNodeRef.current)) {
+      if (!generationByNode[nodeId]) changedGenerations.add(nodeId);
     }
     previewGenerationByNodeRef.current = generationByNode;
     const dropChangedNodes = <T,>(previous: Record<string, T>): Record<string, T> => {
@@ -2986,7 +3116,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     return () => { cancelled = true; };
   }, [JSON.stringify(canvasJobs.map(j => [j.job_id, j.output_handles])), typeGeneration]);
 
-  const stalenessByGraphNode = executionAnalysis.data?.staleness ?? firstPaintStaleness ?? EMPTY_STALENESS;
+  const stalenessByGraphNode = cases.caseScoped ? EMPTY_STALENESS : executionAnalysis.data?.staleness ?? EMPTY_STALENESS;
   useEffect(() => {
     setNodes(current => applyStaleness(current, stalenessByGraphNode));
   }, [stalenessByGraphNode, setNodes]);
@@ -3033,6 +3163,10 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       await autosave.save();
       const wid = workflowIdRef.current;
       if (!wid) throw Error("保存后缺少工作流 ID");
+      if (cases.caseScoped || cases.data.cases.length > 1) {
+        await cases.run([cases.selected]);
+        return;
+      }
       const runResult = await runWorkflow(wid);
       if (!runResult.snapshot_id) return;
       // The toolbar starts a whole graph; every node may replace its output.
@@ -3063,17 +3197,21 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     } finally {
       window.setTimeout(() => setRunning(false), 800);
     }
-  }, [autosave.save, resetAllNodeViewersForWorkflowRun]);
+  }, [autosave.save, resetAllNodeViewersForWorkflowRun, cases]);
 
   // "New workflow" is now a Gallery affordance; the toolbar navigates
   // back to the Gallery via onExitToGallery instead of clearing state
   // in-place.
 
 
+  const openSnapshotRequest = useRef(0);
   const onOpenSnapshot = useCallback(async (snapshotId: string) => {
+    const request = ++openSnapshotRequest.current;
+    const wid = workflowIdRef.current;
     setSnapshotError(null);
     try {
       const snap = await getSnapshot(snapshotId);
+      if (request !== openSnapshotRequest.current || wid !== workflowIdRef.current) return;
       setViewingSnapshot(snap);
       setSnapshotSelectedGraphNodeId(null);
       setSnapshotSelectedEdgeId(null);
@@ -3088,6 +3226,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   }, []);
 
   const onExitSnapshot = useCallback(() => {
+    openSnapshotRequest.current++;
     setViewingSnapshot(null);
     setSnapshotSelectedGraphNodeId(null);
     setSnapshotSelectedEdgeId(null);
@@ -3116,57 +3255,64 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   const onLoad = useCallback(
     async (id: string) => {
       const existing = workflowLoadRef.current;
-      if (existing?.id === id) return existing.promise;
-      let promise: Promise<void>;
-      promise = (async () => {
-      // Flip hydrating BEFORE fromGraph so the very first render that
-      // opens persisted ``preview_open`` drawers sees the flag set —
-      // otherwise the initial paint (with empty runtime/previews) would
-      // still flash the terminal placeholders for one frame.
-      setHydrating(true);
+      if (existing?.id === id && !existing.abort.signal.aborted) return existing.promise;
+      existing?.abort.abort();
+      const abort = new AbortController();
       setWorkflowFileError("");
-      const [w, state] = await Promise.all([getWorkflow(id), getCanvasState(id)]).catch(error => {
-        setWorkflowFileError(String(error));
-        if (error instanceof ApiError && error.status === 422 && error.message.includes("id does not match")) setWorkflowMissing(true);
-        setHydrating(false);
-        throw error;
-      });
-      // Pin the file editor to the loaded document/revision before
-      // hydrating ReactFlow; hydration itself must not emit patches.
-      autosave.load(w);
-      setWorkflowMissing(w.missing);
-      setWorkflowId(w.workflow_id);
-      setWorkflowName(w.name);
-      fromGraph(w.graph);
-      setLatestSnapshotGraph(null);
-      setLatestSnapshotId(null); // both reset until hydration fills them in
-      setFirstPaintStaleness(state.staleness ?? {});
-      setEdgeIssues(state.issues ?? []);
-      const firstPaintJobs = state.canvas_jobs ?? [];
-      setCanvasJobs(firstPaintJobs);
-      // An empty result is a completed selection, not an absent response.
-      // React bails out on [] -> [] so the canvasJobs-driven preview effect
-      // cannot otherwise clear hydrating; that left every no-runtime node
-      // permanently painted as the blue "读取中" placeholder.
-      if (firstPaintJobs.length === 0) setHydrating(false);
-      window.history.replaceState(null, "", `/w/${encodeURIComponent(w.workflow_id)}`);
+      const promise = (async () => {
+        try {
+          const w = await getWorkflowDraft(id, abort.signal);
+          if (abort.signal.aborted) return;
 
-      // RunsPanel fetches history independently.  It remains automatic, but
-      // cannot delay canvas evidence or compete through a duplicate request.
+          // Adopt the server revision before the first graph render so the
+          // editor treats that render as its baseline, not a local edit.
+          autosave.load(w);
+          setWorkflowMissing(w.missing);
+          setWorkflowId(w.workflow_id);
+          setWorkflowName(w.name);
+          setAwaitingInitialEvidence(true);
+          setHydrating(true);
+          if (workflowIdRef.current !== w.workflow_id) {
+            setViewingSnapshot(null);
+            setSnapshotSelectedGraphNodeId(null);
+            setSnapshotSelectedEdgeId(null);
+            setCanvasJobs([]);
+            setEdgeIssues([]);
+            resetAllNodeViewersForWorkflowRun();
+            setPreviewShardsByGraphNode({});
+            setPreviewLoadingByGraphNode({});
+            setPreviewFactsPendingByGraphNode({});
+            setPreviewFactsFailedByGraphNode({});
+            setPreviewFactsByGraphNode({});
+            setPreviewLoadErrorsByGraphNode({});
+          }
+          setLatestSnapshotGraph(null);
+          setLatestSnapshotId(null);
+          setSnapshotRefreshTick(tick => tick + 1);
+          fromGraph(w.graph);
+          window.history.replaceState(null, "", `/w/${encodeURIComponent(w.workflow_id)}`);
+        } catch (error) {
+          if (abort.signal.aborted) return;
+          setWorkflowFileError(String(error));
+          if (error instanceof ApiError && error.status === 422 && error.message.includes("id does not match")) {
+            setWorkflowMissing(true);
+          }
+          throw error;
+        }
       })();
-      workflowLoadRef.current = { id, promise };
+      workflowLoadRef.current = { id, abort, promise };
       try {
         await promise;
       } finally {
         if (workflowLoadRef.current?.promise === promise) workflowLoadRef.current = null;
       }
     },
-    [fromGraph, autosave],
+    [fromGraph, autosave, resetAllNodeViewersForWorkflowRun],
   );
 
-  // Start state + graph reads immediately; ``fromGraph`` can render safe
-  // unresolved pack placeholders, and the catalog effect upgrades them in
-  // place. This removes catalog parsing from the first-paint critical path.
+  // Load only the draft here. The revision-scoped analysis hook fetches
+  // evidence for the mounted graph, and the catalogue upgrades placeholders.
+  useEffect(() => () => workflowLoadRef.current?.abort.abort(), []);
   useEffect(() => {
     if (initialWorkflowId === workflowId) return;
     void onLoad(initialWorkflowId).catch((err) => {
@@ -3197,8 +3343,8 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         if (autosave.status !== "saved" && autosave.status !== "idle" && !window.confirm("当前草稿尚未保存，离开后未保存的编辑可能丢失。仍打开 Pack Manager？")) return;
         pushPath("/packs");
       }}
-      onRecipeOpen={id => { void onLoad(id); }}
-      onRecipeReload={async () => { if (!workflowId) return; const response = await fetch(`/api/workflows/${workflowId}/reload`, {method:"POST"}); if (!response.ok) throw Error(await response.text()); await onLoad(workflowId); }}
+      onRecipeOpen={navigateToCanvas}
+      onRecipeReload={async () => { if (!workflowId) return; const response = await fetch(`/api/workflows/${encodeURIComponent(workflowId)}/reload?canvas=true`, {method:"POST"}); if (!response.ok) throw Error(await response.text()); await onLoad(workflowId); }}
       staleCount={staleTotal}
       onLocateEarliestStale={onLocateEarliestStale}
     />
@@ -3217,6 +3363,10 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
 
   const canvasContentSlot = (
     <>
+      {workflowId && !viewingSnapshot && <CaseSelector key={workflowId} cases={cases} beforeRun={async () => { await autosave.save(); }}
+        onOpen={sid => void onOpenSnapshot(sid)} />}
+      {workflowId && !viewingSnapshot && cases.matrixOpen && <CasesMatrix key={workflowId} workflowId={workflowId} cases={cases} previewNodes={casePreviewNodes} computeNodesById={computeNodesById}
+        beforeRun={async () => { await autosave.save(); }} onOpen={sid => void onOpenSnapshot(sid)} />}
       {workflowFileError && <div role="alert">{workflowFileError}</div>}
       {autosave.error && <div role="alert">{autosave.error}</div>}
       {workflowMissing && <WorkflowFileRecovery id={workflowId ?? initialWorkflowId} mismatch={(workflowFileError + autosave.error).includes("id does not match")} onOpen={id => { setWorkflowMissing(false); void onLoad(id); }} onClose={() => setWorkflowMissing(false)} />}
@@ -3226,6 +3376,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             <SnapshotBanner
               snapshot={viewingSnapshot}
               onBack={onExitSnapshot}
+              onOpenSource={sid => void onOpenSnapshot(sid)}
               onRestored={() => {
                 if (workflowId) void onLoad(workflowId);
                 onExitSnapshot();
@@ -3296,7 +3447,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       {creationAnchor && !viewingSnapshot && (
         <NodeCreationMenu key={`${creationAnchor.x},${creationAnchor.y}`} catalog={catalog} anchor={creationAnchor}
           onClose={closeCreationMenu} onCreate={choice => {
-            createNodeAtScreen(creationAnchor, choice.kind === "leaf" ? choice.pack : null);
+            createNodeAtScreen(creationAnchor, choice.kind === "leaf" ? choice.pack : choice.kind);
             closeCreationMenu();
           }} />
       )}
@@ -3310,6 +3461,16 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
           onClose={() => setNodeMenu(null)}
           onDelete={() => onNodesDelete([contextMenuNode])}
           onDuplicate={() => duplicateNodeAtOffset(contextMenuNode)}
+          casePreviewNodes={casePreviewNodes}
+          onToggleCasePreview={contextMenuAlgorithm && !isConstantName(contextMenuAlgorithm.pack.name) ? role => {
+            setCasePreviewNodes(current => {
+              const next = { ...current };
+              if (next[role] === contextMenuNode.id) delete next[role];
+              else next[role] = contextMenuNode.id;
+              return next;
+            });
+          } : undefined}
+          nodeId={contextMenuNode.id}
           onReplace={contextMenuAlgorithm ? () => setReplacementNodeId(contextMenuNode.id) : undefined}
           onRun={contextMenuAlgorithm ? () => {
             if (contextMenuRunning) requestStopNode(contextMenuNode.id);
@@ -3420,8 +3581,25 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     }
     return targets.size === 1 ? computeNodesById[[...targets][0]] : undefined;
   };
-  const workflowVariablesSlot = !viewingSnapshot && <WorkflowVariables variables={variables} values={variableValues}
-    browseNodeFor={browseNodeForVariable} onChange={onWorkflowVariablesChange} />;
+  const workflowVariablesSlot = !viewingSnapshot && <>
+    <WorkflowVariables variables={variables} values={cases.selected === DEFAULT_CASE ? variableValues : visibleCaseValues}
+      valuesOnly={cases.selected !== DEFAULT_CASE} browseNodeFor={browseNodeForVariable}
+      onChange={cases.selected === DEFAULT_CASE ? onWorkflowVariablesChange : (_declarations, values) => {
+        const next = { ...cases.values };
+        for (const [name, declaration] of Object.entries(variables)) {
+          const key = declaration.case_value_key || name;
+          if (Object.hasOwn(values, name)) next[key] = values[name];
+          else delete next[key];
+        }
+        cases.edit(next);
+      }} />
+    {cases.dirty && <>
+      <button type="button" onClick={() => {
+        void cases.save(cases.selected).catch(err => cases.setError(String(err)));
+      }}>保存 Case 值</button>
+      <button type="button" onClick={() => void cases.reloadValues()}>重新载入已保存的值</button>
+    </>}
+  </>;
   const workflowSlot = (
     <div className="hl-workflow-sidebar">
       {!viewingSnapshot && <WorkflowDevices key={workflowId} names={deviceNames} nodes={computeNodes} devices={workflowDevices}
@@ -3447,9 +3625,12 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       focusRequest={runFocusRequest}
       workflowId={workflowId}
       onOpenSnapshot={(sid) => void onOpenSnapshot(sid)}
-      currentSnapshotId={viewingSnapshot?.snapshot_id ?? latestSnapshotId}
+      currentSnapshotId={viewingSnapshot?.snapshot_id ??
+        (cases.caseScoped ? cases.snapshot?.snapshot_id ?? null : latestSnapshotId)}
       draftDiff={draftDiff}
       refreshSignal={runsPanelRefreshToken}
+      caseRuns={cases.data.attempts}
+      caseNames={Object.fromEntries(cases.data.cases.map(item => [item.case_id, item.name]))}
       onSnapshotDeleted={(sid) => {
         if (viewingSnapshot?.snapshot_id === sid) {
           onExitSnapshot();
@@ -3459,6 +3640,8 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   ) : null;
   const jobsSlot = (
     <RecentJobsPanel
+      key={`${workflowId}:${cases.selected}:${viewingSnapshot?.snapshot_id ?? ""}`}
+      scoped={cases.caseScoped || cases.data.cases.length > 1}
       jobs={workflowJobs}
       onSelectGraphNode={onSelectGraphNode}
       currentWorkflowId={workflowId}
@@ -3491,22 +3674,123 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     setRightTab(dockSelection ? "inspector" : "runs");
   }, [dockSelection, Boolean(viewingSnapshot)]);
 
+  const snapshotSelectedNode = viewingSnapshot && snapshotSelectedGraphNodeId
+    ? viewingSnapshot.graph.nodes.find((n) => n.id === snapshotSelectedGraphNodeId) ?? null
+    : null;
   const inspectorSlot = edgeInspectorProps ? (
     <EdgeInspector {...edgeInspectorProps} />
+  ) : viewingSnapshot && snapshotSelectedNode && isCommentGraphNode(snapshotSelectedNode) ? (
+    <div
+      className="hl-node-inspector"
+      style={{
+        padding: "14px",
+        height: "auto",
+        fontSize: "var(--fs-sm)",
+        color: "var(--text-body)",
+        display: "flex",
+        flexDirection: "column",
+        boxSizing: "border-box",
+        overflow: "visible",
+        minHeight: "100%",
+      }}
+    >
+      <section className="hl-inspector-summary" aria-label="Comment overview">
+        <div
+          className="hl-inspector-heading"
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            marginBottom: 12,
+            gap: 12,
+          }}
+        >
+          <div style={{ minWidth: 0, display: "flex", alignItems: "baseline", gap: 8 }}>
+            <div
+              style={{
+                fontSize: "var(--fs-lg)",
+                fontWeight: 600,
+                lineHeight: 1.2,
+                color: "var(--text)",
+              }}
+            >
+              comment
+            </div>
+            <div
+              style={{
+                fontFamily: "var(--font-mono)",
+                fontSize: "var(--fs-xs)",
+                color: "var(--text-muted)",
+              }}
+            >
+              snapshot
+            </div>
+          </div>
+        </div>
+      </section>
+      <div className="hl-snapshot-comment-box" data-hl-snapshot-node-comment="">
+        {normalizeNodeComment(snapshotSelectedNode.comment) ?? "（空注释）"}
+      </div>
+    </div>
   ) : viewingSnapshot ? (
     <SnapshotNodeInspector
       graphNodeId={snapshotSelectedGraphNodeId}
       pack={snapshotSelectedPack}
       job={snapshotSelectedJob}
-      frozenParams={viewingSnapshot.graph.nodes.find(n => n.id === snapshotSelectedGraphNodeId)?.params}
-      frozenPortValues={viewingSnapshot.graph.nodes.find(n => n.id === snapshotSelectedGraphNodeId)?.port_values}
-      frozenComment={viewingSnapshot.graph.nodes.find(n => n.id === snapshotSelectedGraphNodeId)?.comment ?? null}
-      onRerunFromHere={onRerunFromHere}
+      frozenParams={snapshotSelectedNode?.params}
+      frozenPortValues={snapshotSelectedNode?.port_values}
+      frozenComment={snapshotSelectedNode?.comment ?? null}
+      onRerunFromHere={viewingSnapshot.case_id ? undefined : onRerunFromHere}
       preview={snapshotPreviewData?.snapshotId === viewingSnapshot.snapshot_id && snapshotPreviewData.nodeId === snapshotSelectedGraphNodeId ?
         <CanvasContext.Provider value={resolvedCanvasContext}>
           <InspectorPreview key={`${snapshotPreviewData.snapshotId}:${snapshotPreviewData.nodeId}`} data={snapshotPreviewData.data} onShowRun={showPreviewRun} />
         </CanvasContext.Provider> : null}
     />
+  ) : selectedNode && commentNodeData(selectedNode.data) ? (
+    <div
+      className="hl-node-inspector"
+      style={{
+        padding: "14px",
+        height: "auto",
+        fontSize: "var(--fs-sm)",
+        color: "var(--text-body)",
+        display: "flex",
+        flexDirection: "column",
+        boxSizing: "border-box",
+        overflow: "visible",
+        minHeight: "100%",
+      }}
+    >
+      <section className="hl-inspector-summary" aria-label="Comment overview">
+        <div
+          className="hl-inspector-heading"
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            marginBottom: 12,
+            gap: 12,
+          }}
+        >
+          <div style={{ minWidth: 0, display: "flex", alignItems: "baseline", gap: 8 }}>
+            <div
+              style={{
+                fontSize: "var(--fs-lg)",
+                fontWeight: 600,
+                lineHeight: 1.2,
+                color: "var(--text)",
+              }}
+            >
+              comment
+            </div>
+          </div>
+        </div>
+      </section>
+      <NodeCommentField
+        value={selectedNode.data.comment ?? ""}
+        onChange={(comment) => onInspectorChange({ comment })}
+      />
+    </div>
   ) : selectedNode && (selectedNode.data as ViewNodeData).kind === "view" ? (
     <div
       className="hl-node-inspector"
@@ -3780,30 +4064,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         <Splitter label="Resize compute panel" onResize={bottomDock.resize}
           onReset={bottomDock.reset} orientation="horizontal" reverse />
       </div>
-      <section className="hl-compute-dock" aria-label="Bottom dock" style={{ gridArea: "bottom" }}>
-        <div className="hl-dock-tabs hl-bottom-tabs" role="tablist" aria-label="Bottom dock"
-          onKeyDown={event => {
-            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-            event.preventDefault();
-            const next = event.key === "Home" ? "pulse" : event.key === "End" ? "jobs"
-              : bottomTab === "pulse" ? "jobs" : "pulse";
-            setBottomTab(next);
-            document.getElementById(`hl-bottom-tab-${next}`)?.focus();
-          }}>
-          {(["pulse", "jobs"] as const).map(tab => <button key={tab} type="button"
-            role="tab" id={`hl-bottom-tab-${tab}`} aria-controls={`hl-bottom-panel-${tab}`}
-            aria-selected={bottomTab === tab} tabIndex={bottomTab === tab ? 0 : -1}
-            onClick={() => setBottomTab(tab)}>{tab === "pulse" ? "Compute Nodes · Pulse" : "Jobs"}</button>)}
-        </div>
-        <div className="hl-dock-panel" role="tabpanel" id="hl-bottom-panel-pulse"
-          aria-labelledby="hl-bottom-tab-pulse" hidden={bottomTab !== "pulse"}>
-          {nodesSlot}
-        </div>
-        <div className="hl-dock-panel" role="tabpanel" id="hl-bottom-panel-jobs"
-          aria-labelledby="hl-bottom-tab-jobs" hidden={bottomTab !== "jobs"}>
-          {jobsSlot}
-        </div>
-      </section>
+      <BottomDock nodes={nodesSlot} jobs={jobsSlot} />
     </div>
   );
 }

@@ -63,12 +63,38 @@ def serialize(document: WorkflowDocument) -> bytes:
         for key in ("params", "port_values", "param_bindings", "code_identity"):
             if key in node:
                 node[key] = free_mapping(node[key])
-    for key in ("variable_values", "pinned_params", "execution"):
+    for key in ("variable_values", "pinned_params", "execution", "case_preview_nodes"):
         if key in data["graph"]:
             data["graph"][key] = free_mapping(data["graph"][key])
     variables = data["graph"].get("variables", {})
     data["graph"]["variables"] = {key: variables[key] for key in sorted(variables)}
     return (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
+def _is_cosmetic_only_edit(before: WorkflowDocument, after: WorkflowDocument) -> bool:
+    """Return True when only non-semantic observer/layout state changed.
+
+    Dragging nodes (position), toggling preview drawers, editing comments or
+    titles, and manipulating view stickers do not alter execution semantics and
+    must not advance the draft's semantic CAS timestamp or abort an in-flight
+    dispatch.
+    """
+    if before.name != after.name:
+        return False
+    from hololab.gateway.recipe import split_graph
+
+    def _semantic_key(graph: WorkflowGraph) -> dict:
+        recipe, bindings, _ = split_graph(graph)
+        data = recipe.graph.model_dump(mode="json", exclude={"execution"})
+        data["nodes"].sort(key=lambda node: node["id"])
+        data["edges"].sort(key=lambda edge: edge["id"])
+        return {
+            "graph": data,
+            "devices": bindings.devices,
+            "variable_values": bindings.variable_values,
+        }
+
+    return _semantic_key(before.graph) == _semantic_key(after.graph)
 
 
 def write_document(path: Path, document: WorkflowDocument) -> None:
@@ -161,7 +187,7 @@ class WorkflowFiles:
                 return {"loaded": 0, "duplicates": []}
             for path in sorted(paths):
                 try:
-                    document = read_document(path)
+                    document = await asyncio.to_thread(read_document, path)
                     if document.id in found:
                         duplicates.add(document.id)
                         log.warning(
@@ -207,19 +233,31 @@ class WorkflowFiles:
                         task.cancel()
                     if self.on_missing:
                         await self.on_missing(wid, self.revisions[wid])
+            async with self.store._db.read() as conn:
+                registered = {
+                    wid: (path, mtime, cached is not None)
+                    for wid, path, mtime, cached in await conn.execute_fetchall(
+                        """SELECT f.id, f.path, f.mtime_seen, w.workflow_id
+                           FROM workflow_files f LEFT JOIN workflows w ON w.workflow_id = f.id"""
+                    )
+                }
             loaded = 0
             for wid, (document, path) in found.items():
                 if wid not in duplicates:
                     try:
-                        await self.register(document, path)
-                        await self.resolve(wid)
                         old = self.documents.get(wid)
-                        disk = serialize(document)
-                        if (
+                        disk = await asyncio.to_thread(serialize, document)
+                        unchanged = (
                             self.disk_bytes.get(wid) == disk
                             and old is not None
                             and wid not in self.missing_ids
-                        ):
+                        )
+                        if unchanged and registered.get(wid) == (str(path), path.stat().st_mtime, True):
+                            loaded += 1
+                            continue
+                        await self.register(document, path)
+                        await self.resolve(wid)
+                        if unchanged:
                             loaded += 1
                             continue
                         task = self._save_tasks.pop(wid, None)
@@ -229,7 +267,7 @@ class WorkflowFiles:
                         # not echo our own atomic write: it already updated
                         # this cache before scheduling the write.
                         if old is not None and (
-                            serialize(old) != serialize(document) or wid in self.missing_ids
+                            await asyncio.to_thread(serialize, old) != disk or wid in self.missing_ids
                         ):
                             self.revisions[wid] = self.revisions.get(wid, 0) + 1
                             if self.on_changed:
@@ -550,11 +588,12 @@ class WorkflowFiles:
                             "variable_values",
                             "execution",
                             "pinned_params",
+                            "case_preview_nodes",
                         ):
                             raise ValueError("invalid graph field")
                         graph[op["field"]] = op["value"]
                     elif kind == "graph.map.set":
-                        if op["field"] not in ("variables", "variable_values", "pinned_params"):
+                        if op["field"] not in ("variables", "variable_values", "pinned_params", "case_preview_nodes"):
                             raise ValueError("invalid graph mapping")
                         mapping = graph.setdefault(op["field"], {})
                         if op.get("remove"):
@@ -572,7 +611,13 @@ class WorkflowFiles:
                     raise ValueError("edge endpoint missing")
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(f"invalid workflow patch: {exc}") from exc
-            await self.store._save_cached(workflow_id=wid, name=updated.name, graph=updated.graph)
+            cosmetic_only = _is_cosmetic_only_edit(document, updated)
+            await self.store._save_cached(
+                workflow_id=wid,
+                name=updated.name,
+                graph=updated.graph,
+                preserve_updated_ts=cosmetic_only,
+            )
             self.documents[wid] = updated
             rev += 1
             self.revisions[wid] = rev
@@ -590,10 +635,10 @@ class WorkflowFiles:
             async with self.lock:
                 if not path.exists():
                     raise FileNotFoundError(f"workflow file missing: {path}")
-                current = read_document(path)
+                current = await asyncio.to_thread(read_document, path)
                 if serialize(current) != self.disk_bytes.get(wid):
                     raise ValueError(f"workflow file changed before save: {path}")
-                write_document(path, document)
+                await asyncio.to_thread(write_document, path, document)
                 self.disk_bytes[wid] = serialize(document)
                 await self.register(document, path)
                 self._save_tasks.pop(wid, None)

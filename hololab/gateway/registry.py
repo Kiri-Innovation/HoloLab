@@ -5,13 +5,18 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+import threading
 import time
 import uuid
+from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import aiosqlite
+from anyio import CapacityLimiter, to_thread
 from fastapi import WebSocket
 
 from hololab.package_identity import offered_identity, package_key, same_package
@@ -20,7 +25,7 @@ from hololab.protocol.messages import EnvironmentEvidenceEntry, GpuInfo, PackInv
 from hololab.type_registry import type_read_batch
 
 if TYPE_CHECKING:
-    from hololab.gateway.jobs import Job
+    from hololab.gateway.jobs import Job, JobState
 
 
 class NodeAuthError(Exception):
@@ -59,6 +64,14 @@ def _matching_environment(
     ):
         return None
     return report
+
+
+@dataclass(frozen=True)
+class CatalogSession:
+    node_id: str
+    packs: tuple[PackInventoryEntry, ...]
+    envs: dict[str, str]
+    pack_dirs: tuple[str, ...]
 
 
 @dataclass
@@ -118,6 +131,7 @@ class NodeSession:
     intrinsics: list[str] = field(default_factory=list)
     library_wakeup: bool = False
     content_identity: bool = False
+    case_data_identity: bool = False
     environment_checks: bool = False
     pending_environment: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
     registry_v1: bool = False
@@ -142,6 +156,8 @@ class NodeRegistry:
         self._db = db
         self._sessions: dict[str, NodeSession] = {}  # node_id → session
         self._manifest_cache: dict[Path, tuple[tuple[int, ...], Any]] = {}
+        self._manifest_cache_lock = threading.Lock()
+        self._catalog_workers = CapacityLimiter(2)
 
     # -- session lifecycle ---------------------------------------------------
 
@@ -261,11 +277,10 @@ class NodeRegistry:
                 ),
             )
             await conn.execute("DELETE FROM packs WHERE node_id=?", (node_id,))
-            for pk in packs:
-                await conn.execute(
-                    "INSERT INTO packs (node_id, name, version, manifest_hash) VALUES (?, ?, ?, ?)",
-                    (node_id, pk.name, pk.version, pk.manifest_hash),
-                )
+            await conn.executemany(
+                "INSERT INTO packs (node_id, name, version, manifest_hash) VALUES (?, ?, ?, ?)",
+                [(node_id, pk.name, pk.version, pk.manifest_hash) for pk in packs],
+            )
 
         await self._db.write(_write)
 
@@ -348,11 +363,10 @@ class NodeRegistry:
 
         async def _write(conn: aiosqlite.Connection) -> None:
             await conn.execute("DELETE FROM packs WHERE node_id=?", (node_id,))
-            for pk in packs:
-                await conn.execute(
-                    "INSERT INTO packs (node_id, name, version, manifest_hash) VALUES (?, ?, ?, ?)",
-                    (node_id, pk.name, pk.version, pk.manifest_hash),
-                )
+            await conn.executemany(
+                "INSERT INTO packs (node_id, name, version, manifest_hash) VALUES (?, ?, ?, ?)",
+                [(node_id, pk.name, pk.version, pk.manifest_hash) for pk in packs],
+            )
 
         await self._db.write(_write)
 
@@ -458,20 +472,23 @@ class NodeRegistry:
         Check metadata on every lookup so edits, replacements and deletions
         remain visible even before the node sends packs_updated. Catalogs
         themselves are rebuilt from live sessions, preserving availability.
-        Return a copy: catalog callers can mutate nested tags/defaults.
+        The parsed declaration is private. Copy mutable values at the point
+        they enter a caller-visible port or catalog response.
         """
         from hololab.manifest import load_manifest
 
         stat = path.stat()
         stamp = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
-        cached = self._manifest_cache.get(path)
+        with self._manifest_cache_lock:
+            cached = self._manifest_cache.get(path)
         if cached is not None and cached[0] == stamp:
-            return cached[1].model_copy(deep=True)
+            return cached[1]
         manifest, _sha = load_manifest(path)
-        if len(self._manifest_cache) >= 512 and path not in self._manifest_cache:
-            self._manifest_cache.pop(next(iter(self._manifest_cache)))
-        self._manifest_cache[path] = (stamp, manifest)
-        return manifest.model_copy(deep=True)
+        with self._manifest_cache_lock:
+            if len(self._manifest_cache) >= 512 and path not in self._manifest_cache:
+                self._manifest_cache.pop(next(iter(self._manifest_cache)))
+            self._manifest_cache[path] = (stamp, manifest)
+        return manifest
 
     def get_output_port_spec(
         self, algorithm_name: str, algorithm_version: str, output_port_name: str
@@ -517,7 +534,8 @@ class NodeRegistry:
                         manifest = self._load_manifest_cached(p)
                     except Exception:
                         continue
-                    return manifest.outputs.get(output_port_name)
+                    port = manifest.outputs.get(output_port_name)
+                    return port.model_copy(deep=True) if port is not None else None
         return None
 
     def get_output_dim_labels(
@@ -584,8 +602,27 @@ class NodeRegistry:
             for r in rows
         ]
 
+    async def catalog_projection(
+        self, *, keys: set[tuple[str, str]] | None = None
+    ) -> list[dict[str, Any]]:
+        """Build a palette response from one captured view of the online inventory."""
+        sessions = tuple(
+            CatalogSession(
+                session.node_id, tuple(session.packs), dict(session.envs), tuple(session.pack_dirs)
+            )
+            for session in self._sessions.values()
+        )
+        return await to_thread.run_sync(
+            partial(self.catalog_json, keys=keys, sessions=sessions), limiter=self._catalog_workers
+        )
+
     @type_read_batch
-    def catalog_json(self, *, keys: set[tuple[str, str]] | None = None) -> list[dict[str, Any]]:
+    def catalog_json(
+        self,
+        *,
+        keys: set[tuple[str, str]] | None = None,
+        sessions: tuple[CatalogSession, ...] | None = None,
+    ) -> list[dict[str, Any]]:
         """Aggregated pack catalog with full port/param signatures.
 
         Deduped by (name, version) across all connected nodes so the frontend
@@ -657,16 +694,23 @@ class NodeRegistry:
                     return m
             return None
 
-        for session in self._sessions.values():
+        for session in sessions if sessions is not None else self._sessions.values():
+            packs_by_key = {}
             for pk in session.packs:
-                if keys is not None and package_key(pk.name, pk.version) not in keys:
+                key = package_key(pk.name, pk.version)
+                if keys is None or key in keys:
+                    packs_by_key.setdefault(key, []).append(pk)
+
+            for pk in session.packs:
+                key = package_key(pk.name, pk.version)
+                offered = packs_by_key.get(key)
+                if offered is None:
                     continue
                 conflict = None
                 try:
-                    offered_identity(session.packs, pk.name, pk.version)
+                    offered_identity(offered, pk.name, pk.version)
                 except ValueError as exc:
                     conflict = str(exc)
-                key = package_key(pk.name, pk.version)
                 content = getattr(pk, "content", None)
                 if hasattr(content, "model_dump"):
                     content = content.model_dump(mode="json")
@@ -730,6 +774,11 @@ class NodeRegistry:
                 entry["locations_by_node"][session.node_id] = [
                     location.model_dump(mode="json") for location in pk.locations
                 ]
+                if pk.array_outputs:
+                    entry.setdefault("array_outputs_by_node", {})[session.node_id] = {
+                        port: binding.model_dump(mode="json")
+                        for port, binding in pk.array_outputs.items()
+                    }
                 runtime = getattr(pk, "runtime", None)
                 environment = getattr(pk, "environment", None)
                 env_name = runtime.get("env") if isinstance(runtime, dict) else None
@@ -764,14 +813,12 @@ class NodeRegistry:
                         entry["docs"] = manifest.docs
                         entry["source_entry"] = manifest.source_entry
                         entry["root"] = manifest.root
-                        entry["cold"] = manifest.cold
+                        entry["cold"] = list(manifest.cold)
                         entry["requires"] = (
                             manifest.requires.as_dict() if manifest.requires is not None else None
                         )
-                        entry["type_capabilities"] = {
-                            tag: capability.model_dump(mode="json")
-                            for tag, capability in manifest.type_capabilities.items()
-                        }
+                        if pk.origin == "bundled" and manifest.array_operation is not None:
+                            entry["array_operation"] = manifest.array_operation.model_dump(mode="json")
                         entry["arrayable"] = manifest.arrayable
                         entry["parallelism"] = manifest.parallelism
                         entry["node_viewers"] = [
@@ -782,10 +829,10 @@ class NodeRegistry:
                         )
                         entry["inputs"] = {
                             n: {
-                                "tags": s.tags,
+                                "tags": list(s.tags),
                                 "required": s.required,
                                 "inline": s.inline,
-                                "inline_default": s.inline_default,
+                                "inline_default": deepcopy(s.inline_default),
                                 "require_axis_label_match": s.require_axis_label_match,
                                 "storage": s.storage.value,
                                 "description": s.description,
@@ -803,7 +850,7 @@ class NodeRegistry:
 
                         entry["outputs"] = {
                             n: {
-                                "tags": s.tags,
+                                "tags": list(s.tags),
                                 "storage": s.storage.value,
                                 "description": s.description,
                                 "arrayed": s.arrayed,
@@ -838,9 +885,9 @@ class NodeRegistry:
                                 "items": s.items.value if s.items else None,
                                 "min": s.min,
                                 "max": s.max,
-                                "values": s.values,
+                                "values": deepcopy(s.values),
                                 "pinned": s.pinned,
-                                "default": s.default,
+                                "default": deepcopy(s.default),
                                 "description": s.description,
                                 "optional": s.optional,
                                 "must_exist": s.must_exist,
@@ -1048,6 +1095,13 @@ class JobsStore:
         return json.loads(row[0]) if row else None
 
     async def create(self, job: Job) -> None:
+        async def write(conn):
+            await self._create_in_transaction(conn, job)
+
+        await self._db.write(write)
+
+    @staticmethod
+    async def _create_in_transaction(conn, job: Job) -> None:
         from hololab.gateway.jobs import Job, JobState  # local import to avoid cycle
 
         assert isinstance(job, Job)
@@ -1065,69 +1119,66 @@ class JobsStore:
             and job.graph_node_id is not None
         )
 
-        async def _write(conn: aiosqlite.Connection) -> None:
-            from hololab.gateway.artifact_lifecycle import (
-                validate_input_references,
-                validate_job_references,
-                validate_snapshot_writable,
-            )
+        from hololab.gateway.artifact_lifecycle import (
+            validate_input_references,
+            validate_job_references,
+            validate_snapshot_writable,
+        )
 
-            await validate_snapshot_writable(conn, job.snapshot_id)
-            await validate_input_references(conn, job.input_handles.values())
-            if job.reused_from_job_id or job.parent_job_id:
-                await validate_job_references(conn, [job.reused_from_job_id or job.parent_job_id])
+        await validate_snapshot_writable(conn, job.snapshot_id)
+        await validate_input_references(conn, job.input_handles.values())
+        if job.reused_from_job_id or job.parent_job_id:
+            await validate_job_references(conn, [job.reused_from_job_id or job.parent_job_id])
+        await conn.execute(
+            """
+            INSERT INTO jobs
+                (job_id, snapshot_id, workflow_id, node_id, graph_node_id,
+                 algorithm_name, algorithm_version, params_json, input_handles_json,
+                 state, progress_current, progress_total, fail_reason, fail_exit_code,
+                 fail_message, created_ts, updated_ts, reused_from_job_id,
+                 parent_job_id, shard_element_id, started_ts, expected_shards,
+                 shard_element_ids_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                job.job_id,
+                job.snapshot_id,
+                job.workflow_id,
+                job.node_id,
+                job.graph_node_id,
+                job.algorithm_name,
+                job.algorithm_version,
+                json.dumps(job.params),
+                json.dumps(job.input_handles),
+                job.state.value,
+                job.progress_current,
+                job.progress_total,
+                job.fail_reason.value if job.fail_reason else None,
+                job.fail_exit_code,
+                job.fail_message,
+                job.created_ts,
+                job.updated_ts,
+                job.reused_from_job_id,
+                job.parent_job_id,
+                job.shard_element_id,
+                job.started_ts,
+                job.expected_shards,
+                json.dumps(job.shard_element_ids) if job.shard_element_ids else None,
+            ),
+        )
+        await conn.execute(
+            "INSERT INTO job_events (job_id, kind, payload_json, ts) VALUES (?, ?, ?, ?)",
+            (job.job_id, "created", json.dumps({"state": job.state.value}), job.created_ts),
+        )
+        if also_attribute:
             await conn.execute(
                 """
-                INSERT INTO jobs
-                    (job_id, snapshot_id, workflow_id, node_id, graph_node_id,
-                     algorithm_name, algorithm_version, params_json, input_handles_json,
-                     state, progress_current, progress_total, fail_reason, fail_exit_code,
-                     fail_message, created_ts, updated_ts, reused_from_job_id,
-                     parent_job_id, shard_element_id, started_ts, expected_shards,
-                     shard_element_ids_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT OR IGNORE INTO snapshot_jobs
+                    (snapshot_id, job_id, graph_node_id)
+                VALUES (?, ?, ?)
                 """,
-                (
-                    job.job_id,
-                    job.snapshot_id,
-                    job.workflow_id,
-                    job.node_id,
-                    job.graph_node_id,
-                    job.algorithm_name,
-                    job.algorithm_version,
-                    json.dumps(job.params),
-                    json.dumps(job.input_handles),
-                    job.state.value,
-                    job.progress_current,
-                    job.progress_total,
-                    job.fail_reason.value if job.fail_reason else None,
-                    job.fail_exit_code,
-                    job.fail_message,
-                    job.created_ts,
-                    job.updated_ts,
-                    job.reused_from_job_id,
-                    job.parent_job_id,
-                    job.shard_element_id,
-                    job.started_ts,
-                    job.expected_shards,
-                    json.dumps(job.shard_element_ids) if job.shard_element_ids else None,
-                ),
+                (job.snapshot_id, job.job_id, job.graph_node_id),
             )
-            await conn.execute(
-                "INSERT INTO job_events (job_id, kind, payload_json, ts) VALUES (?, ?, ?, ?)",
-                (job.job_id, "created", json.dumps({"state": job.state.value}), job.created_ts),
-            )
-            if also_attribute:
-                await conn.execute(
-                    """
-                    INSERT OR IGNORE INTO snapshot_jobs
-                        (snapshot_id, job_id, graph_node_id)
-                    VALUES (?, ?, ?)
-                    """,
-                    (job.snapshot_id, job.job_id, job.graph_node_id),
-                )
-
-        await self._db.write(_write)
 
     async def create_many(self, jobs: list[Job]) -> None:
         """Insert N jobs + their ``created`` events under one SQLite transaction.
@@ -1251,6 +1302,25 @@ class JobsStore:
         await self._db.write(_write)
 
     async def update(self, job: Job, event_kind: str, event_payload_json: str) -> None:
+        async def write(conn):
+            await self._update_in_transaction(conn, job, event_kind, event_payload_json)
+
+        await self._db.write(write)
+
+        # After the commit lands, notify anyone awaiting this job's terminal
+        # transition. Non-terminal updates (progress ticks, RUNNING flip)
+        # are ignored — waiters only care about DONE / FAILED / CANCELLED
+        # / INTERRUPTED. Notifying pre-commit would let a subscriber's
+        # ``store.get(job_id)`` race the writer and see the pre-transition
+        # row; running it post-commit guarantees the terminal state is
+        # visible on the reader connection.
+        if job.state.value in self._TERMINAL_STATES:
+            self._notify_terminal(job)
+
+    @staticmethod
+    async def _update_in_transaction(
+        conn, job: Job, event_kind: str, event_payload_json: str
+    ) -> None:
         # V8 attribution: when a job transitions INTO done and has both
         # snapshot_id + graph_node_id, we also insert the snapshot_jobs
         # row here. The WS ``job_done`` handler also writes it (belt-and-
@@ -1265,67 +1335,78 @@ class JobsStore:
             and job.graph_node_id is not None
         )
 
-        async def _write(conn: aiosqlite.Connection) -> None:
-            if also_attribute:
-                from hololab.gateway.artifact_lifecycle import (
-                    validate_job_references,
-                    validate_snapshot_writable,
-                )
+        if also_attribute:
+            from hololab.gateway.artifact_lifecycle import (
+                validate_job_references,
+                validate_snapshot_writable,
+            )
 
-                await validate_snapshot_writable(conn, job.snapshot_id)
-                await validate_job_references(conn, [job.job_id])
+            await validate_snapshot_writable(conn, job.snapshot_id)
+            await validate_job_references(conn, [job.job_id])
+        await conn.execute(
+            """
+            UPDATE jobs SET
+                node_id=?,
+                state=?,
+                progress_current=?,
+                progress_total=?,
+                fail_reason=?,
+                fail_exit_code=?,
+                fail_message=?,
+                updated_ts=?,
+                started_ts=COALESCE(started_ts, ?)
+            WHERE job_id=?
+            """,
+            (
+                job.node_id,
+                job.state.value,
+                job.progress_current,
+                job.progress_total,
+                job.fail_reason.value if job.fail_reason else None,
+                job.fail_exit_code,
+                job.fail_message,
+                job.updated_ts,
+                job.started_ts,
+                job.job_id,
+            ),
+        )
+        await conn.execute(
+            "INSERT INTO job_events (job_id, kind, payload_json, ts) VALUES (?, ?, ?, ?)",
+            (job.job_id, event_kind, event_payload_json, job.updated_ts),
+        )
+        if also_attribute:
             await conn.execute(
                 """
-                UPDATE jobs SET
-                    node_id=?,
-                    state=?,
-                    progress_current=?,
-                    progress_total=?,
-                    fail_reason=?,
-                    fail_exit_code=?,
-                    fail_message=?,
-                    updated_ts=?,
-                    started_ts=COALESCE(started_ts, ?)
-                WHERE job_id=?
+                INSERT OR IGNORE INTO snapshot_jobs
+                    (snapshot_id, job_id, graph_node_id)
+                VALUES (?, ?, ?)
                 """,
-                (
-                    job.node_id,
-                    job.state.value,
-                    job.progress_current,
-                    job.progress_total,
-                    job.fail_reason.value if job.fail_reason else None,
-                    job.fail_exit_code,
-                    job.fail_message,
-                    job.updated_ts,
-                    job.started_ts,
-                    job.job_id,
-                ),
+                (job.snapshot_id, job.job_id, job.graph_node_id),
             )
-            await conn.execute(
-                "INSERT INTO job_events (job_id, kind, payload_json, ts) VALUES (?, ?, ?, ?)",
-                (job.job_id, event_kind, event_payload_json, job.updated_ts),
-            )
-            if also_attribute:
+
+    async def create_assigned(
+        self, job: Job, *, node_id: str, code_identity: dict | None, attribute: bool
+    ) -> Job:
+        """Commit creation, immutable evidence and assignment before the node can see it."""
+        from hololab.gateway.jobs import JobState, JobStateMachine, event_from_transition
+
+        async def write(conn):
+            await self._create_in_transaction(conn, job)
+            if code_identity is not None:
                 await conn.execute(
-                    """
-                    INSERT OR IGNORE INTO snapshot_jobs
-                        (snapshot_id, job_id, graph_node_id)
-                    VALUES (?, ?, ?)
-                    """,
-                    (job.snapshot_id, job.job_id, job.graph_node_id),
+                    "INSERT INTO job_code_identities VALUES (?, ?)",
+                    (job.job_id, json.dumps(code_identity, sort_keys=True)),
                 )
+            if attribute:
+                await SnapshotJobsStore.attribute_in_transaction(
+                    conn, job.snapshot_id, [(job.job_id, job.graph_node_id)]
+                )
+            assigned = JobStateMachine.transition(job, JobState.ASSIGNED, node_id=node_id)
+            kind, payload = event_from_transition(job, assigned)
+            await self._update_in_transaction(conn, assigned, kind, payload)
+            return assigned
 
-        await self._db.write(_write)
-
-        # After the commit lands, notify anyone awaiting this job's terminal
-        # transition. Non-terminal updates (progress ticks, RUNNING flip)
-        # are ignored — waiters only care about DONE / FAILED / CANCELLED
-        # / INTERRUPTED. Notifying pre-commit would let a subscriber's
-        # ``store.get(job_id)`` race the writer and see the pre-transition
-        # row; running it post-commit guarantees the terminal state is
-        # visible on the reader connection.
-        if job.state.value in self._TERMINAL_STATES:
-            self._notify_terminal(job)
+        return await self._db.write(write)
 
     async def record_event(
         self, job_id: str, kind: str, payload: dict[str, Any] | None = None
@@ -1692,6 +1773,7 @@ class JobsStore:
         state: str | None = None,
         algorithm_name: str | None = None,
         order: str = "desc",
+        include_cases: bool = True,
     ) -> list[dict[str, Any]]:
         """Return recent jobs as JSON-friendly dicts.
 
@@ -1711,6 +1793,8 @@ class JobsStore:
 
         clauses: list[str] = []
         params: list[Any] = []
+        if not include_cases:
+            clauses.append("NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.snapshot_id=jobs.snapshot_id AND s.case_id IS NOT NULL)")
         if workflow_id:
             clauses.append("workflow_id=?")
             params.append(workflow_id)
@@ -1794,21 +1878,42 @@ class JobsStore:
         Returned in job creation order.
         """
 
-        async with self._db.read() as conn:
-            async with conn.execute(
+        return (await self.list_by_snapshots([snapshot_id]))[snapshot_id]
+
+    async def protected_graph_nodes(self, snapshot_id: str) -> set[str]:
+        """Read only membership identities needed by the Continue decision."""
+        async with (
+            self._db.read() as conn,
+            conn.execute(
                 """
-                SELECT j.job_id, j.workflow_id, j.node_id, sj.graph_node_id,
-                       j.algorithm_name, j.algorithm_version,
-                       j.state, j.progress_current, j.progress_total,
-                       j.fail_reason, j.fail_exit_code, j.fail_message,
-                       j.params_json, j.input_handles_json,
-                       j.created_ts, j.updated_ts,
-                       j.reused_from_job_id, j.started_ts,
-                       j.parent_job_id, j.shard_element_id, j.expected_shards,
-                       j.shard_element_ids_json
-                FROM snapshot_jobs sj
-                JOIN jobs j ON j.job_id = sj.job_id
-                WHERE sj.snapshot_id = ?
+                SELECT graph_node_id FROM snapshot_jobs WHERE snapshot_id=?
+                UNION
+                SELECT j.graph_node_id FROM jobs j
+                WHERE j.snapshot_id=? AND j.state!='done'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM snapshot_jobs sj
+                      WHERE sj.snapshot_id=j.snapshot_id AND sj.job_id=j.job_id
+                  )
+                """,
+                (snapshot_id, snapshot_id),
+            ) as cur,
+        ):
+            return {row[0] for row in await cur.fetchall() if row[0]}
+
+    async def list_by_snapshots(
+        self, snapshot_ids: list[str], *,
+        connection: aiosqlite.Connection | None = None,
+        members_only: bool = False,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Hydrate candidate memberships and shared handles in one read transaction."""
+        by_snapshot = {sid: [] for sid in snapshot_ids}
+        if not by_snapshot:
+            return by_snapshot
+
+        encoded_ids = json.dumps(list(by_snapshot))
+        # Forks require actual snapshot membership. Canvas readers also
+        # display legacy unfinished attempts that never acquired a bridge row.
+        unattributed = "" if members_only else """
                 UNION ALL
                 SELECT j.job_id, j.workflow_id, j.node_id, j.graph_node_id,
                        j.algorithm_name, j.algorithm_version,
@@ -1818,34 +1923,44 @@ class JobsStore:
                        j.created_ts, j.updated_ts,
                        j.reused_from_job_id, j.started_ts,
                        j.parent_job_id, j.shard_element_id, j.expected_shards,
-                       j.shard_element_ids_json
+                       j.shard_element_ids_json, j.snapshot_id
                 FROM jobs j
-                WHERE j.snapshot_id = ?
+                WHERE j.snapshot_id IN (SELECT value FROM json_each(?))
                   AND j.state != 'done'
-                  AND j.job_id NOT IN (
-                      SELECT sj2.job_id
-                      FROM snapshot_jobs sj2
-                      WHERE sj2.snapshot_id = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM snapshot_jobs sj2
+                      WHERE sj2.snapshot_id = j.snapshot_id AND sj2.job_id = j.job_id
                   )
-                ORDER BY created_ts ASC
+        """
+        arguments = (encoded_ids,) if members_only else (encoded_ids, encoded_ids)
+        async with (self._db.read() if connection is None else nullcontext(connection)) as conn:
+            async with conn.execute(
+                f"""
+                SELECT j.job_id, j.workflow_id, j.node_id, sj.graph_node_id,
+                       j.algorithm_name, j.algorithm_version,
+                       j.state, j.progress_current, j.progress_total,
+                       j.fail_reason, j.fail_exit_code, j.fail_message,
+                       j.params_json, j.input_handles_json,
+                       j.created_ts, j.updated_ts,
+                       j.reused_from_job_id, j.started_ts,
+                       j.parent_job_id, j.shard_element_id, j.expected_shards,
+                       j.shard_element_ids_json, sj.snapshot_id AS membership_snapshot
+                FROM snapshot_jobs sj
+                JOIN jobs j ON j.job_id = sj.job_id
+                WHERE sj.snapshot_id IN (SELECT value FROM json_each(?))
+                {unattributed}
+                ORDER BY membership_snapshot, created_ts ASC
                 """,
-                (snapshot_id, snapshot_id, snapshot_id),
+                arguments,
             ) as cur:
                 rows = await cur.fetchall()
 
-            # Dedup by job_id (a job attributed via the bridge AND also
-            # having jobs.snapshot_id = this snapshot appears twice from
-            # the UNION ALL — the bridge row wins by virtue of coming
-            # first thanks to created_ts ordering being stable for the
-            # same job).
-            seen: set[str] = set()
-            unique_rows = []
-            for r in rows:
-                if r[0] in seen:
-                    continue
-                seen.add(r[0])
-                unique_rows.append(r)
-            rows = unique_rows
+            # Bridge membership wins, including when one job is attributed
+            # under different graph node IDs in different snapshots.
+            unique_rows = {}
+            for row in rows:
+                unique_rows.setdefault((row[22], row[0]), row)
+            rows = list(unique_rows.values())
 
             # For output-handle lookup: handles are keyed by the
             # *producing* job_id. Under the new bridge, snapshot_jobs
@@ -1854,23 +1969,20 @@ class JobsStore:
             # walk required. We keep the reused_from_job_id fallback
             # for defence in depth: any pre-V8 row that slipped through
             # backfill still resolves.
-            lookup_ids: list[str] = []
-            for r in rows:
-                lookup_ids.append(r[0])
-                if r[16] is not None:
-                    lookup_ids.append(r[16])
+            lookup_ids = list(
+                dict.fromkeys(jid for row in rows for jid in (row[0], row[16]) if jid)
+            )
             output_handles_by_id: dict[str, dict[str, str]] = {jid: {} for jid in lookup_ids}
             output_handle_states_by_id: dict[str, dict[str, str]] = {jid: {} for jid in lookup_ids}
             if lookup_ids:
-                placeholders = ",".join("?" for _ in lookup_ids)
                 async with conn.execute(
-                    f"""
+                    """
                     SELECT job_id, output_port_name, handle_id, deleted_ts
                     FROM handles
-                    WHERE job_id IN ({placeholders})
+                    WHERE job_id IN (SELECT value FROM json_each(?))
                       AND output_port_name IS NOT NULL
                     """,
-                    lookup_ids,
+                    (json.dumps(lookup_ids),),
                 ) as cur:
                     for h_job_id, port_name, handle_id, deleted_ts in await cur.fetchall():
                         output_handles_by_id[h_job_id][port_name] = handle_id
@@ -1878,45 +1990,68 @@ class JobsStore:
                             "deleted" if deleted_ts is not None else "pending"
                         )
 
-        return [
-            {
-                "job_id": r[0],
-                "workflow_id": r[1],
-                "node_id": r[2],
-                "graph_node_id": r[3],
-                "algorithm_name": r[4],
-                "algorithm_version": r[5],
-                "state": r[6],
-                "progress": {"current": r[7], "total": r[8]} if r[7] is not None else None,
-                "fail_reason": r[9],
-                "fail_exit_code": r[10],
-                "fail_message": r[11],
-                "params": json.loads(r[12]),
-                "input_handles": json.loads(r[13]),
-                "output_handles": (
-                    output_handles_by_id.get(r[0])
-                    or (output_handles_by_id.get(r[16]) if r[16] is not None else None)
-                    or None
-                ),
-                "output_handle_states": (
-                    output_handle_states_by_id.get(r[0])
-                    or (output_handle_states_by_id.get(r[16]) if r[16] is not None else None)
-                    or {}
-                ),
-                "reused_from_job_id": r[16],
-                "started_ts": r[17],
-                "parent_job_id": r[18],
-                "shard_element_id": r[19],
-                "expected_shards": r[20],
-                "shard_element_ids": json.loads(r[21]) if r[21] else None,
-                "created_ts": r[14],
-                "updated_ts": r[15],
-            }
-            for r in rows
-        ]
+        for r in rows:
+            by_snapshot[r[22]].append(
+                {
+                    "job_id": r[0],
+                    "workflow_id": r[1],
+                    "node_id": r[2],
+                    "graph_node_id": r[3],
+                    "algorithm_name": r[4],
+                    "algorithm_version": r[5],
+                    "state": r[6],
+                    "progress": {"current": r[7], "total": r[8]} if r[7] is not None else None,
+                    "fail_reason": r[9],
+                    "fail_exit_code": r[10],
+                    "fail_message": r[11],
+                    "params": json.loads(r[12]),
+                    "input_handles": json.loads(r[13]),
+                    "output_handles": (
+                        output_handles_by_id.get(r[0])
+                        or (output_handles_by_id.get(r[16]) if r[16] is not None else None)
+                        or None
+                    ),
+                    "output_handle_states": (
+                        output_handle_states_by_id.get(r[0])
+                        or (output_handle_states_by_id.get(r[16]) if r[16] is not None else None)
+                        or {}
+                    ),
+                    "reused_from_job_id": r[16],
+                    "started_ts": r[17],
+                    "parent_job_id": r[18],
+                    "shard_element_id": r[19],
+                    "expected_shards": r[20],
+                    "shard_element_ids": json.loads(r[21]) if r[21] else None,
+                    "created_ts": r[14],
+                    "updated_ts": r[15],
+                }
+            )
+        return by_snapshot
 
 
 # -- snapshot_jobs bridge: many-to-many attribution ---------------------------
+
+
+_ATTRIBUTED_JOB = """
+WITH candidates AS (
+    SELECT j.job_id, j.parent_job_id, j.created_ts
+    FROM snapshot_jobs sj
+    JOIN jobs j ON j.job_id = sj.job_id
+    WHERE sj.snapshot_id = ? AND sj.graph_node_id = ?
+)
+SELECT COALESCE(
+    (
+        SELECT job_id FROM candidates
+        WHERE parent_job_id IS NULL
+        ORDER BY created_ts DESC LIMIT 1
+    ),
+    (
+        SELECT parent_job_id FROM candidates
+        WHERE parent_job_id IS NOT NULL
+        ORDER BY created_ts DESC LIMIT 1
+    )
+)
+"""
 
 
 class SnapshotJobsStore:
@@ -1999,7 +2134,9 @@ class SnapshotJobsStore:
             [(snapshot_id, job_id, gnode) for job_id, gnode in rows],
         )
 
-    async def get_job_at(self, snapshot_id: str, graph_node_id: str) -> str | None:
+    async def get_job_at(
+        self, snapshot_id: str, graph_node_id: str, *, conn: aiosqlite.Connection | None = None,
+    ) -> str | None:
         """Return the ``job_id`` attributed to ``graph_node_id`` in this
         snapshot, or ``None`` if that slot is empty.
 
@@ -2028,39 +2165,65 @@ class SnapshotJobsStore:
              DB, only the bridge row was missing.
         """
 
-        async with (
-            self._db.read() as conn,
-            conn.execute(
-                """
-                WITH candidates AS (
-                    SELECT j.job_id, j.parent_job_id, j.created_ts
-                    FROM snapshot_jobs sj
-                    JOIN jobs j ON j.job_id = sj.job_id
-                    WHERE sj.snapshot_id = ? AND sj.graph_node_id = ?
-                )
-                SELECT COALESCE(
-                    (
-                        SELECT job_id FROM candidates
-                        WHERE parent_job_id IS NULL
-                        ORDER BY created_ts DESC LIMIT 1
-                    ),
-                    (
-                        SELECT parent_job_id FROM candidates
-                        WHERE parent_job_id IS NOT NULL
-                        ORDER BY created_ts DESC LIMIT 1
-                    )
-                )
+        if conn is not None:
+            return await self._job_at(conn, snapshot_id, graph_node_id)
+        async with self._db.read() as conn:
+            return await self._job_at(conn, snapshot_id, graph_node_id)
+
+    async def dispatch_slot_with_head(
+        self, workflow_id: str, snapshot_id: str, graph_node_id: str,
+    ) -> tuple[str | None, JobState | None, bool, str | None, bool]:
+        """Read the head and the attributed producer from the same DB view."""
+        from hololab.gateway.artifact_lifecycle import resolve_job_origin
+        from hololab.gateway.jobs import JobState
+
+        fields = """job_id,state,parent_job_id,reused_from_job_id,
+            CASE WHEN state IN ('failed','cancelled')
+                THEN EXISTS (SELECT 1 FROM handles WHERE job_id=jobs.job_id)
+                ELSE 0 END"""
+        async with self._db.read() as conn:
+            rows = await conn.execute_fetchall(
+                f"""
+                SELECT {fields}, head.snapshot_id,
+                       EXISTS (SELECT 1 FROM case_versions WHERE version_id=?)
+                FROM (SELECT 1)
+                LEFT JOIN jobs ON jobs.job_id=({_ATTRIBUTED_JOB})
+                LEFT JOIN (
+                    SELECT snapshot_id FROM snapshots WHERE workflow_id=? AND case_id IS NULL
+                    ORDER BY created_ts DESC LIMIT 1
+                ) AS head ON 1
                 """,
-                (snapshot_id, graph_node_id),
-            ) as cur,
-        ):
+                (snapshot_id, snapshot_id, graph_node_id, workflow_id),
+            )
+            job_id, state_name, parent, reused, has_handle, head, frozen_case_version = rows[0]
+            if job_id is None:
+                return None, None, True, head, bool(frozen_case_version)
+            if parent or reused:
+                origin = await resolve_job_origin(conn, job_id)
+                rows = await conn.execute_fetchall(
+                    f"SELECT {fields} FROM jobs WHERE job_id=?", (origin,)
+                )
+                if not rows:
+                    return None, None, True, head, bool(frozen_case_version)
+                job_id, state_name, _, _, has_handle = rows[0]
+            state = JobState(state_name)
+            retryable = state in (JobState.FAILED, JobState.CANCELLED) and not has_handle
+            return job_id, state, retryable, head, bool(frozen_case_version)
+
+    @staticmethod
+    async def _job_at(
+        conn: aiosqlite.Connection, snapshot_id: str, graph_node_id: str,
+    ) -> str | None:
+        async with conn.execute(
+            _ATTRIBUTED_JOB,
+            (snapshot_id, graph_node_id),
+        ) as cur:
             row = await cur.fetchone()
         if not row or row[0] is None:
             return None
         from hololab.gateway.artifact_lifecycle import resolve_job_origin
 
-        async with self._db.read() as conn:
-            return await resolve_job_origin(conn, row[0])
+        return await resolve_job_origin(conn, row[0])
 
     async def list_attributions(self, snapshot_id: str) -> list[dict[str, str]]:
         """Return ``[{job_id, graph_node_id}]`` for one snapshot."""
@@ -2095,7 +2258,7 @@ class SnapshotJobsStore:
             conn.execute(
                 """
                 SELECT snapshot_id FROM snapshots
-                WHERE workflow_id = ?
+                WHERE workflow_id = ? AND case_id IS NULL
                 ORDER BY created_ts DESC
                 LIMIT 1
                 """,

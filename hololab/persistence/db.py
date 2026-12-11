@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -271,6 +272,10 @@ class Database:
 
         if self._closed:
             raise RuntimeError("database is closed")
+        from hololab.persistence.diagnostics import current
+
+        metrics = current.get()
+        started = time.perf_counter() if metrics is not None else 0
         owned = self._mutation_owner is asyncio.current_task()
         if not owned:
             async with self._mutation_condition:
@@ -279,6 +284,26 @@ class Database:
                 )
                 self._active_writes += 1
         fut: asyncio.Future[T] = asyncio.get_event_loop().create_future()
+        if metrics is not None:
+            queued_at = time.perf_counter()
+            metrics["write_admission_ms"] = (
+                metrics.get("write_admission_ms", 0) + (queued_at - started) * 1000
+            )
+            original = fn
+
+            async def measured(conn):
+                entered = time.perf_counter()
+                metrics["write_until_callback_ms"] = (
+                    metrics.get("write_until_callback_ms", 0) + (entered - queued_at) * 1000
+                )
+                try:
+                    return await original(conn)
+                finally:
+                    metrics["write_callback_ms"] = (
+                        metrics.get("write_callback_ms", 0) + (time.perf_counter() - entered) * 1000
+                    )
+
+            fn = measured
         try:
             await self._writer_queue.put((fn, fut))
             # Cancellation must not release admission before the queued write
@@ -289,6 +314,10 @@ class Database:
                 await asyncio.shield(fut)
                 raise
         finally:
+            if metrics is not None:
+                metrics["write_total_ms"] = (
+                    metrics.get("write_total_ms", 0) + (time.perf_counter() - started) * 1000
+                )
             if not owned:
                 async with self._mutation_condition:
                     self._active_writes -= 1
@@ -337,13 +366,14 @@ class Database:
             await asyncio.shield(opening)
             if self._closed:
                 raise RuntimeError("database is not open")
-            from hololab.persistence.diagnostics import enabled, instrument_reader
+            from hololab.persistence.diagnostics import current, enabled, instrument_reader
 
-            if enabled():
+            if current.get() is not None or enabled():
                 instrument_reader(conn)
-            for statement in ("PRAGMA foreign_keys=ON", "PRAGMA query_only=ON", "BEGIN"):
-                async with conn.execute(statement):
-                    pass
+            # This connection is newly opened and owns no transaction yet.
+            # Initialize the read snapshot in one worker call before yielding.
+            async with conn.executescript("PRAGMA foreign_keys=ON; PRAGMA query_only=ON; BEGIN;"):
+                pass
             yield conn
         finally:
             # Closing rolls back this read transaction and releases its cursors.

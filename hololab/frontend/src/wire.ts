@@ -104,6 +104,7 @@ export interface WorkflowChangedPayload {
   error?: string | null;
 }
 export interface JobUpdatePayload {
+  case_id?: string | null;
   job_id: string;
   state: string;
   workflow_id: string;
@@ -353,6 +354,12 @@ export interface PackLocation {
 }
 
 export interface CatalogPack {
+  array_operation?: {kind: 'index' | 'slice' | 'length'; input: string; output: string};
+  array_outputs_by_node?: Record<string, Record<string, {
+    type_ref: string;
+    type_identities: Record<string, {code_sha256: string; manifest_sha256: string; codec_sha256: string}>;
+    access: {axis: string; element: string; element_storage: 'dir' | 'file'; sliceable: boolean};
+  }>>;
   type_generation?: string;
   locations_by_node?: Record<string, PackLocation[]>;
   requires?: Record<string, unknown> | null;
@@ -616,7 +623,7 @@ export interface LatestRun {
   output_handles: Record<string, LatestOutputHandle>;
 }
 
-export interface VariableDeclaration { type: "path" | "int" | "float"; description?: string; default?: unknown; }
+export interface VariableDeclaration { type: "path" | "int" | "float"; description?: string; default?: unknown; case_value_key?: string; }
 export type VariableDeclarations = Record<string, VariableDeclaration>;
 
 export interface GraphNode {
@@ -625,8 +632,8 @@ export interface GraphNode {
   local_params?: string[];
   param_bindings?: Record<string, string>;
   id: string;
-  // Missing means algorithm for graphs saved before view stickers shipped.
-  kind?: "algorithm" | "view" | "intrinsic";
+  // Missing means algorithm for graphs saved before view/comment cards shipped.
+  kind?: "algorithm" | "view" | "comment" | "intrinsic";
   operation?: "array-assemble" | "constant-float-array" | "constant-vec3-array";
   assembly?: import("./canvas/assembly").AssemblyConfig;
   algorithm_name: string;
@@ -691,6 +698,7 @@ export interface WorkflowGraph {
   execution?: { resolved_variables?: Record<string, unknown>; [key: string]: unknown };
   /** Cosmetic, scoped to algorithm name@version; frozen with snapshots. */
   pinned_params?: Record<string, string[]>;
+  case_preview_nodes?: CasePreviewNodes;
   nodes: GraphNode[];
   edges: GraphEdge[];
 }
@@ -702,6 +710,10 @@ export interface WorkflowGraph {
 export interface RunSummaryRow {
   snapshot_id: string;
   workflow_id: string;
+  case_id?: string | null;
+  version_id?: string | null;
+  parent_snapshot_id?: string | null;
+  target_node_id?: string | null;
   created_ts: number;
   node_count: number;
   job_count: number;
@@ -779,8 +791,30 @@ export interface PublicationNote {
   code_sha256: string;
 }
 
+export type CasePreviewRole = "input" | "output";
+export type CasePreviewNodes = Partial<Record<CasePreviewRole, string>>;
+
 export interface SnapshotDetail {
   snapshot_cosmetics_atomic?: boolean;
+  parent_snapshot_id?: string | null;
+  case_id?: string | null;
+  case_evidence?: {
+    attempt_id: string;
+    version_id: string;
+    batch_id: string;
+    revision: string;
+    mode: "full" | "incremental" | "manual";
+    target_node_id?: string | null;
+    inherited_nodes: {
+      graph_node_id: string;
+      job_id: string;
+      source_snapshot_id: string;
+      source_version_id: string;
+      origin_snapshot_id: string;
+      origin_version_id: string;
+      witness_sha256: string;
+    }[];
+  } | null;
   variable_evidence?: {status: string; local_values?: Record<string, unknown>; resolved_values?: Record<string, unknown>; parameter_bindings?: Record<string, Record<string, string>>} | null;
   published_as?: Record<string, PublicationNote[]>;
   code_evidence?: Record<string, {

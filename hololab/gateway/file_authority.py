@@ -124,8 +124,8 @@ class FileAuthority:
                         node.params[key] = old.params[key]
                     elif key not in old.local_params and key in defaults:
                         node.params[key] = defaults[key]
-        # Personal view stickers are local overlay, never file recipe content.
-        views = [n.model_copy(deep=True) for n in local.nodes if n.kind == "view"]
+        # Personal view and comment cards are local overlay, never file recipe content.
+        views = [n.model_copy(deep=True) for n in local.nodes if n.kind in ("view", "comment")]
         view_ids = {n.id for n in views}
         graph.nodes.extend(views)
         graph.edges.extend(

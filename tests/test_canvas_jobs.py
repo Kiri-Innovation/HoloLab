@@ -21,7 +21,12 @@ async def test_historical_execution_copies_only_used_frozen_packs():
         ],
     )
     before = source.model_dump()
-    result = await historical_execution(None, SimpleNamespace(graph=source))
+    snapshot = SimpleNamespace(graph=source)
+    result = await historical_execution(None, snapshot)
+    projection = await historical_execution(None, snapshot, for_selection=True)
+    assert projection.model_dump() == result.model_dump()
+    assert projection.nodes is source.nodes
+    assert "draft_updated_ts" in source.execution
     assert [p["name"] for p in result.execution["packs"]] == ["test"]
     assert "draft_updated_ts" not in result.execution
     result.execution["packs"][0]["params"]["value"] = 9
@@ -224,17 +229,20 @@ async def test_sql_history_query_has_no_window_and_keeps_running(tmp_path, monke
     path = tmp_path / "history.sqlite"
     async with aiosqlite.connect(path) as conn:
         await conn.executescript("""
-          CREATE TABLE snapshots(snapshot_id TEXT, workflow_id TEXT, created_ts REAL);
+          CREATE TABLE snapshots(snapshot_id TEXT, workflow_id TEXT, created_ts REAL, case_id TEXT);
           CREATE TABLE jobs(job_id TEXT, parent_job_id TEXT, created_ts REAL);
           CREATE TABLE snapshot_jobs(snapshot_id TEXT, graph_node_id TEXT, job_id TEXT);
         """)
         for i in range(12):
-            await conn.execute("INSERT INTO snapshots VALUES (?, ?, ?)", (str(i), "w", i))
+            await conn.execute("INSERT INTO snapshots VALUES (?, ?, ?, NULL)", (str(i), "w", i))
             nid = "a" if i == 0 else "b"
             await conn.execute("INSERT INTO jobs VALUES (?, NULL, ?)", (nid + str(i), i))
             await conn.execute(
                 "INSERT INTO snapshot_jobs VALUES (?, ?, ?)", (str(i), nid, nid + str(i))
             )
+        await conn.execute("INSERT INTO snapshots VALUES ('case', 'w', 99, 'other-case')")
+        await conn.execute("INSERT INTO jobs VALUES ('a-case', NULL, 99)")
+        await conn.execute("INSERT INTO snapshot_jobs VALUES ('case', 'a', 'a-case')")
         await conn.commit()
 
     class DB:
@@ -245,17 +253,25 @@ async def test_sql_history_query_has_no_window_and_keeps_running(tmp_path, monke
 
     g = graph()
     g.execution = {"version": 1, "revision": "test", "environment_params": {}, "issues": []}
-    workflows = SimpleNamespace(get_snapshot=AsyncMock(return_value=SimpleNamespace(graph=g)))
+    workflows = SimpleNamespace(
+        get_snapshot=AsyncMock(return_value=SimpleNamespace(graph=g)),
+        get_snapshots_for_selection=AsyncMock(
+            side_effect=lambda ids: {sid: SimpleNamespace(graph=g) for sid in ids}
+        )
+    )
     store = SimpleNamespace(
-        list_by_snapshot=AsyncMock(
-            side_effect=lambda sid: [job("a" if sid == "0" else "b", suffix=sid)]
+        list_by_snapshot=AsyncMock(return_value=[job("b", suffix="11")]),
+        list_by_snapshots=AsyncMock(
+            side_effect=lambda ids: {
+                sid: [job("a" if sid == "0" else "b", suffix=sid)] for sid in ids
+            }
         )
     )
     app = SimpleNamespace(state=SimpleNamespace(db=DB(), workflows=workflows, jobs_store=store))
     result = await canvas_jobs(app, "w", g)
     assert {j["job_id"] for j in result} == {"a0", "b11"}
     assert all(j["state"] == "running" for j in result)
-    assert workflows.get_snapshot.await_count == 2
+    assert set(workflows.get_snapshots_for_selection.call_args.args[0]) == {"0", "11"}
 
     from hololab.gateway.preparation import analyze_execution
 

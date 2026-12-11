@@ -171,7 +171,7 @@ def to_array(source, output):
             target=root/'images'/headers[iid].name;target.parent.mkdir(parents=True,exist_ok=True)
             shutil.copyfile(source/'images'/headers[iid].name,target)
         evidence=dict(format='hololab.array-view.element.v1',namespace=namespace,position=position,
-                      timestamp_ns=t,image_ids=sorted(iids),view='exposure_groups',provider='col4d/colmap4d-to-array@0.1.0',files=files_digest(root))
+                      timestamp_ns=t,image_ids=sorted(iids),view='exposure_groups',provider='col4d/colmap4d-to-array@0.1.1',files=files_digest(root))
         (root/'.array-view.json').write_text(json.dumps(evidence,sort_keys=True))
         members.append(dict(position=position,path=name,timestamp_ns=t,image_ids=sorted(iids)))
         print(f'group {position+1}/{len(groups)}: {count} points',flush=True)

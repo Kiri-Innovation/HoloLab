@@ -259,3 +259,37 @@ async def test_node_discards_check_that_finishes_after_pack_rescan(tmp_path):
     assert reply.report == report()
     assert reply.environment_inventory_id == replacement.environment_inventory_id
     assert node._pack_inventory()[0].environment["status"] == "satisfied"
+
+
+@pytest.mark.asyncio
+async def test_one_fresh_capability_rpc_per_pack_identity_in_each_batch(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from hololab.gateway import app as gateway
+    from hololab.gateway.capabilities import check_workflow
+    from hololab.gateway.workflows import GraphNode, WorkflowGraph
+    from hololab.protocol.messages import PackInventoryEntry
+
+    pack = PackInventoryEntry(name="demo/pkg", version="1.0.0", manifest_hash="sample", requires={})
+    session = SimpleNamespace(packs=[pack], node_id="node", environment_checks=True)
+    registry = SimpleNamespace(
+        get_session=lambda _node_id: session,
+        catalog_json=Mock(return_value=[{"name": pack.name, "version": pack.version, "requires": {}}]),
+    )
+    reply = AsyncMock(return_value={"report": {"status": "satisfied", "issues": []}})
+    monkeypatch.setattr(gateway, "_await_node_reply", reply)
+    graph = WorkflowGraph(nodes=[
+        GraphNode(id=str(i), assigned_node_id="node", algorithm_name=pack.name, algorithm_version=pack.version)
+        for i in range(24)
+    ])
+    app = SimpleNamespace(state=SimpleNamespace(registry=registry))
+    a, b = await asyncio.gather(check_workflow(app, graph, fresh=True), check_workflow(app, graph, fresh=True))
+    assert set(a) == set(b) == {str(i) for i in range(24)}
+    assert all(row["status"] == "satisfied" for row in a.values())
+    assert reply.await_count == 2
+    requests = [call.args[3] for call in reply.await_args_list]
+    assert all(req.fresh for req in requests)
+    assert requests[0].check_batch_id != requests[1].check_batch_id
+    assert all(call.kwargs["keys"] == {(pack.name, pack.version)} for call in registry.catalog_json.mock_calls)

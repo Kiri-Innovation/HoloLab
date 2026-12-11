@@ -413,3 +413,58 @@ async def test_resolve_input_handles_none_inline_paths_is_backcompat() -> None:
     resolved = await r._resolve_input_handles({"a": "h-a", "b": "h-b"})
     assert resolved == {"a": "/ws/h-a", "b": "/ws/h-b"}
     assert send_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_pack_inventory_does_not_block_registration_event_loop(tmp_path, monkeypatch):
+    import threading
+    from unittest.mock import AsyncMock
+
+    from hololab.node.config import NodeConfig
+    from hololab.protocol.envelope import encode
+    from hololab.protocol.messages import GpuInfo, RegisterOk
+
+    node = NodeRuntime(NodeConfig(workspace_root=tmp_path / "workspace", node_id="test-node"))
+    node._ws = MagicMock()
+    node._ws.recv = AsyncMock(
+        return_value=encode("register_ok", RegisterOk(node_id="test-node", session_id="session", protocol_v=1))
+    )
+    node._send = AsyncMock()
+    event_loop = threading.get_ident()
+    packed_on = []
+
+    def build():
+        packed_on.append(threading.get_ident())
+        return []
+
+    monkeypatch.setattr(node, "_pack_inventory", build)
+    monkeypatch.setattr(runtime_mod, "_probe_gpu", GpuInfo)
+    await node._handshake()
+    assert len(packed_on) == 1 and packed_on[0] != event_loop
+    assert node._ws_ready.is_set()
+    assert node._send.await_args.args[0] == "register"
+
+
+@pytest.mark.asyncio
+async def test_register_stays_first_frame_while_inventory_yields(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from hololab.node.config import NodeConfig
+    from hololab.protocol.envelope import decode, encode
+    from hololab.protocol.messages import GpuInfo, Heartbeat, RegisterOk
+
+    node = NodeRuntime(NodeConfig(workspace_root=tmp_path / "workspace", node_id="node"))
+    node._ws = SimpleNamespace(send=AsyncMock(), recv=AsyncMock(
+        return_value=encode("register_ok", RegisterOk(node_id="node", session_id="session", protocol_v=1)),
+    ))
+    monkeypatch.setattr(runtime_mod, "_probe_gpu", GpuInfo)
+    node._pack_inventory = lambda: []
+    task = asyncio.create_task(node._handshake())
+    await asyncio.sleep(0)
+    await node._safe_send("heartbeat", Heartbeat())
+    await task
+    await node._send("heartbeat", Heartbeat())
+    assert [decode(call.args[0])[0].kind for call in node._ws.send.await_args_list] == [
+        "register", "heartbeat",
+    ]

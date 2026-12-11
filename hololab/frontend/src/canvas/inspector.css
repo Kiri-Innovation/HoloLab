@@ -80,7 +80,59 @@
 /* Keep Runs' heading on the same surface as its selected window tab. */
 .hl-dock-panel .hl-runs-panel > .hl-panel-header { background: var(--surface) !important; }
 
+.hl-bottom-dock-header {
+  display: grid; grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center; flex-shrink: 0; min-width: 0;
+  height: var(--control-h-md);
+  background: var(--surface-alt);
+  box-shadow: inset 0 -1px var(--border-subtle);
+}
+:root[data-theme="dark"] .hl-bottom-dock-header { background: var(--bg); }
+.hl-bottom-tabs::after { content: none; }
 .hl-bottom-tabs [role=tab]:first-child { flex-basis: auto; }
+.hl-bottom-dock-header > .hl-bottom-tabs,
+.hl-bottom-jobs-header { grid-area: 1 / 1; }
+.hl-bottom-tabs #hl-bottom-tab-jobs {
+  flex-basis: auto;
+  padding-inline-end: calc(var(--control-h-sm) + var(--space-1) * 2);
+}
+.hl-bottom-jobs-header {
+  display: grid;
+  grid-template-columns: max-content;
+  justify-self: end;
+  pointer-events: none;
+}
+.hl-bottom-jobs-header > .hl-bottom-tabs,
+.hl-bottom-layout-toggle { grid-area: 1 / 1; pointer-events: auto; }
+.hl-bottom-layout-toggle {
+  place-self: center end;
+  margin-inline-end: var(--space-1);
+  border: 0;
+  z-index: 1;
+}
+.hl-bottom-layout-toggle[aria-pressed="true"] { background: var(--surface-hover); }
+.hl-bottom-dock-panels { flex: 1; min-height: 0; min-width: 0; display: flex; }
+.hl-compute-dock[data-layout="split"] .hl-bottom-dock-panels {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.hl-compute-dock[data-layout="split"] .hl-bottom-dock-header {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.hl-compute-dock[data-layout="split"] .hl-bottom-jobs-header {
+  grid-area: 1 / 2;
+  justify-self: start;
+}
+.hl-compute-dock[data-layout="split"] #hl-bottom-panel-pulse { container-type: inline-size; }
+@container (max-width: 320px) {
+  .hl-compute-dock[data-layout="split"] .hl-node-metrics .hl-metric-action {
+    grid-template-columns: 40px minmax(0, 1fr) !important;
+  }
+  .hl-compute-dock[data-layout="split"] .hl-metric-action > [role="img"] { grid-column: 1 / -1; }
+}
+.hl-compute-dock[data-layout="split"] .hl-bottom-dock-header > .hl-bottom-tabs,
+.hl-compute-dock[data-layout="split"] .hl-bottom-dock-panels > :first-child {
+  border-right: 1px solid var(--border-subtle);
+}
 .hl-compute-dock .hl-pulse-heading { display: none !important; }
 
 /* Node parameter sections flow together inside the dock content scroller. */

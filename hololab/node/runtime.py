@@ -827,6 +827,7 @@ class NodeRuntime:
 
     def _pack_inventory(self) -> list[PackInventoryEntry]:
         """Build inventory with the last evidence for each pack."""
+        from hololab.locked_codecs import locked_array_outputs
 
         def entry(p: LoadedPack) -> PackInventoryEntry:
             content = p.inventory_content
@@ -835,6 +836,12 @@ class NodeRuntime:
                 p.environment_inventory_id
             ):
                 evidence = None
+            try:
+                array_outputs = locked_array_outputs(p.manifest_path, p.manifest)
+            except (OSError, ValueError):
+                # Development packs without an installation lock remain
+                # visible as algorithms but cannot advertise logical arrays.
+                array_outputs = {}
             return PackInventoryEntry(
                 name=p.manifest.name,
                 version=p.manifest.version,
@@ -853,6 +860,7 @@ class NodeRuntime:
                 bundled_identity=p.bundled_identity,
                 environment=evidence,
                 environment_inventory_id=p.environment_inventory_id,
+                array_outputs=array_outputs,
             )
 
         return [entry(p) for p in self._packs.values()]
@@ -871,7 +879,9 @@ class NodeRuntime:
         changed: list[EnvironmentEvidenceEntry] = []
         config = self._config
         for key, pack in list(self._packs.items()):
-            manifest, manifest_hash = load_manifest(pack.manifest_path)
+            manifest, manifest_hash = await asyncio.to_thread(
+                load_manifest, pack.manifest_path, previous=(pack.manifest, pack.manifest_hash)
+            )
             if manifest_hash != pack.manifest_hash:
                 continue
             report = (
@@ -996,12 +1006,19 @@ class NodeRuntime:
 
         assert self._ws is not None
 
-        inventory = self._pack_inventory()
+        # Inventory computes each pack's provenance and disk witness. Leave
+        # the shared Gateway loop available while the node registers.
+        while True:
+            packs, config = self._packs, self._config
+            inventory = await asyncio.to_thread(self._pack_inventory)
+            if packs is self._packs and config is self._config:
+                break
 
         reg = Register(
-            intrinsics=["array-assemble", "constant-v1", "literal-v3"],
+            intrinsics=["array-assemble", "constant-v1", "literal-v3", "logical-array-v1"],
             library_wakeup=True,
             content_identity=True,
+            case_data_identity=True,
             environment_checks=True,
             registry_v1=True,
             pack_install_v1=True,
@@ -1195,6 +1212,10 @@ class NodeRuntime:
                     task = asyncio.create_task(self._code_identity_reply(payload))
                     lens_tasks.add(task)
                     task.add_done_callback(lens_tasks.discard)
+                elif env.kind == "case_data_identity_req":
+                    task = asyncio.create_task(self._case_data_identity_reply(payload))
+                    lens_tasks.add(task)
+                    task.add_done_callback(lens_tasks.discard)
                 elif env.kind == "prepare_params_req":
                     task = asyncio.create_task(self._prepare_params_reply(payload))
                     lens_tasks.add(task)
@@ -1319,6 +1340,16 @@ class NodeRuntime:
         config = config_snapshot if config_snapshot is not None else self._config
         env_cache = env_cache_snapshot if env_cache_snapshot is not None else self._env_cache
         prefix = config.envs.get(manifest.runtime.env)
+        contract = getattr(manifest, "requires", None)
+        if contract is not None and getattr(contract, "is_empty", lambda: False)():
+            # An explicit empty contract has no environment probe or durable
+            # state to validate. The checker returns the same evidence for
+            # fresh and cached calls without accessing the filesystem.
+            report = self._capability_checker.check(manifest, config.envs, config.conda_bin)
+            report["prefix"] = (
+                str(prefix) if manifest.runtime.mode != "host" and prefix is not None else None
+            )
+            return report
 
         def cache_value(value):
             if value is None:
@@ -1380,11 +1411,16 @@ class NodeRuntime:
         ):
             return json.loads(json.dumps(cached[1]))
         if not fresh and not validate_cached:
-            persisted = self._persistent_cache.get(
-                "environment_report", durable_key, durable_fingerprint
+            persisted = await asyncio.to_thread(
+                self._persistent_cache.get, "environment_report", durable_key, durable_fingerprint
             )
+            if config_snapshot is None and self._config is not config:
+                return await self._environment_report(
+                    manifest, fresh=fresh, check_batch_id=check_batch_id, validate_cached=validate_cached
+                )
             if isinstance(persisted, dict):
-                self._environment_report_cache[cache_key] = (now, persisted)
+                if self._config is config:
+                    self._environment_report_cache[cache_key] = (now, persisted)
                 return json.loads(json.dumps(persisted))
         report = await asyncio.to_thread(
             self._capability_checker.check,
@@ -1417,23 +1453,31 @@ class NodeRuntime:
             time.monotonic(),
             json.loads(json.dumps(report)),
         )
-        self._persistent_cache.put("environment_report", durable_key, durable_fingerprint, report)
+        await asyncio.to_thread(
+            self._persistent_cache.put, "environment_report", durable_key, durable_fingerprint, report
+        )
         return report
 
     async def _capability_reply(self, request) -> None:
         from hololab.manifest import load_manifest
         from hololab.protocol.messages import CapabilityResp
 
+        started = time.monotonic()
+        manifest_ready = report_ready = None
         try:
             key = installed_key(self._packs, request.algorithm_name, request.algorithm_version)
             pack = self._packs[key]
             config = self._config
-            manifest, manifest_hash = load_manifest(pack.manifest_path)
+            manifest, manifest_hash = await asyncio.to_thread(
+                load_manifest, pack.manifest_path, previous=(pack.manifest, pack.manifest_hash)
+            )
+            manifest_ready = time.monotonic()
             if manifest_hash != pack.manifest_hash:
                 raise ValueError("package inventory changed; retry environment check")
             report = await self._environment_report(
                 manifest, fresh=request.fresh, check_batch_id=request.check_batch_id
             )
+            report_ready = time.monotonic()
             if self._packs.get(key) is not pack or self._config is not config:
                 raise ValueError("package inventory or environment changed during check")
             evidence, materially_changed = self._finalize_environment_evidence(
@@ -1468,6 +1512,25 @@ class NodeRuntime:
         except Exception as exc:
             response = CapabilityResp(req_id=request.req_id, error=str(exc))
         await self._safe_send("capability_resp", response)
+        sent = time.monotonic()
+        if sent - started >= 0.5:
+            log.info(
+                "capability request profile", req_id=request.req_id,
+                manifest_s=round(manifest_ready - started, 4) if manifest_ready else None,
+                report_s=round(report_ready - manifest_ready, 4) if report_ready else None,
+                send_and_publish_s=round(sent - report_ready, 4) if report_ready else None,
+                total_s=round(sent - started, 4),
+            )
+
+    async def _case_data_identity_reply(self, request) -> None:
+        from hololab.node.case_identity import observe_paths
+        from hololab.protocol.messages import CaseDataIdentityResp
+
+        identities = await asyncio.to_thread(observe_paths, request.paths)
+        await self._safe_send(
+            "case_data_identity_resp",
+            CaseDataIdentityResp(req_id=request.req_id, identities=identities),
+        )
 
     async def _code_identity_reply(self, request) -> None:
         from hololab.content_scope import Baselines, capture
@@ -1480,7 +1543,9 @@ class NodeRuntime:
             from hololab.manifest import load_manifest
             from hololab.node.capabilities import enforce
 
-            manifest, checked_manifest_hash = load_manifest(pack.manifest_path)
+            manifest, checked_manifest_hash = await asyncio.to_thread(
+                load_manifest, pack.manifest_path
+            )
             environment = await self._environment_report(manifest)
             if not request.refresh_cold:
                 enforce(environment)
@@ -1488,11 +1553,12 @@ class NodeRuntime:
             # witness.  It still stats every included entry and validates all
             # controls before an identity is accepted (option b), while a
             # changed witness forces a full capture below.
+            package_root = await asyncio.to_thread(lambda: pack.package_root)
             identity_key = json.dumps(
-                {"pack_root": str(pack.package_root), "manifest_sha256": checked_manifest_hash},
+                {"pack_root": str(package_root), "manifest_sha256": checked_manifest_hash},
                 sort_keys=True,
             )
-            prior = self._persistent_cache.get_any("code_identity", identity_key)
+            prior = await asyncio.to_thread(self._persistent_cache.get_any, "code_identity", identity_key)
             record = None
             if isinstance(prior, dict) and not request.refresh_cold:
                 try:
@@ -1501,7 +1567,9 @@ class NodeRuntime:
                     witness = await asyncio.to_thread(
                         verification_fingerprint, pack.manifest_path, prior
                     )
-                    record = self._persistent_cache.get("code_identity", identity_key, witness)
+                    record = await asyncio.to_thread(
+                        self._persistent_cache.get, "code_identity", identity_key, witness
+                    )
                 except Exception:
                     record = None
             if record is None:
@@ -1516,7 +1584,9 @@ class NodeRuntime:
                 witness = await asyncio.to_thread(
                     verification_fingerprint, pack.manifest_path, record
                 )
-                self._persistent_cache.put("code_identity", identity_key, witness, record)
+                await asyncio.to_thread(
+                    self._persistent_cache.put, "code_identity", identity_key, witness, record
+                )
             if record["controls"]["manifest_sha256"] != checked_manifest_hash:
                 raise ValueError("环境检查期间 manifest 已变化, 请重新提交")
             record["environment"] = environment  # Evidence only, never included in sha256.
@@ -1532,7 +1602,7 @@ class NodeRuntime:
             try:
                 from hololab.manifest import load_manifest
 
-                manifest, _ = load_manifest(pack.manifest_path)
+                manifest, _ = await asyncio.to_thread(load_manifest, pack.manifest_path)
                 await self._environment_report(manifest)
                 from hololab.content_scope import Baselines, capture, verification_fingerprint
 
@@ -1542,14 +1612,15 @@ class NodeRuntime:
                 witness = await asyncio.to_thread(
                     verification_fingerprint, pack.manifest_path, record
                 )
+                package_root = await asyncio.to_thread(lambda: pack.package_root)
                 key = json.dumps(
                     {
-                        "pack_root": str(pack.package_root),
+                        "pack_root": str(package_root),
                         "manifest_sha256": record["controls"]["manifest_sha256"],
                     },
                     sort_keys=True,
                 )
-                self._persistent_cache.put("code_identity", key, witness, record)
+                await asyncio.to_thread(self._persistent_cache.put, "code_identity", key, witness, record)
             except Exception:
                 log.debug("persistent cache revalidation skipped", pack=str(pack.manifest_path))
 
@@ -2341,6 +2412,11 @@ class NodeRuntime:
         if assign.intrinsic is not None:
             await self._run_array_assemble(assign, cancel_event)
             return
+        if assign.logical_array is not None:
+            from hololab.node.logical_array import execute
+
+            await execute(self, assign, cancel_event)
+            return
 
         pack_started = time.monotonic()
         key = (assign.algorithm_name, assign.algorithm_version)
@@ -2979,6 +3055,7 @@ class NodeRuntime:
             return
 
         assert result is not None
+        subprocess_drained_ts = time.time()
         if result.cancelled:
             await self._send(
                 "job_fail",
@@ -3043,13 +3120,18 @@ class NodeRuntime:
         # level registration is per-element bookkeeping that the
         # Artifacts page groups by ``output_port_name``.
         output_handles: dict[str, str] = {}
+        validation_finished_ts = time.time()
         for _elem_id, _elem_inputs, elem_outputs in batch:
             # Every element's outputs passed the batch contract check before the marker.
             per_elem_handles = await self._register_output_handles(
                 pack, assign.job_id, elem_outputs, validated=True
             )
             output_handles.update(per_elem_handles)
+        terminal_send_started_ts = time.time()
         await self._send("job_done", JobDone(job_id=assign.job_id, output_handles=output_handles))
+        log.info("job terminal sent", job_id=assign.job_id,
+                 subprocess_drained_ts=subprocess_drained_ts, validation_finished_ts=validation_finished_ts,
+                 terminal_send_started_ts=terminal_send_started_ts, terminal_sent_ts=time.time())
 
         # Successful job → immediately reclaim scratch. Bytes there served
         # their purpose (outputs are registered, marker is written) and
@@ -3181,11 +3263,13 @@ class NodeRuntime:
     # -- wire helpers --------------------------------------------------------
 
     async def _send(self, kind: str, payload: Any) -> None:
-        if self._ws is None:
-            raise RuntimeError("no gateway connection")
-        frame = encode(kind, payload, v=self._protocol_v)
         async with self._send_lock:
-            await self._ws.send(frame)
+            ws = self._ws
+            if ws is None:
+                raise RuntimeError("no gateway connection")
+            if kind != "register" and not self._ws_ready.is_set():
+                raise RuntimeError("gateway registration is not complete")
+            await ws.send(encode(kind, payload, v=self._protocol_v))
 
     async def _safe_send(self, kind: str, payload: Any) -> None:
         """Like ``_send`` but swallows connection errors (mid-shutdown)."""

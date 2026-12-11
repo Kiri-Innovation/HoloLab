@@ -10,10 +10,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from hololab.manifest.schema import ParamSpec, ParamType
-from hololab.package_identity import canonical_name, same_package
+from hololab.package_identity import canonical_name, package_key, same_package
 
 
 def strict_value_equal(left: Any, right: Any) -> bool:
@@ -33,24 +35,64 @@ def strict_value_equal(left: Any, right: Any) -> bool:
     return left == right
 
 
+_catalogs: ContextVar[dict | None] = ContextVar("comparison_catalogs", default=None)
+_schemas: ContextVar[dict | None] = ContextVar("comparison_schemas", default=None)
+
+
+@contextmanager
+def parameter_comparison_batch():
+    """Reuse catalog evidence only within a synchronous graph comparison."""
+    if _catalogs.get() is not None:
+        yield
+        return
+    token = _catalogs.set({})
+    schema_token = _schemas.set({})
+    try:
+        yield
+    finally:
+        _schemas.reset(schema_token)
+        _catalogs.reset(token)
+
+
+def _choose_declaration(matches):
+    if not matches:
+        return False, None
+    first = matches[0]
+    return True, first if all(strict_value_equal(first, pack) for pack in matches) else None
+
+
+def _catalog_declaration(graph, node):
+    packs = (graph.execution or {}).get("packs") or []
+    cache = _catalogs.get()
+    key = package_key(node.algorithm_name, node.algorithm_version)
+    if cache is None:
+        return _choose_declaration([
+            pack for pack in packs if isinstance(pack, dict)
+            and package_key(pack.get("name"), pack.get("version")) == key
+        ])
+    if id(graph) not in cache:
+        by_package = {}
+        for pack in packs:
+            if isinstance(pack, dict):
+                pack_key = package_key(pack.get("name"), pack.get("version"))
+                if all(value is None or isinstance(value, str) for value in pack_key):
+                    by_package.setdefault(pack_key, []).append(pack)
+        # Retain the graph for the scope so an object ID cannot be reused.
+        cache[id(graph)] = graph, by_package, {}
+    _, by_package, resolved = cache[id(graph)]
+    if key not in resolved:
+        resolved[key] = _choose_declaration(by_package.get(key, []))
+    return resolved[key]
+
+
 def _declaration(graph, node) -> dict | None:
     execution = graph.execution or {}
     # historical_execution marks catalog backfills as legacy. They are not
     # evidence of the declaration under which the old job actually ran.
     if not execution.get("legacy"):
-        matches = [
-            pack
-            for pack in (execution.get("packs") or [])
-            if isinstance(pack, dict)
-            and same_package(
-                pack.get("name"),
-                pack.get("version"),
-                node.algorithm_name,
-                node.algorithm_version,
-            )
-        ]
-        if matches:
-            return matches[0] if all(strict_value_equal(matches[0], p) for p in matches) else None
+        present, declaration = _catalog_declaration(graph, node)
+        if present:
+            return declaration  # Conflicting catalog evidence precludes fallback.
 
     evidence = node.interface_snapshot or {}
     raw = evidence.get("declaration_json")
@@ -101,17 +143,36 @@ def _compatible_specs(current, node, frozen, old) -> dict[str, ParamSpec]:
     a, b = left.get("params"), right.get("params")
     if not isinstance(a, dict) or not isinstance(b, dict) or a.keys() != b.keys():
         return {}
-    try:
-        parsed_a = {key: ParamSpec.model_validate(raw) for key, raw in a.items()}
-        parsed_b = {key: ParamSpec.model_validate(raw) for key, raw in b.items()}
-    except (ValueError, TypeError):
-        return {}
+    cache = _schemas.get()
+    pair = (id(a), id(b))
+    if cache is not None and pair in cache:
+        return cache[pair][2]
 
-    def schema(raw, parsed):
-        # Catalogs expand model defaults; code-identity manifests retain YAML's
-        # sparse declaration. Compare through the existing schema parser, but
-        # keep unknown extension fields conservative rather than discarding them.
-        return {
+    left_schema = _schema_for(a)
+    right_schema = _schema_for(b) if left_schema is not None else None
+    result = (
+        left_schema[0]
+        if left_schema is not None and right_schema is not None
+        and strict_value_equal(left_schema[1], right_schema[1])
+        else {}
+    )
+    if cache is not None:
+        cache[pair] = (a, b, result)
+    return result
+
+
+def _schema_for(raw):
+    cache = _schemas.get()
+    if cache is not None and id(raw) in cache:
+        return cache[id(raw)][1]
+    try:
+        parsed = {key: ParamSpec.model_validate(declaration) for key, declaration in raw.items()}
+    except (ValueError, TypeError):
+        resolved = None
+    else:
+        # Catalogs expand defaults. Keep unknown extension fields and compare
+        # through the same schema parser as sparse captured manifests.
+        resolved = parsed, {
             key: {
                 "spec": parsed[key].model_dump(mode="json"),
                 "extensions": {
@@ -124,13 +185,20 @@ def _compatible_specs(current, node, frozen, old) -> dict[str, ParamSpec]:
             }
             for key, declaration in raw.items()
         }
-
-    return parsed_a if strict_value_equal(schema(a, parsed_a), schema(b, parsed_b)) else {}
+    if cache is not None:
+        cache[id(raw)] = (raw, resolved)
+    return resolved
 
 
 def _value_equal(left: Any, right: Any, spec: ParamSpec | None) -> bool:
     if spec is None:
         return strict_value_equal(left, right)
+    if spec.type in (ParamType.FLOAT, ParamType.INT, ParamType.ARRAY):
+        try:
+            left = spec.decode_integer_value("comparison", left)
+            right = spec.decode_integer_value("comparison", right)
+        except ValueError:
+            return False
     if spec.type in (ParamType.FLOAT, ParamType.INT):
         try:
             spec.validate_scalar_value("comparison", left)

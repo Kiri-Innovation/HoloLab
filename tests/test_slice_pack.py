@@ -11,6 +11,7 @@ Locks the pack script's contract:
 """
 
 from __future__ import annotations
+import pytest
 
 import subprocess
 import sys
@@ -263,3 +264,38 @@ def test_manifest_registers_and_derivation_shape_matches_input() -> None:
     assert out_spec.tags_from == "in"
     assert out_spec.dim_labels_from_input == "in"
     assert out_spec.dim_labels_drop_outer == 0
+
+
+@pytest.mark.asyncio
+async def test_preview_label_resolution_catalog_only_visits_upstream_packages():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from hololab.gateway.app import _resolve_derived_dim_labels
+    from hololab.gateway.workflows import GraphEdge, GraphNode, WorkflowGraph
+
+    graph = WorkflowGraph(
+        nodes=[
+            GraphNode(id="source", algorithm_name="demo/source", algorithm_version="1.0.0"),
+            GraphNode(id="relay", algorithm_name="demo/relay", algorithm_version="1.0.0"),
+            GraphNode(id="unrelated", algorithm_name="demo/unrelated", algorithm_version="1.0.0"),
+        ],
+        edges=[GraphEdge(id="wire", source="source", sourceHandle="out", target="relay", targetHandle="in")],
+    )
+    entries = [
+        {"name": "demo/source", "version": "1.0.0", "outputs": {"out": {"tags": ["text"], "dim_labels": ["view"]}}},
+        {"name": "demo/relay", "version": "1.0.0", "outputs": {"out": {"tags": ["text"], "dim_labels_from_input": "in"}}},
+    ]
+    registry = SimpleNamespace(catalog_json=Mock(return_value=entries))
+
+    async def snapshot(_snapshot_id):
+        return graph
+
+    job = SimpleNamespace(snapshot_id="snapshot", workflow_id="flow", graph_node_id="relay", params={})
+    labels = await _resolve_derived_dim_labels(
+        job, "out", registry=registry, workflows=SimpleNamespace(get_snapshot_preview_graph=snapshot),
+    )
+    assert labels == ["view"]
+    registry.catalog_json.assert_called_once_with(
+        keys={("demo/source", "1.0.0"), ("demo/relay", "1.0.0")},
+    )

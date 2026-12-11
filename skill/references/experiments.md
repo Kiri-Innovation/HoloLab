@@ -85,13 +85,136 @@ summaries, artifact lineage, and filtered artifact listing. Start at
 See the [reference kind table](../../website/content/en/use/agent-oriented.md)
 for additional kinds, including library resources and folders.
 
+## Cases and the comparison matrix
+
+Start with the workflow reference's `related.cases`, or
+`GET /api/workflows/{id}/cases?all_versions=true`. Join its attempts to
+Cases and versions by `case_id` and `version_id`. Each attempt's exact
+`snapshot_id` links to its jobs, outputs, and inheritance evidence.
+Keep older attempts separate from the latest result; a historical version
+with no named-Case attempt does not give that Case a result.
+The default list shows the newest version and favorites. Set
+`all_versions=true` for the rest. Ordinary historical Runs have no Case identity. Open them from the version
+header or the Runs list. They are never a default Case cell result or an
+upstream for Case execution. The shared snapshot pool is discoverable at
+`related.run_pool` (`GET /api/workflows/{id}/runs?include_cases=true`).
+Filter it with `?case_id=default` or a named Case ID. A legacy Run has
+`case_id: null`. Case-backed Runs expose their Case, version and parent.
+
+Listing Cases and polling batch status can reconcile existing
+`recovering` attempts and release previously queued work. These GETs
+do not submit new batches.
+
+- Create with `POST .../cases` and `{"name":"Beta","copy_from":"default"}`.
+  Rename either the default or a named Case with
+  `PATCH .../cases/{case_id}/name` and `{"name":"New name"}`. Names are
+  trimmed, limited to 100 characters, and case-insensitively unique.
+  The default Case keeps ID `default` after renaming.
+- Replace a named Case's overrides with `PUT .../cases/{case_id}/values`,
+  supplying the current integer `revision` and the complete `values` map.
+  On 409, re-read the Case and merge only the intended edits into its
+  new map at the latest revision. Keep keys used by older versions.
+  Use the declaration's `case_value_key` when set, otherwise the variable
+  name. Preserve large integers when reading and writing JSON. The default
+  Case's revision is a digest. Edit its graph's `variable_values` through
+  the workflow edit interface, using the declaration names as keys.
+- Submit one or more Cases with `POST .../cases/batches`. Supply a client
+  UUID `batch_id`, 1–50 `case_ids`, optional `version_id` (null means the
+  current draft), and `mode` of `full` or `incremental`. Send one ID for one
+  cell. The version supplies the frozen graph. Admission freezes each
+  Case's applicable values and revision. Full mode runs the graph from
+  scratch. Incremental mode uses verified compatible outputs from the
+  same Case and executes work without reusable results. Retry a lost
+  response with the same UUID, version, Cases and mode. A changed
+  selection under an existing UUID returns 409. Use a fresh UUID for a
+  deliberate new attempt.
+- To run just one node, use
+  `POST .../cases/{case_id}/nodes/{node_id}/run` for any Case including
+  `default`. Send `{"batch_id":"<uuid>","case_revision":3,"version_id":null}`.
+  Use the integer revision for a named Case and the digest string for
+  `default`. An explicit version ID uses that saved definition. For the
+  current draft, callers can additionally guard against a concurrent edit
+  by passing its `updated_ts` as `expected_draft_updated_ts`.
+  Save edits before submission. Retry a lost response with the same UUID
+  and payload. A stale revision or conflicting active run returns 409.
+  A source can be the first run of a new Case. If a connected input has
+  no available output in the same Case, revision and version, run the
+  upstream node manually first. The endpoint never schedules graph
+  ancestors or descendants. A fan-out node can still have its own shards.
+  Runs retain compatible independent memberships from their Case parent
+  and invalidate outputs downstream of a node that is rerun.
+  The attempt reports `mode: manual` and `target_node_id`. Its `done`
+  means this node finished. The shared Runs list reports it as `partial`.
+  Check the attempt error if preparation failed before a snapshot was
+  created. Such a failure leaves a previous result for that same cell intact.
+  The canvas uses the same button for default and named Cases once the
+  workflow is using Cases. Legacy unscoped workflows retain their existing
+  single-node behavior until explicitly run as a Case.
+- Poll `GET .../cases/batches/{batch_id}` until all attempts are terminal.
+  `queued`, `running` and `recovering` are active states. Record each
+  attempt's `error`, `frozen_values`, `case_revision` and `snapshot_id`.
+  In `GET /api/snapshots/{id}`, match graph node and job IDs to
+  `case_evidence.inherited_nodes` for source and origin snapshots and
+  versions. Inspect the job's `output_handles` with `GET /api/handles/{id}`.
+  Cleaned Handles can retain metadata after the files are gone.
+- A version can be starred via `PATCH .../cases/versions/{version_id}`
+  with `{"favorite":true}`.
+- The active browser Case and whether its matrix is open are local UI state.
+  An API call always names its target Case explicitly. There is no
+  Case, batch, or attempt deletion API or `hololab://case/…` reference.
+  Snapshot deletion is separate and can leave an attempt without a snapshot.
+
+To submit one authorized cell, obtain `WORKFLOW_ID`, `CASE_ID` and
+`VERSION_ID` from the instance at `HOLO`. Keep this generated UUID for
+retries of the same submission.
+
+```bash
+CASES="$HOLO/api/workflows/$WORKFLOW_ID/cases"
+curl -fsS "$CASES?all_versions=true"
+BATCH_ID="$(python -c 'import uuid; print(uuid.uuid4())')"
+python - "$CASE_ID" "$VERSION_ID" "$BATCH_ID" <<'PY' | curl -fsS \
+    -H 'Content-Type: application/json' --data-binary @- "$CASES/batches"
+import json, sys
+case_id, version_id, batch_id = sys.argv[1:]
+print(json.dumps({"case_ids": [case_id], "version_id": version_id,
+                  "batch_id": batch_id, "mode": "incremental"}))
+PY
+curl -fsS "$CASES/batches/$BATCH_ID"
+```
+
+The workflow graph has optional `case_preview_nodes`, for example
+`{"input":"capture-node-id","output":"export-node-id"}`. Either role can
+be omitted. The keys point to the executable graph nodes whose **outputs**
+the matrix should show. For a file-backed workflow, read
+`GET /api/workflows/{id}?canvas=true` and send its graph with the changed
+mapping to `PUT /api/workflows/{id}/content`. Include the draft's `id`,
+`name`, `formatVersion:1`, `expected_mtime` from `mtime`, and `base_rev`
+from `rev`. For a draft without a workflow file, use `POST /api/workflows`
+with the observed `base_updated_ts`. Remove a role by omitting it from
+the supplied mapping; send `{}` to clear both.
+An omitted mapping preserves the existing setting. It updates display
+across historical versions without changing execution or Case version identity.
+If the edit returns 409, re-read the draft and apply the intended role changes
+to that version before retrying.
+
+To read the results for a matrix cell, call
+`GET .../cases/previews/{snapshot_id}?case_id=…&version_id=…&input_node=…&output_node=…`.
+Send only the applicable role parameters with their graph node IDs. The
+endpoint rejects inconsistent Case/version/snapshot identities. A role is
+null when the snapshot has no completed attributed job at that node. Use
+returned handle IDs with the normal handle API; `source_snapshot_id`
+identifies an inherited result. Use the default Case tag `default` and the
+snapshot ID as version for ordinary historical runs.
+
 ## Read and edit the draft
 
 For changes to what will run, read the current draft with
 `GET /api/workflows/{id}`. Check graph node IDs, edges, parameters, effective
 ports in the Pack catalog and availability on the selected compute device.
-Save changes with `POST /api/workflows` and the existing `workflow_id`. Read the
-saved draft before dispatch. Use snapshots and their jobs to inspect past runs.
+Use the file edit interface described above when `path` is present in the
+draft response. Otherwise save with `POST /api/workflows`, the existing
+`workflow_id` and `base_updated_ts`. Read the saved draft before dispatch.
+Use snapshots and their jobs to inspect past runs.
 
 ### Reading the graph without vision
 

@@ -59,7 +59,7 @@ export function computePreviewNodeOrder(
 ): PreviewNodeOrder {
   const nodeById = new Map<string, PreviewOrderNode>();
   for (const node of nodes) {
-    if (!node || typeof node.id !== "string" || !node.id || nodeById.has(node.id)) {
+    if (!node || typeof node.id !== "string" || !node.id || node.kind === "comment" || nodeById.has(node.id)) {
       continue;
     }
     nodeById.set(node.id, node);

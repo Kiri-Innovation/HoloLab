@@ -13,6 +13,7 @@ import json
 import posixpath
 import time
 from collections import defaultdict, deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from fastapi import HTTPException
@@ -252,6 +253,47 @@ class ArtifactIndex:
         )
         return result
 
+    def snapshot_artifact_counts(self, snapshot_ids: Iterable[str]) -> dict[str, dict[str, int]]:
+        """Count logical artifacts across snapshots with one provenance index."""
+        roots_by_snapshot = defaultdict(set)
+        attributed = set()
+        for sid, job_id in self.refs:
+            if job_id in self.family:
+                root = self.family[job_id]
+                roots_by_snapshot[sid].add(root)
+                attributed.add(root)
+        for job in self.jobs.values():
+            root = self.family[job.job_id]
+            if job.snapshot_id and (job.state != "done" or root not in attributed):
+                roots_by_snapshot[job.snapshot_id].add(root)
+
+        constants_by_snapshot = defaultdict(list)
+        for sid, handle_id in self.constant_refs:
+            if handle_id in self.handles:
+                constants_by_snapshot[sid].append(self.handles[handle_id])
+
+        # All snapshots share this immutable survey. Resolve each handle in
+        # its job family once, including input-view filtering and tombstones.
+        canonical = {}
+        result = {}
+        for sid in snapshot_ids:
+            handles = constants_by_snapshot[sid] + [
+                h for root in roots_by_snapshot[sid] for h in self.outputs[root]
+            ]
+            unique = {}
+            for handle in handles:
+                if handle.handle_id not in canonical:
+                    rows = self.logical([handle])
+                    canonical[handle.handle_id] = rows[0] if rows else None
+                representative = canonical[handle.handle_id]
+                if representative is not None:
+                    unique[representative.handle_id] = representative
+            result[sid] = {
+                "total": len(unique),
+                "deleted": sum(h.deleted_ts is not None for h in unique.values()),
+            }
+        return result
+
     def retained(
         self,
         *,
@@ -402,24 +444,46 @@ async def validate_job_references(conn, job_ids):
     pending = list(job_ids)
     if not pending:
         return
-    async with conn.execute("SELECT job_id,parent_job_id,reused_from_job_id FROM jobs") as cur:
-        jobs = {r[0]: r[1:] for r in await cur.fetchall()}
+    rows = await conn.execute_fetchall(
+        """
+        WITH RECURSIVE reuse(job_id, origin) AS MATERIALIZED (
+            SELECT job_id, reused_from_job_id FROM jobs WHERE reused_from_job_id IS NOT NULL
+        ), family(id) AS (
+            SELECT value FROM json_each(?)
+            UNION
+            SELECT j.parent_job_id FROM family f JOIN jobs j ON j.job_id=f.id
+            WHERE j.parent_job_id IS NOT NULL AND j.parent_job_id != ''
+            UNION
+            SELECT j.job_id FROM family f JOIN jobs j ON j.parent_job_id=f.id
+            WHERE f.id != ''
+            UNION
+            SELECT r.origin FROM family f JOIN reuse r ON r.job_id=f.id
+            WHERE r.origin != ''
+            UNION
+            SELECT r.job_id FROM family f JOIN reuse r ON r.origin=f.id
+            WHERE f.id != ''
+        )
+        SELECT f.id, j.job_id IS NOT NULL, j.parent_job_id, j.reused_from_job_id,
+            EXISTS(SELECT 1 FROM handles h WHERE h.job_id=f.id AND h.deleted_ts IS NOT NULL),
+            EXISTS(
+                SELECT 1 FROM handles h JOIN artifact_cleanup_claims c
+                ON h.node_id=c.node_id AND (h.path=c.path OR
+                    (c.storage='dir' AND substr(h.path,1,length(rtrim(c.path,'/'))+1)=rtrim(c.path,'/')||'/')
+                    OR (h.kind='dir' AND substr(c.path,1,length(rtrim(h.path,'/'))+1)=rtrim(h.path,'/')||'/'))
+                WHERE h.job_id=f.id
+            )
+        FROM family f LEFT JOIN jobs j ON j.job_id=f.id
+        """,
+        (json.dumps(pending),),
+    )
+    jobs = {jid: (parent, origin) for jid, present, parent, origin, _, _ in rows if present}
+    deleted = {jid for jid, _, _, _, removed, _ in rows if removed}
+    pending_cleanup = {jid for jid, _, _, _, _, claimed in rows if claimed}
     reverse = defaultdict(set)
     for jid, related in jobs.items():
         for origin in related:
             if origin:
                 reverse[origin].add(jid)
-    async with conn.execute(
-        "SELECT DISTINCT job_id FROM handles WHERE deleted_ts IS NOT NULL"
-    ) as cur:
-        deleted = {r[0] for r in await cur.fetchall()}
-    async with conn.execute(
-        "SELECT DISTINCT h.job_id FROM handles h JOIN artifact_cleanup_claims c "
-        "ON h.node_id=c.node_id AND (h.path=c.path OR "
-        "(c.storage='dir' AND substr(h.path,1,length(rtrim(c.path,'/'))+1)=rtrim(c.path,'/')||'/') "
-        "OR (h.kind='dir' AND substr(c.path,1,length(rtrim(h.path,'/'))+1)=rtrim(h.path,'/')||'/'))"
-    ) as cur:
-        pending_cleanup = {r[0] for r in await cur.fetchall()}
     visited = set()
     while pending:
         jid = pending.pop()

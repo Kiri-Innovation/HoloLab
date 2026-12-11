@@ -33,6 +33,7 @@ import { renderPortType } from "../types/renderPortType";
 import type { CatalogPack, GraphEdge, GraphNode } from "../wire";
 
 import { isAlgorithmGraphNode } from "./nodeMeta";
+import { logicalArrayOutput } from "./logicalArrayConnections";
 
 export interface EdgeType {
   runtimeShape?: import("../types/portTypeIR").RuntimeShape;
@@ -177,6 +178,8 @@ export function effectiveOutputType(
   if (!pack) return { tags: [], arrayed: false, dimLabels: [] };
   const port = pack.outputs[portName];
   if (!port) return { tags: [], arrayed: false, dimLabels: [] };
+  const logical = logicalArrayOutput(node, portName, ctx);
+  if (logical) return logical;
 
   // Fast path: backend already resolved this port. Trust it.
   const resolved = node.resolved_outputs?.[portName];

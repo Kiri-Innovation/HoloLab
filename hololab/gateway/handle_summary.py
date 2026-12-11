@@ -12,6 +12,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from anyio import CapacityLimiter
+
 from hololab.gateway.handles import Handle
 from hololab.gateway.tag_probes import (
     content_dim_count_for,
@@ -370,6 +372,7 @@ class HandleSummaryCache:
     def __init__(self, *, max_entries: int = 4096) -> None:
         self._store: dict[tuple[str, tuple[str, ...], str], dict[str, Any]] = {}
         self._lock = threading.Lock()
+        self.preview_workers = CapacityLimiter(2)
         # Bounded so a long-lived gateway across thousands of workflow
         # runs doesn't grow the cache without bound. FIFO eviction —
         # LRU would need per-lookup writes and the cache is chip-facts

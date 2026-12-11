@@ -1,0 +1,44 @@
+apiVersion: hololab.dev/v1
+kind: Algorithm
+name: col4d/images-add-timestamp
+version: 0.2.1
+arrayable: true
+description: Attach original nanosecond timestamps by declared image position.
+docs: Each mapped invocation pairs one image array with one timed component.
+  time_meta.json must declare a complete rig_members position-to-image_id mapping.
+  Images keep their input order, encoding and alpha.
+source_entry: run.py
+inputs:
+  images:
+    tags:
+    - image
+    storage: dir
+    arrayed: true
+    dim_labels:
+    - frame
+  timestamps:
+    storage: dir
+    any_of:
+    - tags:
+      - colmap4d-images
+    - tags:
+      - colmap4d-timestamps
+outputs:
+  timed_images:
+    tags:
+    - colmap4d-images
+    storage: dir
+requires:
+  packages:
+  - colmap4d>=1.0.4
+  - pillow
+runtime:
+  env: colmap4d
+exec:
+  shell: 'python "{{ manifest_dir }}/run.py" <<''CONFIG''
+
+    {{ {''inputs'': inputs, ''outputs'': outputs, ''params'': params} | tojson }}
+
+    CONFIG
+
+    '

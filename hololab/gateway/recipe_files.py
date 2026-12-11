@@ -87,7 +87,7 @@ def graph_from_document(document: RecipeDocument) -> WorkflowGraph:
     if set(raw) - {"nodes", "edges", "variables", "pinned_params"}:
         raise ValueError("配方含不支持的字段或本地绑定/UI 状态")
     for node in raw.get("nodes", []):
-        if set(node) - NODE_FIELDS or node.get("kind") == "view":
+        if set(node) - NODE_FIELDS or node.get("kind") in ("view", "comment"):
             raise ValueError("配方节点含本地绑定/UI 状态")
     if _contains_local_graph(raw):
         raise ValueError("配方含绝对路径/本地句柄; 请通过本地绑定提供")
@@ -178,7 +178,7 @@ def export_recipe(graph: WorkflowGraph, name: str, catalog: list[dict]) -> Recip
     packs = {package_key(p["name"], p["version"]): p for p in catalog}
     nodes, dependencies, ids = [], {}, set()
     for node in graph.nodes:
-        if node.kind == "view":
+        if node.kind in ("view", "comment"):
             continue
         raw = node.model_dump(include=NODE_FIELDS, exclude_none=True)
         pack = packs.get(package_key(node.algorithm_name, node.algorithm_version))

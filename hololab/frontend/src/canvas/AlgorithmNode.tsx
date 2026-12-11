@@ -1,3 +1,4 @@
+import { reportRunningCommit } from "../runTiming";
 import { PreviewFullscreenButton, usePreviewFullscreen } from "./PreviewFullscreen";
 import { CapabilityContext } from "./EnvironmentChecks";
 import { canonicalPackageName } from "../packageIdentity";
@@ -18,7 +19,7 @@ import { PortHandle } from "./PortHandle";
 // dataset attributes. The App-level onConnect validator reads those tags to
 // enforce tag compatibility at edge-drawing time.
 
-import { useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { NodeRunControl } from "./NodeRunControl";
 import { WatchResultButton } from "./WatchResultButton";
 import { nodeStatus } from "./nodeStatus";
@@ -34,6 +35,7 @@ import { effectivePortArrayed, effectivePortDimLabels, firstTagColour } from "..
 import { useCanvasContext } from "./CanvasContext";
 import { deviceRoute } from "./WorkflowDevices";
 import type { NodeStaleness } from "./staleness";
+import { NODE_CARD_BORDER, NODE_PREVIEW_CARD_WIDTH } from "./previewDimensions";
 import { OpenArtifactLocationButton } from "./OpenArtifactLocationButton";
 import type { LiveViewerFrame } from "./NodeViewerFrame";
 
@@ -298,7 +300,6 @@ const PORT_ROW: React.CSSProperties = {
 };
 
 const NODE_WIDTH = 220;
-const NODE_WIDTH_EXPANDED = 340; // wider slot so previews have room to breathe
 
 // Outer frame dimensions for ``arrayed_toggle`` nodes. The frame's job is
 // to say "this node fans out over its array input" at a glance without
@@ -358,6 +359,7 @@ export interface RunNodeDetail {
   // useEffect that registers ``onRun`` runs would leave the button
   // pinned in "…" forever because resolve/reject would never fire.
   handled?: boolean;
+  onTimeout?: () => void;
   onPhase?: (phase: string) => void;
 }
 
@@ -367,7 +369,7 @@ export interface RunNodeDetail {
 // forgets to call the callbacks. 20s is generous vs. the P99 dispatch
 // (<200ms) and short enough that a user staring at "…" gives up before
 // this fires.
-const DISPATCH_TIMEOUT_MS = 20_000;
+const DISPATCH_TIMEOUT_MS = 45_000;
 
 export function dispatchRunNode(
   graph_node_id: string,
@@ -396,10 +398,10 @@ export function dispatchRunNode(
       onPhase,
     };
     timer = window.setTimeout(
-      () =>
-        settle(() =>
-          reject(new Error(`dispatch timed out after ${DISPATCH_TIMEOUT_MS / 1000}s`)),
-        ),
+      () => settle(() => {
+        reject(new Error(`dispatch timed out after ${DISPATCH_TIMEOUT_MS / 1000}s`));
+        detail.onTimeout?.();
+      }),
       DISPATCH_TIMEOUT_MS,
     );
     window.dispatchEvent(new CustomEvent<RunNodeDetail>(RUN_NODE_EVENT, { detail }));
@@ -435,6 +437,7 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
     packDisplayName,
     hydrating,
     upstreamBlockerByNode,
+    casePreviewNodes,
     previewLoadRankByNodeId,
   } = useCanvasContext();
   const previewLoadPriority = previewLoadRankByNodeId?.get(id);
@@ -464,7 +467,7 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
   const previewExpanded = collapsibleNodeViewer ? nodeViewerVisible : Boolean(expanded);
   const width =
     (nodeViewerVisible || expanded)
-      ? NODE_WIDTH_EXPANDED
+      ? NODE_PREVIEW_CARD_WIDTH
       : NODE_WIDTH;
   const runInFlight =
     runState === "pending" || runState === "assigned" || runState === "running";
@@ -506,6 +509,14 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
   };
   const displayedState = hydrating && !runtime ? "loading" : runClickPending ? "assigned" : runState;
   const runColour = stateColour(runClickPending ? "assigned" : runState);
+  const jobId = runtime?.job_id;
+  const snapshotId = runtime?.snapshot_id;
+  const workflowId = runtime?.workflow_id;
+  useLayoutEffect(() => {
+    if (displayedState === "running" && !readOnly && jobId && snapshotId && workflowId) {
+      reportRunningCommit({ workflowId, nodeId: id, snapshotId, jobId });
+    }
+  }, [displayedState, readOnly, id, jobId, snapshotId, workflowId]);
 
   const assignedComputeNode =
     assigned_node_id ? computeNodesById?.[assigned_node_id] ?? null : null;
@@ -541,6 +552,12 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
     ? computeNodesById?.[firstArtifactTarget.node_id] ?? assignedComputeNode
     : null;
   const certification = packCertification(pack);
+  const previewBadges = !readOnly && (casePreviewNodes?.input === id || casePreviewNodes?.output === id) && (
+    <div className="hl-case-preview-badges">
+      {casePreviewNodes.input === id && <span>输入预览</span>}
+      {casePreviewNodes.output === id && <span>输出预览</span>}
+    </div>
+  );
 
   const card = (
     <div
@@ -548,7 +565,7 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
       style={{
         width,
         background: "var(--surface-2)",
-        border: `1px solid ${selected ? "var(--accent)" : failedTint ? "var(--status-failed)" : "var(--border-strong)"}`,
+        border: `${NODE_CARD_BORDER}px solid ${selected ? "var(--accent)" : failedTint ? "var(--status-failed)" : "var(--border-strong)"}`,
         borderRadius: "var(--radius-md)",
         boxShadow: arrayedOn ? "none" : "var(--rf-node-shadow)",
         fontFamily: "var(--font-sans)",
@@ -825,6 +842,7 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
           </details>
         </> : <NodePreviews data={data as AlgorithmNodeData} selection={previewSelection} fullscreen={fullscreen} onRun={runBlockReason ? undefined : () => dispatchRunNode(id)} />}
       </PreviewLoadPriorityContext.Provider>
+      {!arrayedOn && previewBadges}
     </div>
   );
 
@@ -881,6 +899,7 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
         arrayed
       </div>
       {card}
+      {previewBadges}
     </div>
   );
 }

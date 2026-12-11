@@ -38,6 +38,7 @@ const graphFields = [
   "variable_values",
   "execution",
   "pinned_params",
+  "case_preview_nodes",
 ];
 const defaults: Record<string, unknown> = {
   kind: "algorithm",
@@ -117,7 +118,7 @@ export function diffDocument(
     const a = (before.graph as any)[field] ?? fallback,
       b = (after.graph as any)[field] ?? fallback;
     if (equal(a, b)) continue;
-    if (["variables", "variable_values", "pinned_params"].includes(field)) {
+    if (["variables", "variable_values", "pinned_params", "case_preview_nodes"].includes(field)) {
       for (const key of new Set([...Object.keys(a), ...Object.keys(b)]))
         if (!equal(a[key], b[key]))
           ops.push({

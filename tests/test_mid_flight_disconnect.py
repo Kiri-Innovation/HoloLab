@@ -266,3 +266,32 @@ async def test_dispatch_job_send_fail_marks_failed(tmp_path: Path) -> None:
         assert "send failed" in (final.fail_message or "")
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_atomic_assignment_cannot_leave_a_partial_job(tmp_path):
+    from hololab.gateway.jobs import IllegalTransition, Job, JobState
+
+    db = await open_database(tmp_path / "atomic-assignment.sqlite")
+    try:
+        store = JobsStore(db)
+        job = Job(
+            job_id="atomic-rejection",
+            workflow_id="w",
+            snapshot_id=None,
+            algorithm_name="demo",
+            algorithm_version="0.1.0",
+            state=JobState.DONE,
+        )
+        with pytest.raises(IllegalTransition):
+            await store.create_assigned(
+                job, node_id="n1", code_identity={"sha256": "record"}, attribute=False
+            )
+        assert await store.get(job.job_id) is None
+        assert await store.get_code_identity(job.job_id) is None
+        async with db.read() as conn:
+            assert not await conn.execute_fetchall(
+                "SELECT 1 FROM job_events WHERE job_id=?", (job.job_id,)
+            )
+    finally:
+        await db.close()

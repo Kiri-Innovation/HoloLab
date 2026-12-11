@@ -157,3 +157,51 @@ def test_handle_lookup_returns_resolved_preview_and_dims(tmp_path: Path) -> None
         assert body["preview"] == {"viewer": "image", "member": None, "options": {"image_type": True}}
         assert body["dim_labels"] is None
         assert body["dim_sizes"] is None
+
+
+def test_handle_facts_backfill_is_deduplicated_and_bounded(tmp_path, monkeypatch):
+    import asyncio
+    from collections import Counter
+
+    from hololab.gateway import app as gateway
+    from hololab.gateway import handle_facts
+
+    app = create_app(db_path=tmp_path / "backfill.sqlite")
+    started = Counter()
+    completed = Counter()
+    release = asyncio.Event()
+
+    async def project(handle, **kwargs):
+        started[handle.handle_id] += 1
+        await release.wait()
+        return None, [], None, handle.tags
+
+    async def persist(_app, handle, _labels):
+        completed[handle.handle_id] += 1
+
+    async def wait_until(predicate):
+        async with asyncio.timeout(2):
+            while not predicate():
+                await asyncio.sleep(0.005)
+
+    monkeypatch.setattr(gateway, "_resolve_handle_display_meta", project)
+    monkeypatch.setattr(handle_facts, "persist", persist)
+
+    ids = [f"facts-{i}" for i in range(5)]
+    with TestClient(app) as client:
+        try:
+            handles = [
+                Handle(handle_id=hid, node_id="node", storage="file", tags=[], path="/file")
+                for hid in ids
+            ]
+            client.portal.call(app.state.handles.register_many, handles)
+            for _ in range(2):
+                response = client.post("/api/handles/facts", json={"handle_ids": ids})
+                assert response.status_code == 200
+                assert [entry["status"] for entry in response.json()["facts"]] == ["pending"] * 5
+            client.portal.call(wait_until, lambda: sum(started.values()) >= 2)
+            assert sum(started.values()) == 2
+        finally:
+            client.portal.call(release.set)
+        client.portal.call(wait_until, lambda: not app.state.handle_facts_pending)
+        assert completed == started == Counter(ids)

@@ -133,7 +133,15 @@ def instance(tmp_path):
                 for p in packs
             ],
         )
-        app.state.registry.catalog_json = lambda: packs
+        from hololab.package_identity import package_key
+
+        def catalog_for_keys(*, keys=None, sessions=None):
+            return [
+                pack for pack in packs
+                if keys is None or package_key(pack["name"], pack["version"]) in keys
+            ]
+
+        app.state.registry.catalog_json = catalog_for_keys
         yield client, app, ws, packs
 
 
@@ -245,7 +253,8 @@ async def resolve_consumer(app, head):
 
 
 @pytest.mark.parametrize("mode", ["canonical", "legacy", "missing-origin"])
-def test_adoptions_before_and_after_real_continue(instance, mode):
+@pytest.mark.parametrize("target", ["next", "consumer"])
+def test_adoptions_before_and_after_real_continue(instance, mode, target):
     client, app, ws, packs = instance
     head, authorized, origin = client.portal.call(seed, app, packs, mode)
     if mode == "missing-origin":
@@ -263,7 +272,7 @@ def test_adoptions_before_and_after_real_continue(instance, mode):
     ws.send_text.assert_not_awaited()
 
     result = client.post(
-        f"/api/workflows/{WORKFLOW}/dispatch/next", params={"base_snapshot_id": head.snapshot_id}
+        f"/api/workflows/{WORKFLOW}/dispatch/{target}", params={"base_snapshot_id": head.snapshot_id}
     )
     assert result.status_code == 200, result.text
     assert result.json()["operation"] == "continue"
@@ -278,6 +287,8 @@ def test_adoptions_before_and_after_real_continue(instance, mode):
     assert all(after[nid] == before[nid] and stale[nid] is None for nid in before)
     assert client.portal.call(resolve_consumer, app, head) == {"in": "handle-left3"}
     assert len(client.get(f"/api/workflows/{WORKFLOW}/runs").json()) == 3
+    assigned = client.portal.call(app.state.jobs_store.get, result.json()["job_id"])
+    assert assigned.input_handles == {"in": "handle-left3" if target == "consumer" else "handle-other0"}
 
 
 @pytest.mark.parametrize(

@@ -35,6 +35,7 @@ def effective_params(specs, supplied):
             if not spec.optional:
                 raise ValueError(f"missing parameter: {name}")
             continue
+        value = spec.decode_integer_value(name, value)
         spec.validate_scalar_value(name, value)
         spec.validate_enum_value(name, value)
         spec.validate_array_value(name, value)

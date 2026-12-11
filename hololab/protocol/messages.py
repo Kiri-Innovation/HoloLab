@@ -11,7 +11,9 @@ from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
+from hololab.array_operation import LogicalArrayPlan
 from hololab.package_identity import validate_identity
+from hololab.type_pack import ArrayOutputBinding
 
 # ---------------------------------------------------------------------------
 # Node ↔ Gateway: registration and health
@@ -87,6 +89,8 @@ class PackInventoryEntry(BaseModel):
     # Node-generated identity of the scan that measured this inventory entry.
     # Incremental evidence must identify the same scan.
     environment_inventory_id: str | None = None
+    # Per-port declaration derived from this node's exact installation lock.
+    array_outputs: dict[str, ArrayOutputBinding] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _check_package_identity(self):
@@ -138,6 +142,7 @@ class Register(BaseModel):
     intrinsics: list[str] = Field(default_factory=list)
     library_wakeup: bool = False
     content_identity: bool = False
+    case_data_identity: bool = False
     environment_checks: bool = False
     registry_v1: bool = False
     pack_install_v1: bool = False
@@ -332,6 +337,7 @@ class JobAssign(BaseModel):
 
     code_identity: dict[str, Any] | None = None
     intrinsic: dict[str, Any] | None = None
+    logical_array: LogicalArrayPlan | None = None
     job_id: str
     workflow_id: str
     algorithm_name: str
@@ -648,6 +654,12 @@ class ArtifactDeleteResp(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class RunTimingLink(BaseModel):
+    """Optional browser diagnostic link. Carries no submission key."""
+    timing_id: str
+    job_id: str
+
+
 class JobUpdate(BaseModel):
     """Gateway → Frontend: job state changed.
 
@@ -672,6 +684,7 @@ class JobUpdate(BaseModel):
     # snapshot detail fetch have no anchor to attribute updates to, so
     # WS ``job_update`` frames for those shards previously dropped.
     snapshot_id: str | None = None
+    case_id: str | None = None
     output_handles: dict[str, str] | None = None
     progress: JobProgress | None = None
     fail: JobFail | None = None
@@ -845,6 +858,16 @@ class CodeIdentityResp(BaseModel):
     req_id: str
     record: dict[str, Any] | None = None
     error: str | None = None
+
+
+class CaseDataIdentityReq(BaseModel):
+    req_id: str
+    paths: list[str] = Field(max_length=64)
+
+
+class CaseDataIdentityResp(BaseModel):
+    req_id: str
+    identities: dict[str, str] | None = None
 
 
 class CapabilityReq(BaseModel):

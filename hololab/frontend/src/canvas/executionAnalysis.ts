@@ -1,3 +1,4 @@
+import { readExactJSON } from "../exactIntegers";
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SnapshotJob, WorkflowGraph } from '../wire';
 import type { NodeStaleness } from './staleness';
@@ -26,8 +27,14 @@ export class AnalysisGeneration {
 
 export function useExecutionAnalysis(workflow: string | null, graph: WorkflowGraph, context?: AnalysisContext | null) {
   const [refresh, setRefresh] = useState(0);
-  const signatures = analysisSignatures(graph, context);
-  const key = JSON.stringify([workflow, signatures.edit, signatures.baseline]);
+  const signatures = useMemo(() => analysisSignatures(graph, context), [
+    graph, context?.snapshotId, context?.snapshotGraph, context?.jobs,
+    context?.catalog, context?.devices, context?.reconnect,
+  ]);
+  const key = useMemo(
+    () => JSON.stringify([workflow, signatures.edit, signatures.baseline]),
+    [workflow, signatures],
+  );
   const generation = useRef(new AnalysisGeneration());
   type Result = { workflow: string; key: string; edit: string; baseline: string; data?: ExecutionAnalysis; error?: string };
   const [result, setResult] = useState<Result>();
@@ -51,7 +58,7 @@ export function useExecutionAnalysis(workflow: string | null, graph: WorkflowGra
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ graph }), signal: abort.signal,
       }).then(async response => {
-        const data = await response.json();
+        const data = await readExactJSON<ExecutionAnalysis & { detail?: unknown }>(response);
         if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '无法解析当前配置');
         if (!data.graph || !data.staleness || !Array.isArray(data.diff)) throw new Error('Gateway 尚未提供有效配置检查');
         if (generation.current.current(id)) {

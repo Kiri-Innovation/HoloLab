@@ -134,7 +134,7 @@ def test_api_content_dispatch_and_recipe_coexist(tmp_path, monkeypatch):
         snapshot = await app.state.workflows.create_snapshot(
             workflow_id=kwargs["workflow_id"], graph=kwargs["graph"]
         )
-        return {"snapshot_id": snapshot.snapshot_id}
+        return {"snapshot_id": snapshot.snapshot_id, "job_id": "test-job"}
 
     monkeypatch.setattr("hololab.gateway.app.dispatch_graph_node", dispatch)
     with TestClient(create_app(db_path=tmp_path / "db.sqlite", workflows_dir=root)) as client:
@@ -529,3 +529,21 @@ def test_explicit_missing_root_create(tmp_path):
         response = client.post("/api/workflow-files", json={"parent_dir": str(root), "name": "custom"})
         assert response.status_code == 200, response.text
         assert Path(response.json()["path"]) == root / "custom.workflow"
+
+
+@pytest.mark.asyncio
+async def test_unchanged_scan_does_not_rewrite_workflow_registry(tmp_path, monkeypatch):
+    db = await open_database(tmp_path / "db.sqlite")
+    try:
+        files = WorkflowFiles(WorkflowStore(db), tmp_path)
+        path = tmp_path / "test.workflow"
+        write_document(path, WorkflowDocument(id="test", name="test", graph=WorkflowGraph()))
+        assert (await files.scan())["loaded"] == 1
+
+        async def fail(*_args):
+            pytest.fail("An unchanged file must not write the workflow registry")
+
+        monkeypatch.setattr(db, "write", fail)
+        assert (await files.scan([path]))["loaded"] == 1
+    finally:
+        await db.close()

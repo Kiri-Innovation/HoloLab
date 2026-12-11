@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { CatalogPack, GraphNode } from '../wire';
 import { portsCompatible, effectivePortArrayed, effectivePortDimLabels } from '../tags';
 import { validateConnection } from './connectionValidation';
-import type { EdgeTypeCtx } from './edgeLabels';
+import { effectiveOutputType, type EdgeTypeCtx } from './edgeLabels';
 import realCase from '../../e2e/fixtures/connection-real-case.json';
 
 const conn = { source: 's', sourceHandle: 'out', target: 't', targetHandle: 'in' };
@@ -15,6 +15,27 @@ function context(src: object, input: object, toggle = false): EdgeTypeCtx {
     algorithm_version: p.version, params: {}, arrayed_toggle: i ? toggle : false })) as GraphNode[];
   return { nodes, edges: [], catalogByKey: new Map(packs.map(p => [`${p.name}@1`, p])) };
 }
+
+it('uses only the logical array capability of the selected installation', () => {
+  const ctx = context({tags: ['recording']}, {tags: ['any'], arrayed: true});
+  const source = ctx.catalogByKey.get('source@1')!;
+  const target = ctx.catalogByKey.get('target@1')!;
+  source.array_outputs_by_node = {cpu: {out: {
+    type_ref: 'recording@1.0.0', type_identities: {},
+    access: {axis: 'cam', element: 'clip@1.0.0', element_storage: 'dir', sliceable: false},
+  }}};
+  target.array_operation = {kind: 'index', input: 'in', output: 'out'};
+  target.outputs = {out: {tags: ['any'], storage: 'dir', description: null, preview: null}};
+  expect(validateConnection(conn, ctx).ok).toBe(true);
+  ctx.edges = [{id: 'e', ...conn}];
+  expect(effectiveOutputType('t', 'out', ctx)).toEqual({tags: ['clip'], arrayed: false, dimLabels: []});
+  ctx.edges = [];
+  ctx.nodes[1].assigned_node_id = 'other';
+  expect(validateConnection(conn, ctx).ok).toBe(false);
+  ctx.nodes[1].assigned_node_id = 'cpu';
+  target.array_operation.kind = 'slice';
+  expect(validateConnection(conn, ctx).ok).toBe(false);
+});
 
 describe('feedback uses the final port compatibility predicate', () => {
   for (const srcArray of [false, true]) for (const tgtArray of [false, true])
@@ -89,61 +110,6 @@ it('allows replacing an occupied input only with a compatible source', () => {
   expect(validateConnection(conn, ctx).ok).toBe(false);
   expect(ctx.edges[0].id).toBe('old');
 });
-
-import compatibility from './arrayViewCompatibility.json';
-function arrayViewContext() {
-  const ctx = context({tags:['colmap4d'],arrayed:false}, {tags:['any'],arrayed:true});
-  const scalar = {tags:['colmap4d'],arrayed:false,dim_labels:[]};
-  const array = {tags:['colmap4d'],arrayed:true,dim_labels:['frame']};
-  const providers = [
-    {...compatibility, inputs:{model:scalar},outputs:{frames:array}},
-    {name:'col4d/colmap4d-from-array',version:'0.1.0',inputs:{frames:array},outputs:{model:scalar}},
-  ] as unknown as CatalogPack[];
-  for (const p of providers) ctx.catalogByKey.set(`${p.name}@${p.version}`, p);
-  return ctx;
-}
-it('admits a declared one-dimensional array view without mutating its scalar source', () => {
-  const ctx=arrayViewContext();
-  expect(validateConnection(conn,ctx).ok).toBe(true);
-  expect(ctx.catalogByKey.get('source@1')!.outputs.out.arrayed).toBe(false);
-  expect(ctx.edges).toEqual([]);
-});
-it('supports the exact old-gateway manifest fallback, but never a changed manifest', () => {
-  const ctx=arrayViewContext();
-  const owner=ctx.catalogByKey.get(`${compatibility.name}@${compatibility.version}`)! as CatalogPack & {type_capabilities?:unknown};
-  delete owner.type_capabilities;
-  expect(validateConnection(conn,ctx).ok).toBe(true);
-  owner.manifest_hash='changed';
-  expect(validateConnection(conn,ctx).ok).toBe(false);
-  Object.assign(owner,{type_capabilities:compatibility.type_capabilities});
-  expect(validateConnection(conn,ctx).ok).toBe(true);
-  Object.assign(owner,{type_capabilities:{}});
-  expect(validateConnection(conn,ctx).ok).toBe(false);
-});
-it('rejects missing or incompatible providers, wrong node, wrong axis and two-dimensional targets', () => {
-  for (const change of ['missing','signature','node','axis','rank','tag']) {
-    const ctx=arrayViewContext(), target=ctx.catalogByKey.get('target@1')!;
-    const restore=ctx.catalogByKey.get('col4d/colmap4d-from-array@0.1.0')!;
-    if(change==='missing') ctx.catalogByKey.delete('col4d/colmap4d-from-array@0.1.0');
-    if(change==='signature') restore.outputs.model.tags=['image'];
-    if(change==='node') ctx.nodes[1].assigned_node_id='absent';
-    if(change==='axis') target.inputs.in.dim_labels=['cam'];
-    if(change==='rank') target.inputs.in.dim_labels=['frame','cam'];
-    if(change==='tag') target.inputs.in.tags=['image'];
-    expect(validateConnection(conn,ctx).ok,change).toBe(false);
-  }
-});
-it('rejects competing declarations rather than selecting catalog order', () => {
-  const ctx=arrayViewContext();
-  ctx.catalogByKey.set('other@1',{...ctx.catalogByKey.get(`${compatibility.name}@${compatibility.version}`)!,name:'other'});
-  expect(validateConnection(conn,ctx).ok).toBe(false);
-});
-it('uses the same view for a scalar invocation lifted by fan-out', () => {
-  const ctx=arrayViewContext();ctx.nodes[1].arrayed_toggle=true;
-  ctx.catalogByKey.get('target@1')!.inputs.in={tags:['colmap4d'],arrayed:false} as CatalogPack['inputs'][string];
-  expect(validateConnection(conn,ctx).ok).toBe(true);
-});
-
 
 it('broadcasts a complete source frame array while mapping camera/frame renders', () => {
   const frames = { tags: ['image'], arrayed: true, dim_labels: ['frame'] };

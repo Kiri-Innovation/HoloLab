@@ -84,6 +84,7 @@ def test_view_state_does_not_change_revision():
     before = context_revision(g, packs)
     g.nodes[0].position.x = 90
     g.nodes[0].preview_open = "out"
+    g.case_preview_nodes = {"input": g.nodes[0].id}
     assert before == context_revision(g, packs)
 
 

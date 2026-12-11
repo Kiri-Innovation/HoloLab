@@ -688,6 +688,7 @@ class WorkflowGraphOut(BaseModel):
     variables: dict[str, dict[str, Any]] = Field(default_factory=dict)
     variable_values: dict[str, Any] = Field(default_factory=dict)
     pinned_params: dict[str, list[str]] = Field(default_factory=dict)
+    case_preview_nodes: dict[Literal["input", "output"], str] = Field(default_factory=dict)
     nodes: list[GraphNodeOut]
     edges: list[GraphEdgeOut]
     is_dag: bool = Field(description="False if the graph has a cycle — cannot be run.")
@@ -756,6 +757,11 @@ class RunSummary(BaseModel):
 
     snapshot_id: str
     workflow_id: str
+    case_id: str | None = None
+    version_id: str | None = None
+    parent_snapshot_id: str | None = None
+    target_node_id: str | None = None
+    attempt_state: str | None = None
     created_ts: float
     node_count: int
     job_count: int
@@ -857,6 +863,26 @@ class SnapshotJobOut(BaseModel):
     updated_ts: float
 
 
+class CaseInheritedNode(BaseModel):
+    graph_node_id: str
+    job_id: str
+    source_snapshot_id: str
+    source_version_id: str
+    origin_snapshot_id: str
+    origin_version_id: str
+    witness_sha256: str
+
+
+class SnapshotCaseEvidence(BaseModel):
+    attempt_id: str
+    version_id: str
+    batch_id: str
+    revision: str
+    mode: str = "full"
+    target_node_id: str | None = None
+    inherited_nodes: list[CaseInheritedNode] = Field(default_factory=list)
+
+
 class SnapshotDetail(BaseModel):
     result_adoption: dict[str, Any] | None = None
     historical_input_reference: dict[str, Any] | None = None
@@ -867,6 +893,9 @@ class SnapshotDetail(BaseModel):
     """One run: frozen graph + every job attached to it."""
 
     snapshot_id: str
+    parent_snapshot_id: str | None = None
+    case_id: str | None = None
+    case_evidence: SnapshotCaseEvidence | None = None
     workflow_id: str
     created_ts: float
     graph: WorkflowGraphOut

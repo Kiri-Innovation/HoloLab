@@ -926,19 +926,119 @@ CREATE TABLE IF NOT EXISTS persistent_cache (
 
 MIGRATIONS.append(
     (
-        33,
+        34,
         """
-CREATE TABLE workflow_device_bindings (
+CREATE TABLE IF NOT EXISTS workflow_device_bindings (
  workflow_id TEXT NOT NULL REFERENCES workflows(workflow_id) ON DELETE CASCADE,
  logical_id TEXT NOT NULL,
  node_id TEXT NOT NULL,
  updated_ts REAL NOT NULL,
  PRIMARY KEY (workflow_id, logical_id)
 );
-CREATE TABLE workflow_device_binding_revisions (
+CREATE TABLE IF NOT EXISTS workflow_device_binding_revisions (
  workflow_id TEXT PRIMARY KEY REFERENCES workflows(workflow_id) ON DELETE CASCADE,
  revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0)
 );
+""",
+    )
+)
+
+
+MIGRATIONS.append(
+    (
+        35,
+        """
+ALTER TABLE snapshots ADD COLUMN case_id TEXT;
+CREATE TABLE workflow_cases (
+ case_id TEXT PRIMARY KEY,
+ workflow_id TEXT NOT NULL REFERENCES workflows(workflow_id) ON DELETE CASCADE,
+ name TEXT NOT NULL,
+ values_json TEXT NOT NULL,
+ revision INTEGER NOT NULL DEFAULT 0,
+ created_ts REAL NOT NULL,
+ UNIQUE(workflow_id, name)
+);
+CREATE TABLE case_versions (
+ version_id TEXT PRIMARY KEY,
+ workflow_id TEXT NOT NULL,
+ definition_json TEXT NOT NULL,
+ created_ts REAL NOT NULL,
+ favorite INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX case_versions_workflow ON case_versions(workflow_id, created_ts DESC);
+CREATE TABLE case_attempts (
+ attempt_id TEXT PRIMARY KEY,
+ workflow_id TEXT NOT NULL,
+ case_id TEXT NOT NULL,
+ version_id TEXT NOT NULL REFERENCES case_versions(version_id),
+ batch_id TEXT NOT NULL,
+ case_revision TEXT NOT NULL,
+ values_json TEXT NOT NULL,
+ snapshot_id TEXT UNIQUE REFERENCES snapshots(snapshot_id) ON DELETE SET NULL,
+ state TEXT NOT NULL,
+ error TEXT,
+ created_ts REAL NOT NULL
+);
+CREATE INDEX case_attempts_workflow ON case_attempts(workflow_id, created_ts DESC);
+CREATE UNIQUE INDEX case_attempts_active ON case_attempts(version_id, case_id)
+ WHERE state IN ('queued', 'running', 'recovering');
+CREATE TABLE case_batches (
+ workflow_id TEXT NOT NULL,
+ batch_id TEXT NOT NULL,
+ request_json TEXT NOT NULL,
+ attempts_json TEXT NOT NULL,
+ PRIMARY KEY(workflow_id, batch_id)
+);
+""",
+    )
+)
+
+
+MIGRATIONS.append(
+    (
+        36,
+        """
+ALTER TABLE case_attempts ADD COLUMN mode TEXT NOT NULL DEFAULT 'full';
+CREATE TABLE case_job_witnesses (
+ job_id TEXT PRIMARY KEY REFERENCES jobs(job_id) ON DELETE CASCADE,
+ witness_json TEXT NOT NULL
+);
+CREATE TABLE case_inherited_nodes (
+ snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+ graph_node_id TEXT NOT NULL,
+ job_id TEXT NOT NULL,
+ source_snapshot_id TEXT NOT NULL,
+ source_version_id TEXT NOT NULL,
+ origin_snapshot_id TEXT NOT NULL,
+ origin_version_id TEXT NOT NULL,
+ witness_sha256 TEXT NOT NULL,
+ PRIMARY KEY (snapshot_id,graph_node_id),
+ FOREIGN KEY (snapshot_id,job_id) REFERENCES snapshot_jobs(snapshot_id,job_id) ON DELETE CASCADE
+);
+""",
+    )
+)
+
+
+MIGRATIONS.append(
+    (
+        37,
+        """
+CREATE TABLE workflow_default_case_names (
+ workflow_id TEXT PRIMARY KEY REFERENCES workflows(workflow_id) ON DELETE CASCADE,
+ name TEXT NOT NULL
+);
+""",
+    )
+)
+
+
+MIGRATIONS.append(
+    (
+        38,
+        """
+ALTER TABLE case_attempts ADD COLUMN target_node_id TEXT;
+ALTER TABLE case_attempts ADD COLUMN snapshot_published INTEGER NOT NULL DEFAULT 0;
 """,
     )
 )

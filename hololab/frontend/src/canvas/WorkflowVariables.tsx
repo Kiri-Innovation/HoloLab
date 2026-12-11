@@ -1,7 +1,10 @@
+import { int64Value, integerInputValue } from "../exactIntegers";
 import { useCallback, useId, useState } from "react";
 import type { ComputeNode, VariableDeclaration, VariableDeclarations } from "../wire";
 import { PathInput } from "./PathInput";
 import { WorkflowAddButton, WorkflowPopover } from "./WorkflowPopover";
+
+const variablesOpenPreference = "hololab.canvas.workflowVariablesOpen";
 
 type VariableValues = Record<string, unknown>;
 type ChangeVariables = (variables: VariableDeclarations, values: VariableValues, rename?: { from: string; to: string }) => void;
@@ -13,15 +16,26 @@ function WorkflowVariableValue({ name, type, value, browseNode, placeholder, onC
   const text = String(value ?? "");
   if (type === "path") return <PathInput name={name} value={text} optional placeholder={placeholder}
     nodeId={browseNode?.node_id ?? null} initialDirectory={browseNode?.workspace_root ?? "/"} onChange={onChange} />;
-  return <input aria-label={name} type="number" step={type === "float" ? "any" : "1"}
+  if (type === "int") return <input aria-label={name} type="text" inputMode="numeric"
+    value={text} placeholder={placeholder} aria-invalid={value != null && int64Value(value) === undefined}
+    onChange={event => onChange(event.target.value === "" ? null : integerInputValue(event.target.value))} />;
+  return <input aria-label={name} type="number" step="any"
     value={text} placeholder={placeholder} onChange={event => onChange(event.target.value === "" ? null : event.target.valueAsNumber)} />;
 }
 
-export function WorkflowVariables({ variables, values, browseNodeFor, onChange }: {
+export function WorkflowVariables({ variables, values, browseNodeFor, onChange, valuesOnly = false }: {
   variables: VariableDeclarations; values: VariableValues;
   browseNodeFor: (name: string) => ComputeNode | undefined;
   onChange: ChangeVariables;
+  valuesOnly?: boolean;
 }) {
+  const [open, setOpen] = useState(() => {
+    try {
+      return window.localStorage.getItem(variablesOpenPreference) !== "false";
+    } catch {
+      return true;
+    }
+  });
   const [type, setType] = useState<VariableDeclaration["type"]>("path");
   const [editor, setEditor] = useState<{ name: string | null; anchor: HTMLButtonElement } | null>(null);
   const dialogId = useId();
@@ -29,10 +43,18 @@ export function WorkflowVariables({ variables, values, browseNodeFor, onChange }
   const adding = editor?.name === null;
   const declaration = editor?.name ? variables[editor.name] : undefined;
   return <div className="hl-workflow-variables-panel">
-    <details className="hl-evidence-panel hl-workflow-variables" onToggle={event => {
-      if (!event.currentTarget.open && !adding) closeEditor();
+    <details className="hl-evidence-panel hl-workflow-variables" open={open} onToggle={event => {
+      const nextOpen = event.currentTarget.open;
+      if (event.target !== event.currentTarget || nextOpen === open) return;
+      setOpen(nextOpen);
+      try {
+        window.localStorage.setItem(variablesOpenPreference, String(nextOpen));
+      } catch {
+        // The current session still honors the user's choice.
+      }
+      if (!nextOpen && !adding) closeEditor();
     }}><summary>工作流变量（{Object.keys(variables).length}）</summary>
-      <p>声明与默认值随配方共享；本地值只用于本工作流。在参数行选择同类型变量即可绑定。</p>
+      <p>{valuesOnly ? "当前 Case 的值。声明、默认值与绑定由画布共享。" : "声明与默认值随配方共享。在参数行选择同类型变量即可绑定。"}</p>
       {!Object.keys(variables).length && <p>尚未声明变量。添加路径、整数或浮点数变量，供多个参数共用。</p>}
       <ul className="hl-variable-list">
         {Object.entries(variables).map(([key, variable]) => {
@@ -49,16 +71,18 @@ export function WorkflowVariables({ variables, values, browseNodeFor, onChange }
                 browseNode={variable.type === "path" ? browseNodeFor(key) : undefined}
                 onChange={value => onChange(variables, {...values, [key]: value})} />
             </div>
-            <button type="button" aria-label={`编辑变量 ${key}`} aria-haspopup="dialog" aria-expanded={expanded}
+            {valuesOnly ? <button type="button" disabled={!local} aria-label={`${key} 使用默认值`}
+              onClick={() => { const next = { ...values }; delete next[key]; onChange(variables, next); }}>使用默认值</button>
+              : <button type="button" aria-label={`编辑变量 ${key}`} aria-haspopup="dialog" aria-expanded={expanded}
               aria-controls={expanded ? dialogId : undefined}
-              onClick={event => setEditor(expanded ? null : { name: key, anchor: event.currentTarget })}>⋯</button>
+              onClick={event => setEditor(expanded ? null : { name: key, anchor: event.currentTarget })}>⋯</button>}
           </li>;
         })}
       </ul>
     </details>
-    <WorkflowAddButton label="添加变量" expanded={adding} controls={dialogId}
-      onClick={event => setEditor(adding ? null : { name: null, anchor: event.currentTarget })} />
-    {editor && (adding || declaration) && <WorkflowPopover key={editor.name ?? ""} id={dialogId}
+    {!valuesOnly && <WorkflowAddButton label="添加变量" expanded={adding} controls={dialogId}
+      onClick={event => setEditor(adding ? null : { name: null, anchor: event.currentTarget })} />}
+    {!valuesOnly && editor && (adding || declaration) && <WorkflowPopover key={editor.name ?? ""} id={dialogId}
       name={editor.name ?? "添加变量"} anchor={editor.anchor}
       closeLabel={adding ? "关闭添加变量" : "关闭变量编辑"} onClose={closeEditor}>
       {close => editor.name !== null && declaration
@@ -116,7 +140,9 @@ export function WorkflowVariableFields({ variable: key, declaration, variables, 
         setError("变量名不能为空或重复");
         return;
       }
-      const next = Object.fromEntries(Object.entries(variables).map(([k, v]) => [k === key ? to : k, v]));
+      const next = Object.fromEntries(Object.entries(variables).map(([k, v]) =>
+        k === key && to !== key ? [to, { ...v, case_value_key: v.case_value_key || key }] : [k, v],
+      ));
       const local = {...values};
       if (to !== key) {
         delete local[key];
@@ -137,7 +163,7 @@ export function WorkflowVariableFields({ variable: key, declaration, variables, 
       <WorkflowVariableValue name={`${key} 默认值`} type={declaration.type} value={declaration.default} browseNode={browseNode}
         onChange={value => onChange({...variables, [key]: {...declaration, default: value}}, values)} />
     </div>
-    {declaration.type !== "path" && [declaration.default, values[key]].some(value => value != null && typeof value !== "number") &&
+    {declaration.type !== "path" && [declaration.default, values[key]].some(value => value != null && (declaration.type === "int" ? int64Value(value) === undefined : typeof value !== "number")) &&
       <p role="status">已保留原值（默认值：{String(declaration.default ?? "未提供")}；本地值：{String(values[key] ?? "未提供")}）。请填写{declaration.type === "int" ? "整数" : "浮点数"}，或改回原类型。</p>}
     <p>{Object.prototype.hasOwnProperty.call(values, key) ? '已提供本地值；清空输入仍保留本地值。' : '未提供本地值，执行时使用共享默认值。'}</p>
     <div className="hl-evidence-actions">

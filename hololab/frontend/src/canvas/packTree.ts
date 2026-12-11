@@ -18,7 +18,8 @@ type LeafNode<T extends TreePack> = {
 };
 
 type ViewLeafNode = { kind: "view"; path: string; depth: number; label: string };
-export type TreeNode<T extends TreePack = CatalogPack> = FolderNode<T> | LeafNode<T> | ViewLeafNode;
+type CommentLeafNode = { kind: "comment"; path: string; depth: number; label: string };
+export type TreeNode<T extends TreePack = CatalogPack> = FolderNode<T> | LeafNode<T> | ViewLeafNode | CommentLeafNode;
 
 export function buildTree<T extends TreePack>(catalog: T[], {includeView = true} = {}): FolderNode<T> {
   const root: FolderNode<T> = {
@@ -69,6 +70,7 @@ export function buildTree<T extends TreePack>(catalog: T[], {includeView = true}
   if (includeView) {
     const misc = ensureFolder(["misc"]);
     misc.children.push({ kind: "view", path: "misc/@builtin/visualize", depth: misc.depth + 1, label: "visualize" });
+    misc.children.push({ kind: "comment", path: "misc/@builtin/comment", depth: misc.depth + 1, label: "comment" });
   }
 
   // Stable sort: folders before leaves at each level, then alphabetical.
@@ -97,8 +99,13 @@ export function computeMatches<T extends TreePack>(root: FolderNode<T>, query: s
 
   const visit = (node: TreeNode<T>, ancestors: string[]): boolean => {
     if (node.kind !== "folder") {
-      const hay = (node.kind === "view" ? `${node.label} ${node.path}` :
-        `${node.pack.name} ${node.pack.description ?? ""} ${node.path}`).toLowerCase();
+      const hay = (
+        node.kind === "view"
+          ? `${node.label} ${node.path}`
+          : node.kind === "comment"
+            ? `${node.label} ${node.path} note 注释 备注`
+            : `${node.pack.name} ${node.pack.description ?? ""} ${node.path}`
+      ).toLowerCase();
       if (hay.includes(q)) {
         matched.add(node.path);
         for (const a of ancestors) forceOpen.add(a);
