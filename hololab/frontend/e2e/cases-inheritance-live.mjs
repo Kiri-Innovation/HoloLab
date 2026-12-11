@@ -218,8 +218,9 @@ try {
   await expect.poll(() => mediaStarted).toBe(true);
   expect(metadataStarts).toEqual([["default", v2]]);
   metadataStarts.length = 0;
-  const scroller = matrix.locator(".hl-cases-grid-scroll");
-  await scroller.evaluate(el => { el.style.flex = "0 0 1px"; el.style.overflowAnchor = "none"; el.scrollTop = 0; });
+  const crop = await page.addStyleTag({ content: `
+    .hl-cases-grid-scroll { height: 1px !important; flex: none !important; overflow-anchor: none; }
+  ` });
   await matrix.getByLabel("显示全部版本").check();
   await expect(matrix.getByRole("columnheader")).toHaveCount(3);
   await expect.poll(() => metadataStarts).toEqual([["default", v2], ["default", v1], [beta, v1]]);
@@ -239,7 +240,7 @@ try {
   await expect(matrix.getByText("alpha:2:v2", { exact: true })).toHaveCount(0);
   releaseMedia();
   await page.unroute(url => url.pathname === slowHandle.proxy_url, delayMedia);
-  await scroller.evaluate(el => { el.style.flex = ""; el.style.overflowAnchor = ""; });
+  await crop.evaluate(el => el.remove());
   await page.setViewportSize({ width: 1560, height: 1000 });
   expect(await matrix.evaluate(el => {
     const rect = el.getBoundingClientRect();
