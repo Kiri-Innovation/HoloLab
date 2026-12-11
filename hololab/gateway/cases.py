@@ -541,8 +541,6 @@ async def frozen_definition(app, workflow_id, draft, version_id):
         # Resume from the pre-normalization parameters and compiled view
         # graph when available. Keep the assignments used by the version.
         execution = snapshot.graph.execution or {}
-        if execution.get("array_views"):
-            definition.execution = {"array_views": execution["array_views"]}
         requested = execution.get("requested_nodes", {})
         for node in definition.nodes:
             original = requested.get(node.id, {}).get("params")
@@ -556,10 +554,10 @@ async def frozen_definition(app, workflow_id, draft, version_id):
                 )
         return VersionDefinition(version_id, definition, snapshot.created_ts, snapshot.graph)
 
-    from hololab.gateway.array_views import compile_array_views
     from hololab.gateway.device_bindings import resolve_devices
+    from hololab.gateway.logical_arrays import compile_logical_arrays
 
-    definition, _ = compile_array_views(draft_graph(draft.graph), app.state.registry.catalog_json())
+    definition = compile_logical_arrays(draft_graph(draft.graph), app.state.registry.catalog_json())
     definition.variable_values = {}
     await resolve_devices(app, definition, workflow_id=workflow_id, prefer_idle=False)
     await capture_code_identities(app, definition)

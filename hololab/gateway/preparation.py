@@ -81,15 +81,12 @@ def context_revision(
     graph: WorkflowGraph,
     catalog: list[dict],
     *,
-    tolerate_array_view_errors: bool = False,
-    array_views_compiled: bool = False,
+    compiled: bool = False,
 ) -> str:
-    from hololab.gateway.array_views import compile_array_views
+    from hololab.gateway.logical_arrays import compile_logical_arrays
 
-    if not array_views_compiled:
-        graph, _ = compile_array_views(
-            graph, catalog, issues=[] if tolerate_array_view_errors else None
-        )
+    if not compiled:
+        graph = compile_logical_arrays(graph, catalog)
     recipe, bindings, _ = split_graph(graph)
     data = recipe.graph.model_dump(exclude={"execution", "case_preview_nodes"})
     for node in data["nodes"]:
@@ -200,11 +197,11 @@ def resolve_recipe(
     run and recipe checks validate parameter values and binding declarations.
     """
     validate_graph_identities(graph)
-    from hololab.gateway.array_views import compile_array_views
+    from hololab.gateway.logical_arrays import compile_logical_arrays
 
-    array_view_issues = []
-    graph, _ = compile_array_views(
-        graph, catalog, issues=array_view_issues if tolerate_parameter_errors else None
+    issues = []
+    graph = compile_logical_arrays(
+        graph, catalog, issues=issues if tolerate_parameter_errors else None
     )
     result = freeze_parameter_pins(graph, catalog)
     used = {package_key(n.algorithm_name, n.algorithm_version) for n in graph.nodes}
@@ -213,7 +210,7 @@ def resolve_recipe(
         for p in catalog
         if package_key(p["name"], p["version"]) in used
     }
-    sources, environment, issues = {}, {}, array_view_issues
+    sources, environment = {}, {}
     inline_values = {}
 
     def record_invalid_parameters(node_id: str, exc: ValueError) -> None:
@@ -340,11 +337,6 @@ def resolve_recipe(
         node.port_values = {port: value[1]["value"] for port, value in inputs.items()}
         inline_values[node.id] = inputs
     result.execution = {
-        **(
-            {"array_views": graph.execution["array_views"]}
-            if (graph.execution or {}).get("array_views")
-            else {}
-        ),
         "version": 1,
         "parameter_inline_values": {
             n.id: copy.deepcopy(n.params) for n in graph.nodes if n.param_bindings
@@ -354,12 +346,7 @@ def resolve_recipe(
             name: copy.deepcopy(graph.variable_values.get(name, declaration.default))
             for name, declaration in graph.variables.items()
         },
-        "revision": context_revision(
-            graph,
-            catalog,
-            tolerate_array_view_errors=tolerate_parameter_errors,
-            array_views_compiled=True,
-        ),
+        "revision": context_revision(graph, catalog, compiled=True),
         "inline_values": inline_values,
         "sources": sources,
         "environment_params": environment,
@@ -532,7 +519,8 @@ async def prepare_execution(
     # The registry builds fresh dictionaries; resolve_recipe independently
     # freezes only the declarations used by this graph (including providers).
     catalog = (
-        display_catalog if for_display and display_catalog is not None
+        display_catalog
+        if for_display and display_catalog is not None
         else app.state.registry.catalog_json()
     )
     result = await to_thread.run_sync(
@@ -545,18 +533,6 @@ async def prepare_execution(
             required=required,
         )
     )
-    if required is not None and (result.execution or {}).get("array_views"):
-        ancestors = set(required)
-        while True:
-            expanded = ancestors | {e.source for e in result.edges if e.target in ancestors}
-            if expanded == ancestors:
-                break
-            ancestors = expanded
-        if ancestors & {p["node_id"] for p in result.execution["array_views"]}:
-            raise HTTPException(
-                status_code=422,
-                detail="Array-view execution currently requires a whole-workflow run; single-node continuation is not yet supported",
-            )
     spans["resolve_recipe"] = time.monotonic() - started
     required = (
         required
@@ -772,7 +748,8 @@ async def historical_execution(app, snapshot, *, for_selection=False) -> Workflo
         evidence = {
             **source.execution,
             "packs": [
-                pack for pack in source.execution.get("packs", [])
+                pack
+                for pack in source.execution.get("packs", [])
                 if package_key(pack["name"], pack["version"]) in used
             ],
         }
@@ -801,7 +778,9 @@ async def historical_execution(app, snapshot, *, for_selection=False) -> Workflo
 @parameter_comparison_batch()
 def configuration_diff(current: WorkflowGraph, baseline: WorkflowGraph | None) -> list[dict]:
     """Human-readable differences of the very same effective values used by execution."""
-    before = {n.id: n for n in baseline.nodes if n.kind not in ("view", "comment")} if baseline else {}
+    before = (
+        {n.id: n for n in baseline.nodes if n.kind not in ("view", "comment")} if baseline else {}
+    )
     after = {n.id: n for n in current.nodes if n.kind not in ("view", "comment")}
     items = []
 
@@ -868,7 +847,11 @@ def configuration_diff(current: WorkflowGraph, baseline: WorkflowGraph | None) -
 
 
 async def analyze_execution(
-    app, workflow_id: str, graph: WorkflowGraph, *, display_only: bool = False,
+    app,
+    workflow_id: str,
+    graph: WorkflowGraph,
+    *,
+    display_only: bool = False,
     display_catalog: list[dict] | None = None,
 ) -> dict:
     """Authoritative effective values and staleness for one editing revision."""

@@ -1,6 +1,6 @@
 import pytest
 
-from hololab.gateway.array_views import compile_array_views
+from hololab.gateway.logical_arrays import compile_logical_arrays
 from hololab.gateway.workflows import (
     GraphEdge,
     GraphNode,
@@ -59,8 +59,7 @@ def graph_fixture():
 
 def test_logical_array_compiles_without_materialization_or_restoration():
     graph, catalog = graph_fixture()
-    result, legacy_plans = compile_array_views(graph, catalog)
-    assert not legacy_plans
+    result = compile_logical_arrays(graph, catalog)
     assert len(result.nodes) == len(graph.nodes)
     assert not hasattr(graph.nodes[1], "logical_array")
     nodes = {n.id: n for n in result.nodes}
@@ -77,4 +76,4 @@ def test_logical_array_rejects_missing_peer_lock():
     graph, catalog = graph_fixture()
     graph.nodes[-1].assigned_node_id = "other"
     with pytest.raises(ValueError, match="matching source Type Pack"):
-        compile_array_views(graph, catalog)
+        compile_logical_arrays(graph, catalog)

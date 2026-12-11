@@ -3113,12 +3113,7 @@ def _mount_routes(app: FastAPI) -> None:
 
         registry: NodeRegistry = app.state.registry
 
-        from hololab.gateway.array_views import compile_array_views
-
-        try:
-            execution_graph, _ = compile_array_views(row.graph, registry.catalog_json())
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        execution_graph = row.graph
 
         try:
             validate_graph_identities(execution_graph)

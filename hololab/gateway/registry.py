@@ -817,10 +817,6 @@ class NodeRegistry:
                         entry["requires"] = (
                             manifest.requires.as_dict() if manifest.requires is not None else None
                         )
-                        entry["type_capabilities"] = {
-                            tag: capability.model_dump(mode="json")
-                            for tag, capability in manifest.type_capabilities.items()
-                        }
                         if pk.origin == "bundled" and manifest.array_operation is not None:
                             entry["array_operation"] = manifest.array_operation.model_dump(mode="json")
                         entry["arrayable"] = manifest.arrayable

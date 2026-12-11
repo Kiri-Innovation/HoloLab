@@ -6,6 +6,13 @@ from hololab.array_operation import ArrayOperation, LogicalArrayPlan
 from hololab.package_identity import package_key
 
 
+def compile_logical_arrays(graph, catalog, *, issues=None):
+    """Bind logical array operations on a copy of the submitted recipe."""
+    result = graph.model_copy(deep=True)
+    plan_logical_arrays(result, catalog, issues)
+    return result
+
+
 def plan_logical_arrays(graph, catalog, issues=None):
     """Attach only bindings derived from the current trusted catalog."""
     from hololab.gateway.workflows import execution_topological_order
