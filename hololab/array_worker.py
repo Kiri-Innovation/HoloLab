@@ -65,7 +65,7 @@ def run(manifest_path: Path, request: dict) -> None:
     if not isinstance(expected_identities, dict) or ref not in expected_identities:
         raise ValueError("array operation requires pinned Type Pack identities")
     with locked_codec_bindings(
-        manifest_path, refs, expected_identities=expected_identities
+        manifest_path, refs, expected_identities=expected_identities, load_refs=(ref,)
     ) as bindings:
         binding = bindings[ref]
         access = binding.declaration.array_access

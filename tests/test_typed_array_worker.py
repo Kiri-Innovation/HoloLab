@@ -251,3 +251,45 @@ def test_catalog_array_evidence_is_per_installation(array_installation, tmp_path
     offers = catalog[0]["array_outputs_by_node"]
     assert set(offers) == {"locked"}
     assert offers["locked"]["out"]["type_identities"] == identities
+
+
+@pytest.mark.parametrize("array_installation", ["shell"], indirect=True)
+def test_array_worker_imports_only_selected_output_codec(array_installation, tmp_path):
+    manifest, source, ref, _ = array_installation
+    registry = (tmp_path / "registry").as_uri()
+    other = tmp_path / "other-type"
+    other.mkdir()
+    (other / "manifest.yaml").write_text(
+        "kind: Type\nname: other-type\nversion: 1.0.0\ncodec: other_type_codec:OtherType\n"
+    )
+    (other / "other_type_codec.py").write_text("raise ImportError('unrelated output dependency')\n")
+    publish(other, registry, "tester", publisher_scope="test")
+    algorithm = tmp_path / "algorithm"
+    new = yaml.safe_load(manifest.read_text())
+    new["version"] = "1.0.1"
+    new["outputs"]["other"] = {"tags": ["other-type"], "storage": "file"}
+    new["output_type_packs"]["other"] = "other-type@1.0.0"
+    (algorithm / "manifest.yaml").write_text(yaml.safe_dump(new))
+    publish(algorithm, registry, "tester")
+    installed = install("test/sequence@1.0.1", [registry], tmp_path / "installed", [])
+    manifest = Path(installed["manifest"])
+    offer = locked_array_outputs(manifest, load_manifest(manifest)[0])["out"]
+    assert set(offer["type_identities"]) == {ref, "other-type@1.0.0"}
+    output = tmp_path / "length"
+    subprocess.run(
+        [sys.executable, "-m", "hololab.array_worker", manifest],
+        input=json.dumps(
+            dict(
+                port="out",
+                input=str(source),
+                output=str(output),
+                scratch=str(tmp_path / "isolated-scratch"),
+                operation="length",
+                type_ref=ref,
+                type_identities=offer["type_identities"],
+            )
+        ),
+        text=True,
+        check=True,
+    )
+    assert json.loads(output.read_text()) == 3

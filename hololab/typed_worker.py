@@ -84,7 +84,9 @@ class Invocation:
     @contextmanager
     def _codecs(self):
         refs = self.manifest.type_locks if self.type_packs else {}
-        with locked_codec_bindings(self.manifest_path, refs) as bindings:
+        with locked_codec_bindings(
+            self.manifest_path, refs, load_refs=self.type_packs.values()
+        ) as bindings:
             yield {port: bindings[ref].cls for port, ref in self.type_packs.items()}
 
     def invoke(self, inputs, params, ctx):

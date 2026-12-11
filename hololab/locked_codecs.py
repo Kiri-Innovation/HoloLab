@@ -145,7 +145,7 @@ def locked_codecs(manifest: Path, ports):
 
 
 @contextmanager
-def locked_codec_bindings(manifest: Path, ports, *, expected_identities=None):
+def locked_codec_bindings(manifest: Path, ports, *, expected_identities=None, load_refs=None):
     if not ports:
         yield {}
         return
@@ -155,6 +155,17 @@ def locked_codec_bindings(manifest: Path, ports, *, expected_identities=None):
         and {ref: identity for ref, (_, identity) in metadata.items()} != expected_identities
     ):
         raise ValueError("array operation Type Pack lock differs from the execution plan")
+    if load_refs is not None:
+        required = set()
+        pending = list(load_refs)
+        while pending:
+            ref = pending.pop()
+            if ref in required:
+                continue
+            required.add(ref)
+            pending.extend(metadata[ref][0].dependencies)
+        declarations = {ref: entry for ref, entry in declarations.items() if ref in required}
+        files = {module: files[module] for module, _ in declarations.values()}
     for module in files:
         if module in sys.modules or PathFinder.find_spec(module, [str(manifest.parent), *sys.path]):
             raise ValueError(

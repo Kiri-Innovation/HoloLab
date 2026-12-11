@@ -40,7 +40,8 @@ whose stored artifacts a Type Pack can read. Use this for a shell command or
 typed entry that already writes the expected representation. The declaration
 does not bind the producer's arguments or serialize its result again.
 Installation resolves the referenced types and their dependencies into the
-same lock used by logical operations. A port can use either this declaration
+same lock used by logical operations. Each worker imports the codecs it uses
+and their declared dependencies. A port can use either this declaration
 or `exec.typed.type_packs`. An output with inherited tags or a physical outer
 array cannot use `output_type_packs`.
 
