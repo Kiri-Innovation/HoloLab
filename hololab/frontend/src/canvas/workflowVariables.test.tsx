@@ -13,6 +13,7 @@ const variables = {dataset_dir: {type: "path" as const}, iterations: {type: "int
 describe("workflow variable editors", () => {
   it("renders compact current value editors while shared editors remain closed", () => {
     const html = renderToStaticMarkup(<WorkflowVariables variables={variables} values={{}} browseNodeFor={() => undefined} onChange={() => {}} />);
+    expect(html).toContain('<details class="hl-evidence-panel hl-workflow-variables" open=""');
     expect(html.match(/class="hl-variable-list-row"/g)).toHaveLength(3);
     expect(html).toContain('aria-label="编辑变量 dataset_dir"');
     expect(html).toContain('aria-label="dataset_dir 当前值"');

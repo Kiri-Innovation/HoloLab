@@ -4,6 +4,8 @@ import type { ComputeNode, VariableDeclaration, VariableDeclarations } from "../
 import { PathInput } from "./PathInput";
 import { WorkflowAddButton, WorkflowPopover } from "./WorkflowPopover";
 
+const variablesOpenPreference = "hololab.canvas.workflowVariablesOpen";
+
 type VariableValues = Record<string, unknown>;
 type ChangeVariables = (variables: VariableDeclarations, values: VariableValues, rename?: { from: string; to: string }) => void;
 
@@ -27,6 +29,13 @@ export function WorkflowVariables({ variables, values, browseNodeFor, onChange, 
   onChange: ChangeVariables;
   valuesOnly?: boolean;
 }) {
+  const [open, setOpen] = useState(() => {
+    try {
+      return window.localStorage.getItem(variablesOpenPreference) !== "false";
+    } catch {
+      return true;
+    }
+  });
   const [type, setType] = useState<VariableDeclaration["type"]>("path");
   const [editor, setEditor] = useState<{ name: string | null; anchor: HTMLButtonElement } | null>(null);
   const dialogId = useId();
@@ -34,8 +43,16 @@ export function WorkflowVariables({ variables, values, browseNodeFor, onChange, 
   const adding = editor?.name === null;
   const declaration = editor?.name ? variables[editor.name] : undefined;
   return <div className="hl-workflow-variables-panel">
-    <details className="hl-evidence-panel hl-workflow-variables" onToggle={event => {
-      if (!event.currentTarget.open && !adding) closeEditor();
+    <details className="hl-evidence-panel hl-workflow-variables" open={open} onToggle={event => {
+      const nextOpen = event.currentTarget.open;
+      if (event.target !== event.currentTarget || nextOpen === open) return;
+      setOpen(nextOpen);
+      try {
+        window.localStorage.setItem(variablesOpenPreference, String(nextOpen));
+      } catch {
+        // The current session still honors the user's choice.
+      }
+      if (!nextOpen && !adding) closeEditor();
     }}><summary>工作流变量（{Object.keys(variables).length}）</summary>
       <p>{valuesOnly ? "当前 Case 的值。声明、默认值与绑定由画布共享。" : "声明与默认值随配方共享。在参数行选择同类型变量即可绑定。"}</p>
       {!Object.keys(variables).length && <p>尚未声明变量。添加路径、整数或浮点数变量，供多个参数共用。</p>}
