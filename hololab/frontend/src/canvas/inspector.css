@@ -99,6 +99,13 @@
   display: grid; flex: 1;
   grid-template-columns: calc((100% + var(--control-h-sm)) / 2) minmax(0, 1fr);
 }
+.hl-compute-dock[data-layout="split"] #hl-bottom-panel-pulse { container-type: inline-size; }
+@container (max-width: 320px) {
+  .hl-compute-dock[data-layout="split"] .hl-node-metrics .hl-metric-action {
+    grid-template-columns: 40px minmax(0, 1fr) !important;
+  }
+  .hl-compute-dock[data-layout="split"] .hl-metric-action > [role="img"] { grid-column: 1 / -1; }
+}
 .hl-bottom-pane-title {
   display: flex; align-items: center; min-width: 0; margin: 0;
   padding-inline: var(--space-4);
