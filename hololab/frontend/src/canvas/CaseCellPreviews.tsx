@@ -4,6 +4,7 @@ import { pLimit } from "../net";
 import type { CasePreviewNodes, CasePreviewRole, HandleInfo } from "../wire";
 import { CASE_PREVIEW_LABELS, CASE_PREVIEW_ROLES } from "./casePreviewRoles";
 import { Preview } from "./previews";
+import { PreviewLoadingSkeleton } from "./PreviewPlaceholder";
 
 type AttributedOutput = {
   job_id: string;
@@ -66,6 +67,56 @@ function metadataLabel(handle: HandleInfo, arrayed: boolean): string {
   return [handle.tags.join(" / ") || (handle.storage === "dir" ? "目录" : "文件"), ...dimensions].join(" · ");
 }
 
+// Visible 3D surfaces share a context budget. Leaving the scroll viewport
+// releases a lease, so a large matrix cannot evict the user's WebGL views.
+const maxMatrix3DViewers = 4;
+let matrix3DViewers = 0;
+const waitingMatrix3DViewers = new Set<() => void>();
+
+function useMatrix3DViewer(required: boolean, visible: boolean): boolean {
+  const [active, setActive] = useState(false);
+  useEffect(() => {
+    if (!required || !visible) return;
+    let leased = false;
+    const take = () => {
+      waitingMatrix3DViewers.delete(take);
+      matrix3DViewers++;
+      leased = true;
+      setActive(true);
+    };
+    if (matrix3DViewers < maxMatrix3DViewers) take();
+    else waitingMatrix3DViewers.add(take);
+    return () => {
+      waitingMatrix3DViewers.delete(take);
+      if (!leased) return;
+      matrix3DViewers--;
+      setActive(false);
+      waitingMatrix3DViewers.values().next().value?.();
+    };
+  }, [required, visible]);
+  return visible && (!required || active);
+}
+
+const matrix3DTypes = new Set([
+  "colmap4d", "colmap-cams", "colmap-points", "colmap-frame", "rig-extrinsics",
+  "rig-points4d", "ftgsply", "ply-3dgs", "splatv", "lagsplat", "pi4-output-beautified",
+]);
+
+function CasePreviewMedia({ output, arrayed, visible, enlarged }: {
+  output: PreviewOutput; arrayed: boolean; visible: boolean; enlarged: boolean;
+}) {
+  const { handle } = output;
+  const viewer = handle.preview?.viewer ?? "";
+  const active = useMatrix3DViewer(matrix3DTypes.has(viewer), visible);
+  return <div className="hl-case-cell-viewer" data-viewer={viewer} data-enlarged={enlarged || undefined}>
+    {active ? <Preview spec={handle.preview ?? undefined} baseUrl={handle.proxy_url}
+      storage={handle.storage} handleId={handle.handle_id} tags={handle.tags}
+      arrayed={arrayed} dimLabels={handle.dim_labels ?? undefined} absolutePath={handle.absolute_path} matrix /> :
+      <PreviewLoadingSkeleton tags={handle.tags} arrayed={arrayed} />}
+    {visible && !active && <small>等待可用的 3D 预览资源</small>}
+  </div>;
+}
+
 export function CaseCellPreviews({
   workflowId, caseId, versionId, snapshotId, nodes, scrollRoot, expanded, onExpand,
 }: {
@@ -116,11 +167,9 @@ export function CaseCellPreviews({
       const handle = result && typeof result !== "string" ? result.handle : null;
       const viewer = handle?.preview?.viewer;
       const previewable = handle !== null && supportsPreview(handle);
-      const inline = handle?.storage === "file" && !arrayed && !handle.preview?.entry &&
-        handle.size_bytes != null && (
-          (viewer === "image" && handle.size_bytes <= 4 * 1024 * 1024) ||
-          (viewer === "text" && handle.size_bytes <= 64 * 1024)
-        );
+      const embedded = previewable && (!handle.preview?.entry ||
+        /^\/api\/types\/(colmap4d-images|colmap-single-cam|pi4-output-beautified)\/assets\/(viewer|index)\.html(?:\?|$)/.test(handle.preview.entry));
+      const enlarged = expanded === id;
       const empty = !snapshotId ? "暂无结果" : failed ? "无法读取该格位的结果"
         : typeof result === "string" ? result : "等待加载元数据";
       return <div className="hl-case-cell-preview" key={role}>
@@ -131,17 +180,14 @@ export function CaseCellPreviews({
           </small>
           <small className="hl-case-preview-metadata">{metadataLabel(result.handle, Boolean(arrayed))}</small>
           {!previewable && <small>没有可预览的输出</small>}
-          {previewable && !inline && <button type="button" aria-expanded={expanded === id}
-            aria-label={`${expanded === id ? "收起" : "打开"}${CASE_PREVIEW_LABELS[role]}`}
-            onClick={() => onExpand(expanded === id ? null : id)}>
-            {expanded === id ? "收起预览" : "打开预览"}
+          {previewable && !embedded && <small>此类型的自定义 viewer 无法在矩阵中安全自动嵌入，请在对应 Run 查看。</small>}
+          {embedded && <CasePreviewMedia output={result} arrayed={Boolean(arrayed)}
+            visible={visible} enlarged={enlarged} />}
+          {embedded && viewer !== "text" && <button type="button" aria-expanded={enlarged}
+            aria-label={`${enlarged ? "恢复" : "放大"}${CASE_PREVIEW_LABELS[role]}大小`}
+            onClick={() => onExpand(enlarged ? null : id)}>
+            {enlarged ? "恢复大小" : "放大预览"}
           </button>}
-          {previewable && visible && (inline || expanded === id) && <div className="hl-case-cell-viewer" data-viewer={viewer}>
-            <Preview spec={result.handle.preview ?? undefined} baseUrl={result.handle.proxy_url}
-              storage={result.handle.storage} handleId={result.handle.handle_id} tags={result.handle.tags}
-              arrayed={Boolean(arrayed)} dimLabels={result.handle.dim_labels ?? undefined}
-              absolutePath={result.handle.absolute_path} />
-          </div>}
         </> : <small>{empty}</small>}
       </div>;
     })}

@@ -82,6 +82,11 @@
   height: 9rem;
   overflow: auto;
 }
+.hl-case-cell-preview:has(.hl-case-cell-viewer[data-enlarged]) { width: min(34rem, 80vw); }
+.hl-case-cell-viewer[data-enlarged] {
+  width: min(32rem, 75vw);
+  height: min(28rem, 50dvh);
+}
 .hl-case-cell-viewer[data-viewer="text"] { height: auto; max-height: 9rem; }
 .hl-case-preview-badges {
   position: absolute;

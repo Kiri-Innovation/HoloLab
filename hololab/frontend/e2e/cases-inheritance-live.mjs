@@ -394,6 +394,13 @@ try {
   await matrix.getByLabel("显示全部版本").check();
   const rendered = versionCell("Default", 0).locator(".hl-case-cell-viewer img");
   await expect.poll(async () => rendered.count() ? rendered.evaluate(el => el.naturalWidth) : 0).toBeGreaterThan(0);
+  await expect(matrix.getByRole("button", { name: "打开输出预览" })).toHaveCount(0);
+  const expand = versionCell("Default", 0).getByRole("button", { name: "放大输出预览大小" });
+  await expand.click();
+  await expect(expand.or(versionCell("Default", 0).getByRole("button", { name: "恢复输出预览大小" }))).toHaveAttribute("aria-expanded", "true");
+  await expect(rendered).toBeVisible();
+  await versionCell("Default", 0).getByRole("button", { name: "恢复输出预览大小" }).click();
+
   const priorColumn = await matrix.locator(`th[title="${v2}"]`).evaluate(el => el.cellIndex - 1);
   const earlier = versionCell("Default", priorColumn);
   await earlier.scrollIntoViewIfNeeded();
