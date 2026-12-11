@@ -25,7 +25,7 @@ RETENTION_S = 7 * 86400
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,96}", re.ASCII)
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.ASCII)
 KEYS = ("workflow_id", "graph_node_id", "page_id", "operation_id")
-LINKS = ("request_id", "prepare_id", "timing_id", "job_id")
+LINKS = ("request_id", "prepare_id", "timing_id", "job_id", "snapshot_id")
 METRICS = {
     "input_delay_ms",
     "click_to_save_ms",
@@ -43,6 +43,9 @@ METRICS = {
     "rest_response_to_dom_running_ms",
     "input_to_ws_running_ms",
     "input_to_dom_running_ms",
+    "dom_commit_to_frame_ms",
+    "dom_commit_to_ws_ms",
+    "long_task_max_ms",
 }
 RESOURCE_METRICS = {
     "queueing_ms",
@@ -62,6 +65,10 @@ ENUMS = {
     "event": {"summary", "attempt", "timeout", "visual", "running", "link"},
     "outcome": {"accepted", "error", "stale", "unknown"},
     "prepare_source": {"cold", "warm", "inflight"},
+    "visual_source": {"react_commit"},
+    "ws_visibility": {"visible", "hidden", "unknown"},
+    "commit_visibility": {"visible", "hidden", "unknown"},
+    "frame_visibility": {"visible", "hidden", "unknown"},
 }
 
 

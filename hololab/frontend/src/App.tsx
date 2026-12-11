@@ -1,6 +1,6 @@
 import { BottomDock } from "./canvas/BottomDock";
 import { useDockPreference } from "./canvas/useDockPreference";
-import { initRunTiming, linkRunJob, reportRunTiming, reportRunningTiming, reportVisualTiming, startRunTiming } from "./runTiming";
+import { initRunTiming, linkRunJob, reportRunTiming, reportRunningTiming, startRunTiming } from "./runTiming";
 import { parseExactJSON } from "./exactIntegers";
 import { CasesMatrix, CaseSelector, DEFAULT_CASE, useCases } from "./canvas/Cases";
 import { listWorkflowRuns } from "./api";
@@ -503,18 +503,6 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // protects every event source (context menu and preview controls included)
   // before React has committed the optimistic state.
   const dispatchInFlightByGraphNodeRef = useRef(new Set<string>());
-  // Used only for user-visible timing diagnostics. The REST acknowledgement
-  // creates the row, while the later RUNNING WS frame is the truthful blue
-  // state; retaining both timestamps exposes any gap between them.
-  const dispatchResponseAtByJobIdRef = useRef<Record<string, number>>({});
-  // Physical input time travels with a run through the DOM event bridge. It
-  // lets the RUNNING/paint diagnostic include time lost before App's handler
-  // was even scheduled, rather than pretending that the handler was the click.
-  const dispatchInputAtByJobIdRef = useRef<Record<string, number>>({});
-  // RUNNING may win the race against the initiating tab's REST response. Keep
-  // the input time by graph node for that short interval, then bind it to the
-  // authoritative job id as soon as either path identifies the job.
-  const pendingDispatchInputAtByGraphNodeRef = useRef<Record<string, number>>({});
   // A node viewer describes one execution, rather than an ever-growing
   // scrapbook of every execution of the graph node.  When a new run starts,
   // discard the previous run's restored output history before its first live
@@ -751,6 +739,11 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
           return;
         }
         if (p.workflow_id !== workflowIdRef.current) return;
+        if (p.state === "running" && p.graph_node_id && p.snapshot_id) {
+          reportRunningTiming({
+            workflowId: p.workflow_id, nodeId: p.graph_node_id, snapshotId: p.snapshot_id, jobId: p.job_id,
+          });
+        }
         if (p.graph_node_id) graphNodeByJobIdRef.current[p.job_id] = p.graph_node_id;
         if (
           !caseScopeRef.current &&
@@ -873,44 +866,6 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             // the new snapshot's WS progress frames.
             setSnapshotRefreshTick((tick) => tick + 1);
           }
-        }
-        if (p.state === "running" && p.graph_node_id) {
-          const wsReceivedAt = performance.now();
-          reportRunningTiming(p.job_id, wsReceivedAt);
-          const responseAt = dispatchResponseAtByJobIdRef.current[p.job_id];
-          const inputAt =
-            dispatchInputAtByJobIdRef.current[p.job_id]
-            ?? pendingDispatchInputAtByGraphNodeRef.current[p.graph_node_id];
-          if (inputAt != null) {
-            dispatchInputAtByJobIdRef.current[p.job_id] = inputAt;
-            delete pendingDispatchInputAtByGraphNodeRef.current[p.graph_node_id];
-          }
-          const observePaint = (framesLeft: number) => {
-            requestAnimationFrame(() => {
-              const card = Array.from(
-                document.querySelectorAll<HTMLElement>('[data-hololab-node="algorithm"]'),
-              ).find((element) => element.dataset.graphNodeId === p.graph_node_id);
-              if (card?.dataset.state === "running") {
-                const paintedAt = performance.now();
-                const visualTiming = {
-                  rest_response_to_ws_running_ms: responseAt == null ? null : wsReceivedAt - responseAt,
-                  ws_running_to_dom_ms: paintedAt - wsReceivedAt,
-                  rest_response_to_dom_running_ms: responseAt == null ? null : paintedAt - responseAt,
-                  input_to_ws_running_ms: inputAt == null ? null : wsReceivedAt - inputAt,
-                  input_to_dom_running_ms: inputAt == null ? null : paintedAt - inputAt,
-                };
-                console.info("[hololab job visual timing]", {
-                  graph_node_id: p.graph_node_id, job_id: p.job_id, ...visualTiming,
-                });
-                reportVisualTiming(p.job_id, { wsAt: wsReceivedAt, paintAt: paintedAt, responseAt });
-                delete dispatchResponseAtByJobIdRef.current[p.job_id];
-                delete dispatchInputAtByJobIdRef.current[p.job_id];
-              } else if (framesLeft > 0) {
-                observePaint(framesLeft - 1);
-              }
-            });
-          };
-          observePaint(5);
         }
       } else if (env.kind === "preview_ready") {
         const p = env.payload as PreviewReadyPayload;
@@ -1763,7 +1718,6 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         // and this App-level CustomEvent handler. Chromium event.timeStamp and
         // performance.now() share the high-resolution time origin.
         const clickedAt = input_at;
-        pendingDispatchInputAtByGraphNodeRef.current[graph_node_id] = clickedAt;
         // Saving is the revision boundary for a preparation token. After a
         // dirty save, prepare the server's persisted draft rather than a
         // client-side reconstruction: persistence moves local bindings out of
@@ -1802,9 +1756,6 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         }).then(
           (result) => {
             dispatchInFlightByGraphNodeRef.current.delete(graph_node_id);
-            dispatchResponseAtByJobIdRef.current[result.job_id] = performance.now();
-            dispatchInputAtByJobIdRef.current[result.job_id] = clickedAt;
-            delete pendingDispatchInputAtByGraphNodeRef.current[graph_node_id];
             // The gateway persisted this in-flight state before returning.
             // Seed it only when the earlier WS frame has not already staged
             // a newer state; this avoids a REST/WS ordering regression from
@@ -1887,7 +1838,6 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
           async (err: Error) => {
             reportRunTiming(timingOperation, "summary", { outcome: "unknown" });
             dispatchInFlightByGraphNodeRef.current.delete(graph_node_id);
-            delete pendingDispatchInputAtByGraphNodeRef.current[graph_node_id];
             const optimistic = optimisticJobByGraphNodeRef.current[graph_node_id];
             delete optimisticJobByGraphNodeRef.current[graph_node_id];
             if (optimistic) setJobsById((prev) => {

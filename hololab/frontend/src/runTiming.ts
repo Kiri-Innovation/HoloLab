@@ -160,6 +160,7 @@ export function initRunTiming() {
       }
       if ((await response.json()).enabled === true) {
         pageId = newId();
+        observeLongTasks();
         window.addEventListener("pagehide", queue.exit);
       }
     }).catch(() => observeUpload("config", 0, 0, 1, 0));
@@ -191,10 +192,23 @@ export function reportRunTiming(operation: RunOperation | undefined, event: Kind
 type Attempt = { operation: RunOperation; request_id: string; expires: number };
 const pending = new Map<string, Attempt>();
 const currentAttempt = new WeakMap<RunOperation, { timing_id: string; request_id: string }>();
-const jobs = new Map<string, Attempt & { runningReported?: boolean; visualReported?: boolean }>();
-const earlyRunning = new Map<string, number>();
-type Visual = { wsAt: number; paintAt: number; responseAt?: number };
-const earlyVisual = new Map<string, Visual>();
+type JobAttempt = Attempt & { runningReported?: boolean; visualReported?: boolean };
+const jobs = new Map<string, JobAttempt>();
+const responses = new Map<string, { at: number; snapshotId: string }>();
+const runningSnapshots = new Map<string, string>();
+type Presentation = {
+  workflowId: string;
+  nodeId: string;
+  snapshotId: string;
+  jobId: string;
+};
+type Visibility = "visible" | "hidden" | "unknown";
+type Observation = { at: number; visibility: Visibility };
+type View = { identity: Presentation; ws?: Observation; commit?: Observation; queued?: boolean };
+const views = new Map<string, View>();
+const viewKey = (jobId: string, snapshotId: string) => jobId + ":" + snapshotId;
+const longTasks: PerformanceEntry[] = [];
+let longTaskObserver: PerformanceObserver | undefined;
 const clickTimes = new WeakMap<RunOperation, number>();
 
 function remember<T>(target: Map<string, T>, key: string, value: T) {
@@ -208,59 +222,114 @@ export function trackRunRequest(timingId: string, operation: RunOperation | unde
   remember(pending, timingId, { operation, request_id, expires: Date.now() + linkLifetime });
 }
 
-export function linkRunJob(timingId: string, jobId: string) {
+export function linkRunJob(timingId: string, jobId: string, response?: { at: number; snapshotId: string }) {
+  if (response && uuidFormat.test(response.snapshotId) && (pending.has(timingId) || jobs.has(jobId))) {
+    remember(responses, jobId, response);
+  }
   const attempt = pending.get(timingId);
-  if (!attempt) return;
+  if (!attempt) {
+    if (response) reportPresentation(jobId);
+    return;
+  }
   pending.delete(timingId);
   if (attempt.expires < Date.now()) return;
   remember(jobs, jobId, attempt);
   reportRunTiming(attempt.operation, "link", { request_id: attempt.request_id, job_id: jobId });
-  const running = earlyRunning.get(jobId);
-  if (running !== undefined) {
-    earlyRunning.delete(jobId);
-    reportRunningTiming(jobId, running);
-  }
-  const visual = earlyVisual.get(jobId);
-  if (visual) {
-    earlyVisual.delete(jobId);
-    reportVisualTiming(jobId, visual);
+  reportPresentation(jobId);
+}
+
+function observeLongTasks() {
+  if (typeof PerformanceObserver === "undefined"
+      || !PerformanceObserver.supportedEntryTypes?.includes("longtask")) return;
+  longTaskObserver = new PerformanceObserver(list => keepLongTasks(list.getEntries()));
+  longTaskObserver.observe({ type: "longtask", buffered: true });
+}
+
+function keepLongTasks(entries: PerformanceEntry[]) {
+  for (const entry of entries) {
+    if (longTasks.length >= capacity) longTasks.shift();
+    longTasks.push(entry);
   }
 }
 
-export function reportRunningTiming(jobId: string, wsAt: number) {
-  if (!pageId) return;
-  const attempt = jobs.get(jobId);
-  if (!attempt) {
-    if (!earlyRunning.has(jobId)) remember(earlyRunning, jobId, wsAt);
-    return;
-  }
-  if (attempt.runningReported || attempt.expires < Date.now()) return;
-  attempt.runningReported = true;
-  const inputAt = clickTimes.get(attempt.operation);
-  reportRunTiming(attempt.operation, "running", {
-    request_id: attempt.request_id, job_id: jobId,
-    input_to_ws_running_ms: inputAt === undefined ? undefined : wsAt - inputAt,
-  });
+function visibility(): Visibility {
+  if (typeof document === "undefined") return "unknown";
+  return document.visibilityState === "visible" ? "visible" : "hidden";
 }
 
-export function reportVisualTiming(jobId: string, visual: Visual) {
-  if (!pageId) return;
+function observe(identity: Presentation, stage: "ws" | "commit", at: number) {
+  if (!pageId || !uuidFormat.test(identity.snapshotId)) return;
+  const key = viewKey(identity.jobId, identity.snapshotId);
+  const view = views.get(key) ?? { identity };
+  if (view.identity.workflowId !== identity.workflowId || view.identity.nodeId !== identity.nodeId
+      || view.identity.snapshotId !== identity.snapshotId || view[stage]) return;
+  view[stage] = { at, visibility: visibility() };
+  remember(views, key, view);
+  if (stage === "ws") remember(runningSnapshots, identity.jobId, identity.snapshotId);
+  reportPresentation(identity.jobId);
+}
+
+export function reportRunningTiming(identity: Presentation, at = performance.now()) {
+  observe(identity, "ws", at);
+}
+
+export function reportRunningCommit(identity: Presentation, at = performance.now()) {
+  observe(identity, "commit", at);
+}
+
+function reportPresentation(jobId: string) {
   const attempt = jobs.get(jobId);
-  if (!attempt) {
-    remember(earlyVisual, jobId, visual);
-    return;
-  }
-  if (!attempt.visualReported && attempt.expires >= Date.now()) {
-    attempt.visualReported = true;
-    const { wsAt, paintAt, responseAt } = visual;
-    const started = clickTimes.get(attempt.operation);
-    reportRunTiming(attempt.operation, "visual", {
-      request_id: attempt.request_id, job_id: jobId,
-      ws_running_to_dom_ms: paintAt - wsAt,
-      rest_response_to_ws_running_ms: responseAt === undefined ? undefined : wsAt - responseAt,
-      rest_response_to_dom_running_ms: responseAt === undefined ? undefined : paintAt - responseAt,
-      input_to_ws_running_ms: started === undefined ? undefined : wsAt - started,
-      input_to_dom_running_ms: started === undefined ? undefined : paintAt - started,
+  const snapshotId = responses.get(jobId)?.snapshotId ?? runningSnapshots.get(jobId);
+  const view = snapshotId && views.get(viewKey(jobId, snapshotId));
+  if (!attempt || !view || attempt.expires < Date.now()) return;
+  const { identity, ws, commit } = view;
+  const { operation } = attempt;
+  if (identity.workflowId !== operation.workflow_id || identity.nodeId !== operation.graph_node_id) return;
+  const inputAt = clickTimes.get(operation);
+  const fields = { request_id: attempt.request_id, job_id: jobId, snapshot_id: identity.snapshotId };
+  if (ws && !attempt.runningReported) {
+    attempt.runningReported = true;
+    reportRunTiming(operation, "running", {
+      ...fields, ws_visibility: ws.visibility,
+      input_to_ws_running_ms: inputAt === undefined ? undefined : ws.at - inputAt,
     });
+  }
+  if (!commit || view.queued || attempt.visualReported) return;
+  view.queued = true;
+  let frame: number | undefined;
+  let timer: number | undefined;
+  const finish = (frameAt?: number) => {
+    if (attempt.visualReported) return;
+    attempt.visualReported = true;
+    if (frame !== undefined) window.cancelAnimationFrame(frame);
+    if (timer !== undefined) window.clearTimeout(timer);
+    if (longTaskObserver) keepLongTasks(longTaskObserver.takeRecords());
+    const ws = view.ws;
+    const tasks = longTasks.filter(task =>
+      task.startTime < (frameAt ?? commit.at) && task.startTime + task.duration > (ws?.at ?? commit.at));
+    const responseAt = responses.get(jobId)?.at;
+    reportRunTiming(operation, "visual", {
+      ...fields,
+      visual_source: "react_commit",
+      ws_visibility: ws?.visibility,
+      commit_visibility: commit.visibility,
+      frame_visibility: frameAt === undefined ? undefined : visibility(),
+      dom_commit_to_frame_ms: frameAt === undefined ? undefined : frameAt - commit.at,
+      long_task_max_ms: longTaskObserver ? Math.max(0, ...tasks.map(task => task.duration)) : undefined,
+      ws_running_to_dom_ms: ws && commit.at >= ws.at ? commit.at - ws.at : undefined,
+      dom_commit_to_ws_ms: ws && commit.at < ws.at ? ws.at - commit.at : undefined,
+      rest_response_to_ws_running_ms: responseAt === undefined || !ws ? undefined : ws.at - responseAt,
+      rest_response_to_dom_running_ms: responseAt === undefined ? undefined : commit.at - responseAt,
+      input_to_ws_running_ms: inputAt === undefined || !ws ? undefined : ws.at - inputAt,
+      input_to_dom_running_ms: inputAt === undefined ? undefined : commit.at - inputAt,
+    });
+  };
+  // The committed time survives a missed/throttled frame. Never wait for
+  // frames before updating the UI or accepting the run.
+  if (commit.visibility === "visible" && typeof window.requestAnimationFrame === "function") {
+    frame = window.requestAnimationFrame(() => finish(performance.now()));
+    timer = window.setTimeout(() => finish(), 1000);
+  } else {
+    finish();
   }
 }

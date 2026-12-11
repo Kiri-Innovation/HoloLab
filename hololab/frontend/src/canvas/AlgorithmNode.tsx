@@ -1,3 +1,4 @@
+import { reportRunningCommit } from "../runTiming";
 import { PreviewFullscreenButton, usePreviewFullscreen } from "./PreviewFullscreen";
 import { CapabilityContext } from "./EnvironmentChecks";
 import { canonicalPackageName } from "../packageIdentity";
@@ -18,7 +19,7 @@ import { PortHandle } from "./PortHandle";
 // dataset attributes. The App-level onConnect validator reads those tags to
 // enforce tag compatibility at edge-drawing time.
 
-import { useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { NodeRunControl } from "./NodeRunControl";
 import { WatchResultButton } from "./WatchResultButton";
 import { nodeStatus } from "./nodeStatus";
@@ -508,6 +509,14 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
   };
   const displayedState = hydrating && !runtime ? "loading" : runClickPending ? "assigned" : runState;
   const runColour = stateColour(runClickPending ? "assigned" : runState);
+  const jobId = runtime?.job_id;
+  const snapshotId = runtime?.snapshot_id;
+  const workflowId = runtime?.workflow_id;
+  useLayoutEffect(() => {
+    if (displayedState === "running" && !readOnly && jobId && snapshotId && workflowId) {
+      reportRunningCommit({ workflowId, nodeId: id, snapshotId, jobId });
+    }
+  }, [displayedState, readOnly, id, jobId, snapshotId, workflowId]);
 
   const assignedComputeNode =
     assigned_node_id ? computeNodesById?.[assigned_node_id] ?? null : null;

@@ -33,8 +33,13 @@ it("joins an early WS paint to the exact request and flushes timeout and late ac
   const { timing, operation, fetch } = await setup();
   timing.trackRunRequest("wire", operation, "request");
   timing.reportRunTiming(operation, "timeout", { ui_timeout_ms: 45000 });
-  timing.reportRunningTiming("job", 45020);
-  timing.reportVisualTiming("job", { wsAt: 45020, paintAt: 45030 });
+  const view = {
+    workflowId: operation.workflow_id, nodeId: operation.graph_node_id,
+    snapshotId: "22222222-2222-4222-8222-222222222222", jobId: "job",
+  };
+  timing.reportRunningTiming(view, 45020);
+  timing.reportRunningCommit({ ...view, snapshotId: "33333333-3333-4333-8333-333333333333" }, 45021);
+  timing.reportRunningCommit(view, 45030);
   timing.linkRunJob("wire", "job");
   timing.linkRunJob("wire", "job");
   timing.reportRunTiming(operation, "summary", { job_id: "job", outcome: "accepted" });
@@ -43,7 +48,7 @@ it("joins an early WS paint to the exact request and flushes timeout and late ac
   const rows = JSON.parse(String(fetch.mock.calls[1][1].body));
   expect(rows.map((row: { event: string }) => row.event)).toEqual(["timeout", "link", "running", "visual", "summary"]);
   expect(rows[0]).toMatchObject({ request_id: "request", timing_id: "wire" });
-  expect(rows[3]).toMatchObject({ request_id: "request", job_id: "job", input_to_dom_running_ms: 45020 });
+  expect(rows[3]).toMatchObject({ request_id: "request", job_id: "job", snapshot_id: view.snapshotId, visual_source: "react_commit", input_to_dom_running_ms: 45020 });
   expect(new Set(rows.map((row: { operation_id: string }) => row.operation_id)).size).toBe(1);
 });
 
@@ -178,4 +183,29 @@ it("keeps gateway timing when Chromium has no resource entry for the run", async
   } finally {
     vi.restoreAllMocks();
   }
+});
+
+it("keeps commit time when the visible frame is delayed", async () => {
+  const { timing, operation, fetch, window } = await setup();
+  vi.stubGlobal("document", { visibilityState: "visible" });
+  const requestAnimationFrame = vi.fn(() => 1);
+  Object.assign(window, { requestAnimationFrame, cancelAnimationFrame: vi.fn() });
+  const view = {
+    workflowId: operation.workflow_id, nodeId: operation.graph_node_id,
+    snapshotId: "22222222-2222-4222-8222-222222222222", jobId: "job",
+  };
+  timing.trackRunRequest("wire", operation, "request");
+  timing.linkRunJob("wire", view.jobId, { at: 45, snapshotId: view.snapshotId });
+  timing.reportRunningTiming(view, 50);
+  timing.reportRunningCommit(view, 60);
+  timing.reportRunningCommit(view, 70);
+  await vi.advanceTimersByTimeAsync(1500);
+  const rows = JSON.parse(String(fetch.mock.calls[1][1].body));
+  const visual = rows.find((row: { event: string }) => row.event === "visual");
+  expect(visual).toMatchObject({
+    visual_source: "react_commit", ws_visibility: "visible", commit_visibility: "visible",
+    ws_running_to_dom_ms: 10, input_to_dom_running_ms: 50,
+  });
+  expect(visual).not.toHaveProperty("dom_commit_to_frame_ms");
+  expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
 });

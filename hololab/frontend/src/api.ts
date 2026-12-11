@@ -813,7 +813,7 @@ export const dispatchNode = async (
       });
       jobId = result.job_id;
       outcome = "accepted";
-      linkRunJob(timingId, result.job_id);
+      linkRunJob(timingId, result.job_id, { at: performance.now(), snapshotId: result.snapshot_id });
       return result;
     } catch (error) {
       if (error instanceof ApiError) {
