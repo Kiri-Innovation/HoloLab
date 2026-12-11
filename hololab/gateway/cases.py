@@ -520,9 +520,94 @@ class VersionDefinition:
     graph: WorkflowGraph
     created_ts: float
     source_graph: WorkflowGraph | None = None
+    binding_revision: int | None = None
+    stored: bool = False
 
 
-async def frozen_definition(app, workflow_id, draft, version_id):
+def case_recipe_key(graph):
+    identity = graph.model_dump(mode="json", exclude={
+        "variable_values", "case_preview_nodes",
+    })
+    for node in identity["nodes"]:
+        for field in ("position", "preview_open", "comment", "code_identity", "assigned_node_id"):
+            node.pop(field, None)
+    return digest(identity)
+
+
+async def reuse_case_definition(
+    app, workflow_id, authored, definition, target, bindings, case_id, case_revision,
+):
+    """Reuse a frozen recipe only when the selected executable still matches."""
+    wanted = next(node for node in definition.nodes if node.id == target)
+    required = {target}
+    while expanded := {edge.source for edge in definition.edges if edge.target in required} - required:
+        required.update(expanded)
+    explicit = {
+        node.id: bindings.get(node.device) or node.assigned_node_id
+        for node in authored.nodes if node.id in required
+    }
+    explicit[target] = wanted.assigned_node_id
+    key = case_recipe_key(definition)
+    async with app.state.db.read() as conn:
+        rows = await fetch(conn, """
+            SELECT v.version_id,v.definition_json,v.created_ts FROM case_versions v
+            WHERE v.workflow_id=?
+            ORDER BY EXISTS (
+                SELECT 1 FROM case_attempts a WHERE a.workflow_id=v.workflow_id
+                  AND a.version_id=v.version_id AND a.case_id=? AND a.case_revision=?
+                  AND a.snapshot_id IS NOT NULL
+            ) DESC, v.created_ts DESC LIMIT 16
+        """, (workflow_id, case_id, case_revision))
+    for version_id, raw, created_ts in rows:
+        frozen = WorkflowGraph.model_validate_json(raw)
+        if case_recipe_key(frozen) != key:
+            continue
+        records = {node.id: node for node in frozen.nodes}
+        if any(node_id not in records or records[node_id].assigned_node_id != worker
+               for node_id, worker in explicit.items() if worker is not None):
+            continue
+        if wanted.kind == "algorithm" and (
+            (records[target].code_identity or {}).get("sha256")
+            != (wanted.code_identity or {}).get("sha256")
+        ):
+            continue
+        return VersionDefinition(version_id, frozen, created_ts)
+    return None
+
+
+async def capture_optional_case_identities(app, definition, target):
+    # Keep an immutable code record for other runnable slots where possible,
+    # so a fresh normal Case version can still be used across its nodes.
+    from hololab.package_identity import package_key
+    from collections import defaultdict
+
+    groups = defaultdict(list)
+    for node in definition.nodes:
+        if node.kind == "algorithm" and node.assigned_node_id:
+            groups[(node.assigned_node_id, *package_key(node.algorithm_name, node.algorithm_version))].append(node)
+    semaphore = asyncio.Semaphore(6)
+
+    async def collect(nodes):
+        representative = next((node for node in nodes if node.id == target), nodes[0])
+        if representative.id != target:
+            async with semaphore:
+                try:
+                    await capture_code_identities(app, definition, required={representative.id})
+                except (ValueError, HTTPException, ConnectionError, TimeoutError):
+                    return
+        if representative.code_identity:
+            for node in nodes:
+                if node is not representative:
+                    node.code_identity = {**representative.code_identity, "effective_params": node.params}
+
+    # Optional providers may be offline or busy. They cannot hold admission
+    # indefinitely, and missing evidence never authorizes later execution.
+    with suppress(TimeoutError):
+        async with asyncio.timeout(3):
+            await asyncio.gather(*(collect(nodes) for nodes in groups.values()))
+
+
+async def frozen_definition(app, workflow_id, draft, version_id, *, target=None, case_id=None, case_revision=None):
     if version_id is not None:
         async with app.state.db.read() as conn:
             rows = await fetch(
@@ -532,7 +617,7 @@ async def frozen_definition(app, workflow_id, draft, version_id):
             )
         if rows:
             return VersionDefinition(
-                version_id, WorkflowGraph.model_validate_json(rows[0][0]), rows[0][1]
+                version_id, WorkflowGraph.model_validate_json(rows[0][0]), rows[0][1], stored=True
             )
         snapshot = await app.state.workflows.get_snapshot(version_id)
         if snapshot is None or snapshot.workflow_id != workflow_id or snapshot.case_id is not None:
@@ -554,13 +639,40 @@ async def frozen_definition(app, workflow_id, draft, version_id):
                 )
         return VersionDefinition(version_id, definition, snapshot.created_ts, snapshot.graph)
 
-    from hololab.gateway.device_bindings import resolve_devices
+    from hololab.gateway.device_bindings import DeviceBindingStore, resolve_devices
     from hololab.gateway.logical_arrays import compile_logical_arrays
 
     definition = compile_logical_arrays(draft_graph(draft.graph), app.state.registry.catalog_json())
     definition.variable_values = {}
-    await resolve_devices(app, definition, workflow_id=workflow_id, prefer_idle=False)
-    await capture_code_identities(app, definition)
+    binding_revision = None
+    if target is None:
+        await resolve_devices(app, definition, workflow_id=workflow_id, prefer_idle=False)
+        await capture_code_identities(app, definition)
+    else:
+        selected = next((n for n in definition.nodes if n.id == target and is_task_node(n)), None)
+        if selected is None:
+            raise ValueError("This node is not runnable in the selected version")
+        for node in definition.nodes:
+            node.code_identity = None
+        bindings = await DeviceBindingStore(app.state.db).get(workflow_id)
+        routing = await resolve_devices(
+            app, definition, workflow_id=workflow_id, required={target}, prefer_idle=False,
+        )
+        binding_revision = routing["revision"]
+        if binding_revision != bindings["revision"]:
+            raise HTTPException(409, "Device bindings changed during preparation; prepare again")
+        await capture_code_identities(app, definition, required={target})
+        if selected.kind == "algorithm" and not (selected.code_identity or {}).get("sha256"):
+            raise ValueError(f"{target}: cannot verify the selected Pack code identity")
+        reused = await reuse_case_definition(
+            app, workflow_id, draft.graph, definition, target, bindings["bindings"], case_id, case_revision,
+        )
+        if reused is not None:
+            return VersionDefinition(
+                reused.version_id, reused.graph, reused.created_ts,
+                binding_revision=binding_revision, stored=True,
+            )
+        await capture_optional_case_identities(app, definition, target)
     # Code identity contains effective parameters and may include diagnostic
     # metadata. Only the content hash belongs to the version identity.
     identity = definition.model_dump(mode="json", exclude={"variable_values", "case_preview_nodes"})
@@ -568,7 +680,7 @@ async def frozen_definition(app, workflow_id, draft, version_id):
         node["code_identity"] = (node.get("code_identity") or {}).get("sha256")
         node.pop("position", None)
         node.pop("preview_open", None)
-    return VersionDefinition(digest([workflow_id, identity]), definition, time.time())
+    return VersionDefinition(digest([workflow_id, identity]), definition, time.time(), binding_revision=binding_revision)
 
 
 async def dispatch_cases(app):
@@ -767,7 +879,10 @@ async def admit(
         raise HTTPException(409, "Workflow draft changed. Refresh before running this node.")
     await reconcile(app, workflow_id)
     try:
-        version = await frozen_definition(app, workflow_id, draft, requested_version)
+        version = await frozen_definition(
+            app, workflow_id, draft, requested_version, target=target,
+            case_id=case_ids[0] if target is not None else None, case_revision=expected_revision,
+        )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     if not any(is_task_node(n) for n in version.graph.nodes):
@@ -791,6 +906,12 @@ async def admit(
             current_ts = await app.state.workflows._read_updated_ts(conn, workflow_id)
             if current_ts != draft.updated_ts:
                 raise HTTPException(409, "Workflow draft changed. Refresh before running this node.")
+        if version.binding_revision is not None:
+            from hololab.gateway.device_bindings import DeviceBindingStore
+
+            binding = await DeviceBindingStore._read(conn, workflow_id)
+            if binding["revision"] != version.binding_revision:
+                raise HTTPException(409, "Device bindings changed during preparation; prepare again")
         cases = {row["case_id"]: row for row in await case_rows(conn, workflow_id, draft)}
         if not set(case_ids) <= cases.keys():
             raise HTTPException(404, "Case not found")
@@ -800,6 +921,8 @@ async def admit(
         if stored:
             frozen = WorkflowGraph.model_validate_json(stored[0][0])
         else:
+            if version.stored:
+                raise HTTPException(409, "Case version was removed during admission. Reload the Case.")
             if version.source_graph is not None:
                 rows = await fetch(
                     conn,

@@ -4775,19 +4775,17 @@ async def _await_node_reply(
         fut.node_session = session
     pending[req_id] = fut
 
-    frame = encode(frame_kind, frame_payload, v=session.protocol_v)
     try:
-        async with session.send_lock:
-            await session.ws.send_text(frame)
-    except Exception as exc:
-        pending.pop(req_id, None)
-        raise HTTPException(status_code=502, detail=f"send failed: {exc}") from exc
-
-    try:
-        return await asyncio.wait_for(fut, timeout=timeout_s)
-    except asyncio.TimeoutError as exc:
-        pending.pop(req_id, None)
-        raise HTTPException(status_code=504, detail="node did not reply in time") from exc
+        frame = encode(frame_kind, frame_payload, v=session.protocol_v)
+        try:
+            async with session.send_lock:
+                await session.ws.send_text(frame)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"send failed: {exc}") from exc
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout_s)
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(status_code=504, detail="node did not reply in time") from exc
     finally:
         pending.pop(req_id, None)
 
