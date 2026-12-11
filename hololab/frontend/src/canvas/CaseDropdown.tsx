@@ -35,11 +35,12 @@ export function CaseDropdown({ rows, selected, onSelect, onRename, onCreate }: {
     if (!anchor || !card) return;
     const place = () => {
       const rect = anchor.getBoundingClientRect();
-      const width = Math.min(320, window.innerWidth - 16);
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - 188));
+      const width = Math.min(264, window.innerWidth - left - 8);
       const below = window.innerHeight - rect.bottom - 12;
       const up = below < 180 && rect.top > below;
       card.style.width = `${width}px`;
-      card.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))}px`;
+      card.style.left = `${left}px`;
       card.style.top = up ? "auto" : `${rect.bottom + 4}px`;
       card.style.bottom = up ? `${window.innerHeight - rect.top + 4}px` : "auto";
       card.style.maxHeight = `${Math.min(380, up ? rect.top - 12 : below)}px`;
@@ -119,7 +120,7 @@ export function CaseDropdown({ rows, selected, onSelect, onRename, onCreate }: {
   }
 
   return <>
-    <button ref={trigger} type="button" className="hl-case-trigger" aria-label="当前 Case"
+    <button ref={trigger} type="button" className="hl-case-trigger hl-button--ghost" aria-label="当前 Case"
       title={currentName} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined}
       onClick={() => open ? dismiss(true) : setOpen(true)}
       onKeyDown={event => {
@@ -129,13 +130,17 @@ export function CaseDropdown({ rows, selected, onSelect, onRename, onCreate }: {
           setOpen(true);
         }
       }}>
-      <span>{currentName}</span><span aria-hidden="true">▾</span>
+      <span>{currentName}</span>
+      <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"
+        stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+        <path d="m4 6 4 4 4-4" />
+      </svg>
     </button>
     {open && createPortal(<section ref={popup} id={id} role="dialog" aria-label="Cases"
       className="hl-enum-options hl-case-dropdown nodrag nopan nowheel" tabIndex={-1}
       onKeyDown={onKeys} onPointerDown={event => event.stopPropagation()}>
       <ul className="hl-case-dropdown-list">
-        {rows.map(row => <li key={row.case_id} className="hl-case-dropdown-row">
+        {rows.map(row => <li key={row.case_id} className="hl-case-dropdown-row" data-selected={row.case_id === selected}>
           <button type="button" className="hl-case-choice" title={row.name}
             ref={button => {
               if (button) choices.current.set(row.case_id, button);
@@ -145,14 +150,24 @@ export function CaseDropdown({ rows, selected, onSelect, onRename, onCreate }: {
             onClick={() => { onSelect(row.case_id); dismiss(true); }}>
             <span aria-hidden="true">{row.case_id === selected ? "✓" : ""}</span><span>{row.name}</span>
           </button>
-          <button type="button" aria-label={`编辑 Case ${row.name}`} title="编辑名称" disabled={saving}
-            onClick={() => { setEditor({ id: row.case_id, name: row.name }); setError(""); }}>✎</button>
+          <button type="button" className="hl-icon-button hl-button--ghost hl-case-edit"
+            aria-label={`编辑 Case ${row.name}`} title="编辑名称" disabled={saving}
+            onClick={() => { setEditor({ id: row.case_id, name: row.name }); setError(""); }}>
+            <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"
+              stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+              <path d="m3 11-.5 2.5 2.5-.5 7.7-7.7-2-2L3 11Zm6.5-6.5 2 2" />
+            </svg>
+          </button>
         </li>)}
       </ul>
       <div className="hl-case-dropdown-footer">
         <button type="button" className="hl-case-add" disabled={saving || !rows.length}
           onClick={() => { setEditor({ id: null, name: "" }); setError(""); }}>
-          <span aria-hidden="true">＋ </span>新建 Case
+          <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"
+            stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+            <path d="M8 3.5v9m-4.5-4.5h9" />
+          </svg>
+          <span>新建 Case</span>
         </button>
         {editor && <form key={editor.id ?? "new"} onSubmit={save}>
           <input aria-label="Case 名称" value={editor.name} maxLength={100} autoFocus

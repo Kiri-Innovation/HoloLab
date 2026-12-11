@@ -69,7 +69,7 @@ try {
     await selector.click();
     await dropdown.getByRole("button", { name, exact: true }).click();
   };
-  const expectCurrent = name => expect(selector).toHaveText(name + "▾");
+  const expectCurrent = name => expect(selector).toHaveText(name);
   await expectCurrent("Default");
   await page.getByRole("tab", { name: "Workflow", exact: true }).click();
   const variables = page.locator("details.hl-workflow-variables");
@@ -87,6 +87,17 @@ try {
   await expect(page.getByRole("combobox", { name: "calibration 当前值", exact: true })).toHaveValue(firstPath);
   await selector.press("ArrowDown");
   await expect(dropdown.getByRole("button", { name: "Default", exact: true })).toBeFocused();
+  const row = dropdown.locator(".hl-case-dropdown-row").first();
+  const addCase = dropdown.getByRole("button", { name: "新建 Case", exact: true });
+  const editCase = dropdown.getByRole("button", { name: "编辑 Case Default", exact: true });
+  const matrixButton = page.getByRole("button", { name: "快照 × Cases", exact: true });
+  await expect(selector).toHaveCSS("border-top-width", "0px");
+  await expect(matrixButton).toHaveCSS("border-top-width", "0px");
+  await expect(editCase).toHaveCSS("border-top-width", "0px");
+  await expect(row).toHaveCSS("border-top-style", "solid");
+  await expect(addCase).toHaveCSS("border-top-style", "dashed");
+  expect((await row.boundingBox()).height).toBe((await addCase.boundingBox()).height);
+  expect(Math.abs((await selector.boundingBox()).x - (await dropdown.boundingBox()).x)).toBeLessThan(1);
   await page.keyboard.press("Escape");
   await expect(dropdown).toBeHidden();
   await expect(selector).toBeFocused();

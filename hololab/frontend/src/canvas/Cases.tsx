@@ -224,7 +224,15 @@ export function CaseSelector({ cases, beforeRun, onOpen }: {
         await beforeRun();
         return cases.create(name);
       }} />
-    <button type="button" aria-expanded={cases.matrixOpen} onClick={() => cases.setMatrixOpen(!cases.matrixOpen)}>快照 × Cases</button>
+    <button type="button" className="hl-icon-button hl-button--ghost hl-case-matrix-toggle"
+      aria-label="快照 × Cases" title="快照 × Cases" aria-expanded={cases.matrixOpen}
+      onClick={() => cases.setMatrixOpen(!cases.matrixOpen)}>
+      <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none"
+        stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round">
+        <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
+        <path d="M2 6.25h12M6.25 6.25v7.25M2 10h12" />
+      </svg>
+    </button>
     {cases.latest && <span role="status">
       最近运行 · {attemptLabel(cases.latest)}
       {cases.latest.snapshot_id && <button type="button" onClick={() => onOpen(cases.latest!.snapshot_id!)}>
