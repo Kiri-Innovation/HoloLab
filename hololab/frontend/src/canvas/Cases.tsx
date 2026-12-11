@@ -50,6 +50,7 @@ export function useCases(wid: string | null, refreshSignal: number) {
   const [edits, setEdits] = useState<Record<string, { values: Values; revision: Case["revision"] }>>({});
   const [snapshots, setSnapshots] = useState<Record<string, SnapshotDetail>>({});
   const [matrixOpen, setMatrixOpen] = useState(false);
+  const matrixTrigger = useRef<HTMLButtonElement>(null);
   const [allVersions, setAllVersions] = useState(false);
   const [error, setError] = useState("");
   const currentWid = useRef(wid);
@@ -207,7 +208,7 @@ export function useCases(wid: string | null, refreshSignal: number) {
     data, selected, select, caseScoped, latest, snapshot, canvasJobs, currentCase,
     values: draft?.values ?? currentCase?.values ?? EMPTY_VALUES,
     allVersions, setAllVersions, starVersion, reloadValues,
-    dirty: !!draft, edit, save, create, rename, run, matrixOpen, setMatrixOpen, error, setError,
+    dirty: !!draft, edit, save, create, rename, run, matrixOpen, setMatrixOpen, matrixTrigger, error, setError,
   };
 }
 
@@ -226,7 +227,7 @@ export function CaseSelector({ cases, beforeRun, onOpen }: {
         await beforeRun();
         return cases.create(name);
       }} />
-    <button type="button" className="hl-icon-button hl-button--ghost hl-case-matrix-toggle"
+    <button ref={cases.matrixTrigger} type="button" className="hl-icon-button hl-button--ghost hl-case-matrix-toggle"
       aria-label="快照 × Cases" title="打开全屏 Cases 矩阵" aria-haspopup="dialog" aria-expanded={cases.matrixOpen}
       onClick={() => cases.setMatrixOpen(!cases.matrixOpen)}>
       <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none"
@@ -252,18 +253,16 @@ export function CasesMatrix({ cases, onOpen, beforeRun, workflowId, previewNodes
   workflowId: string; previewNodes: CasePreviewNodes;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const opener = useRef<HTMLElement | null>(null);
   const scrollRoot = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   useEffect(() => {
     const modal = dialog.current;
-    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     modal?.showModal();
     return () => modal?.close();
   }, []);
   const close = () => {
     dialog.current?.close();
-    opener.current?.focus();
+    cases.matrixTrigger.current?.focus();
     cases.setMatrixOpen(false);
   };
   const openSnapshot = (id: string) => {
@@ -274,6 +273,11 @@ export function CasesMatrix({ cases, onOpen, beforeRun, workflowId, previewNodes
   const [checked, setChecked] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const { versions, attempts } = cases.data;
+  // Commit cells in table order. A new set of columns or rows restarts
+  // the metadata queue and unmounts viewers from the old selection.
+  const gridKey = JSON.stringify([
+    versions.map(item => item.version_id), cases.data.cases.map(item => item.case_id),
+  ]);
   const version = versions.find(v => v.version_id === versionId) ?? versions[0];
   const cells = new Map<string, Attempt[]>();
   for (const attempt of attempts) {
@@ -285,7 +289,10 @@ export function CasesMatrix({ cases, onOpen, beforeRun, workflowId, previewNodes
   return createPortal(<dialog ref={dialog} className="hl-cases-matrix nodrag nopan nowheel"
     aria-label="快照 × Cases" onCancel={event => { event.preventDefault(); close(); }}>
     <header><strong>快照 × Cases</strong>
-      <label><input type="checkbox" checked={cases.allVersions} onChange={e => cases.setAllVersions(e.target.checked)} />显示全部版本</label>
+      <label><input type="checkbox" checked={cases.allVersions} onChange={e => {
+        setExpanded(null);
+        cases.setAllVersions(e.target.checked);
+      }} />显示全部版本</label>
       <button type="button" autoFocus onClick={close}>关闭</button>
     </header>
     <form onSubmit={async event => {
@@ -314,7 +321,7 @@ export function CasesMatrix({ cases, onOpen, beforeRun, workflowId, previewNodes
         <button type="button" aria-label={`${v.favorite ? "取消星标" : "星标"} ${v.version_id.slice(0, 8)}`}
           aria-pressed={v.favorite} onClick={() => void cases.starVersion(v)}>{v.favorite ? "★" : "☆"}</button>
       </th>)}</tr></thead>
-      <tbody>{cases.data.cases.map(row => <tr key={row.case_id}>
+      <tbody key={gridKey}>{cases.data.cases.map(row => <tr key={row.case_id}>
         <th scope="row">
           <label><input type="checkbox" checked={checked.includes(row.case_id)}
             aria-label={`选择 ${row.name} 批测`} onChange={event => setChecked(previous =>

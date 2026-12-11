@@ -19,7 +19,7 @@ type PreviewValues = Partial<Record<CasePreviewRole, PreviewOutput | string>>;
 
 const loadCell = pLimit(3, async (url: string, signal: AbortSignal): Promise<PreviewValues> => {
   signal.throwIfAborted();
-  const response = await fetch(url, { signal });
+  const response = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]) });
   if (!response.ok) throw new Error(String(response.status));
   const results = await response.json() as Partial<Record<CasePreviewRole, AttributedOutput | null>>;
   const values: PreviewValues = {};
@@ -30,18 +30,41 @@ const loadCell = pLimit(3, async (url: string, signal: AbortSignal): Promise<Pre
       values[role] = "该快照没有此节点的已完成结果";
       continue;
     }
-    values[role] = Object.keys(attribution.outputs).length ? "没有可预览的输出" : "没有可用产物";
+    let fallback: PreviewOutput | undefined;
+    let lookupFailed = false;
     for (const [port, id] of Object.entries(attribution.outputs)) {
       signal.throwIfAborted();
       const handle = await getHandle(id).catch(() => null);
-      if (handle?.preview && handle.deleted_ts == null) {
-        values[role] = { ...attribution, port, handle };
+      if (!handle) {
+        lookupFailed = true;
+        continue;
+      }
+      if (handle.deleted_ts != null) continue;
+      const output = { ...attribution, port, handle };
+      if (supportsPreview(handle)) {
+        values[role] = output;
         break;
       }
+      fallback ??= output;
     }
+    values[role] ??= fallback ?? (lookupFailed ? "无法读取产物元数据" : "没有可用产物");
   }
   return values;
 });
+
+function supportsPreview(handle: HandleInfo): boolean {
+  return Boolean(handle.preview && (handle.preview.entry || handle.preview.viewer !== "unregistered"));
+}
+
+function metadataLabel(handle: HandleInfo, arrayed: boolean): string {
+  const labels = handle.dim_labels ?? [];
+  const sizes = handle.dim_sizes ?? [];
+  const dimensions = Array.from({ length: Math.max(labels.length, sizes.length, Number(arrayed)) }, (_, i) => {
+    const axis = labels[i] || `维度 ${i + 1}`;
+    return `${axis}: ${sizes[i] ?? "?"}`;
+  });
+  return [handle.tags.join(" / ") || (handle.storage === "dir" ? "目录" : "文件"), ...dimensions].join(" · ");
+}
 
 export function CaseCellPreviews({
   workflowId, caseId, versionId, snapshotId, nodes, scrollRoot, expanded, onExpand,
@@ -70,7 +93,7 @@ export function CaseCellPreviews({
   }, [scrollRoot, snapshotId]);
 
   useEffect(() => {
-    if (!visible || !snapshotId || values || failed) return;
+    if (!snapshotId) return;
     const query = new URLSearchParams({ case_id: caseId, version_id: versionId });
     if (input) query.set("input_node", input);
     if (output) query.set("output_node", output);
@@ -82,7 +105,7 @@ export function CaseCellPreviews({
       if (!controller.signal.aborted) setFailed(true);
     });
     return () => controller.abort();
-  }, [visible, workflowId, caseId, versionId, snapshotId, input, output, values, failed]);
+  }, [workflowId, caseId, versionId, snapshotId, input, output]);
 
   return <div className="hl-case-cell-previews" ref={target}>
     {CASE_PREVIEW_ROLES.filter(role => nodes[role]).map(role => {
@@ -92,25 +115,28 @@ export function CaseCellPreviews({
         (result.arrayed || Boolean(result.handle.dim_labels?.length || result.handle.dim_sizes?.length));
       const handle = result && typeof result !== "string" ? result.handle : null;
       const viewer = handle?.preview?.viewer;
+      const previewable = handle !== null && supportsPreview(handle);
       const inline = handle?.storage === "file" && !arrayed && !handle.preview?.entry &&
         handle.size_bytes != null && (
           (viewer === "image" && handle.size_bytes <= 4 * 1024 * 1024) ||
           (viewer === "text" && handle.size_bytes <= 64 * 1024)
         );
       const empty = !snapshotId ? "暂无结果" : failed ? "无法读取该格位的结果"
-        : typeof result === "string" ? result : "等待加载";
+        : typeof result === "string" ? result : "等待加载元数据";
       return <div className="hl-case-cell-preview" key={role}>
         <strong>{CASE_PREVIEW_LABELS[role]}</strong>
         {result && typeof result !== "string" ? <>
           <small title={result.source_snapshot_id ?? undefined}>
             {result.port}{result.source_snapshot_id ? ` · 继承自 ${result.source_snapshot_id.slice(0, 8)}` : ""}
           </small>
-          {!inline && <button type="button" aria-expanded={expanded === id}
+          <small className="hl-case-preview-metadata">{metadataLabel(result.handle, Boolean(arrayed))}</small>
+          {!previewable && <small>没有可预览的输出</small>}
+          {previewable && !inline && <button type="button" aria-expanded={expanded === id}
             aria-label={`${expanded === id ? "收起" : "打开"}${CASE_PREVIEW_LABELS[role]}`}
             onClick={() => onExpand(expanded === id ? null : id)}>
             {expanded === id ? "收起预览" : "打开预览"}
           </button>}
-          {visible && (inline || expanded === id) && <div className="hl-case-cell-viewer" data-viewer={viewer}>
+          {previewable && visible && (inline || expanded === id) && <div className="hl-case-cell-viewer" data-viewer={viewer}>
             <Preview spec={result.handle.preview ?? undefined} baseUrl={result.handle.proxy_url}
               storage={result.handle.storage} handleId={result.handle.handle_id} tags={result.handle.tags}
               arrayed={Boolean(arrayed)} dimLabels={result.handle.dim_labels ?? undefined}
