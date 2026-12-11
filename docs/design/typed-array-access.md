@@ -33,6 +33,23 @@ An artifact provides bytes only. A directory result contains its own regular
 files and cannot depend on a link to input or scratch storage. Output
 publication is an atomic rename within the destination filesystem.
 
+## Path-based producers
+
+An algorithm can declare `output_type_packs` for fixed scalar output ports
+whose stored artifacts a Type Pack can read. Use this for a shell command or
+typed entry that already writes the expected representation. The declaration
+does not bind the producer's arguments or serialize its result again.
+Installation resolves the referenced types and their dependencies into the
+same lock used by logical operations. A port can use either this declaration
+or `exec.typed.type_packs`. An output with inherited tags or a physical outer
+array cannot use `output_type_packs`.
+
+Check codec imports in the producer's runtime environment and verify the
+output profile on real samples. Consumer nodes using a different compute
+node need the matching producer release, environment and Type Pack lock.
+Older nodes can still run the ordinary producer command. Upgrade the node
+and reinstall the release to enable the output lock.
+
 ## Graph integration
 
 The node inventory advertises capabilities per exact installation. The

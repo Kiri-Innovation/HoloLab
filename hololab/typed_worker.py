@@ -8,7 +8,7 @@ import json
 import sys
 import tempfile
 from collections.abc import Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import MappingProxyType
 from uuid import uuid4
@@ -18,7 +18,7 @@ if __name__ == "__main__" and not __package__:
     # come from the algorithm environment, including in a source checkout.
     sys.path[0] = str(Path(__file__).resolve().parents[1])
 
-from hololab.locked_codecs import locked_codecs
+from hololab.locked_codecs import locked_codec_bindings
 from hololab.manifest.path_params import resolve_path_params
 from hololab.manifest.schema import load_manifest
 from hololab.typed_values import HType, RunContext, codec
@@ -81,8 +81,14 @@ class Invocation:
         if self.adapter.parent != manifest_path.parent.resolve() or not self.adapter.is_file():
             raise ValueError("typed entry must be a file in the manifest directory")
 
+    @contextmanager
+    def _codecs(self):
+        refs = self.manifest.type_locks if self.type_packs else {}
+        with locked_codec_bindings(self.manifest_path, refs) as bindings:
+            yield {port: bindings[ref].cls for port, ref in self.type_packs.items()}
+
     def invoke(self, inputs, params, ctx):
-        with locked_codecs(self.manifest_path, self.type_packs) as codecs:
+        with self._codecs() as codecs:
             return self._invoke(inputs, params, ctx, codecs)
 
     def _invoke(self, inputs, params, ctx, locked):
@@ -156,7 +162,7 @@ class Invocation:
 
 def run(manifest_path, request):
     call = Invocation(manifest_path)
-    with locked_codecs(call.manifest_path, call.type_packs) as codecs:
+    with call._codecs() as codecs:
         _run(call, manifest_path, request, codecs)
 
 

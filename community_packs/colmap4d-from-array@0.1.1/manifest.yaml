@@ -1,0 +1,35 @@
+apiVersion: hololab.dev/v1
+kind: Algorithm
+name: col4d/colmap4d-from-array
+version: 0.1.1
+description: Restore unmodified exposure-group subsets by source identity.
+category: reconstruction/colmap4d
+inputs:
+  frames:
+    tags:
+    - colmap4d
+    storage: dir
+    arrayed: true
+    dim_labels:
+    - frame
+outputs:
+  model:
+    tags:
+    - colmap4d
+    storage: dir
+    arrayed: false
+params: {}
+runtime:
+  env: colmap4d
+  gpu:
+    required: false
+requires:
+  packages:
+  - colmap4d>=1.0.6
+  - numpy
+  - pillow
+output_type_packs:
+  model: colmap4d@0.2.0
+exec:
+  shell: python -u "{{ pack_dir }}/convert.py" from_array --input "{{ inputs.frames
+    }}" --output "{{ outputs.model }}"

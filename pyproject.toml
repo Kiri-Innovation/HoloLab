@@ -83,11 +83,12 @@ line-length = 100
 target-version = "py310"
 
 [tool.ruff.format]
-# These released entry points are covered by immutable bundled code hashes.
+# These released entry points are covered by immutable code hashes.
 exclude = [
     "hololab/builtin_packs/frame-extraction@0.2.1/extract_frames.py",
     "hololab/builtin_packs/frame-extraction@0.2.2/extract_frames.py",
     "hololab/builtin_packs/interval-pick@0.1.0/interval_pick.py",
+    "community_packs/images-add-timestamp@0.2.1/run.py",
 ]
 
 [tool.ruff.lint]
@@ -108,6 +109,7 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["B011"]  # allow assert False in tests
+"community_packs/images-add-timestamp@0.2.1/run.py" = ["SIM102"]  # immutable release
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -60,17 +60,15 @@ def locked_array_outputs(manifest: Path, declaration):
     Inventory reads only manifests and checksums. Runtime checks the Python
     implementation in the interpreter that executes the operation.
     """
-    typed = declaration.exec.typed
-    if not typed:
-        return {}
+    refs = declaration.type_locks
     outputs = {
         port: ref
-        for port, ref in typed.type_packs.items()
+        for port, ref in refs.items()
         if port in declaration.outputs and not declaration.outputs[port].arrayed
     }
     if not outputs:
         return {}
-    _, _, metadata = _locked_type_files(manifest, typed.type_packs)
+    _, _, metadata = _locked_type_files(manifest, refs)
     identities = {ref: identity for ref, (_, identity) in metadata.items()}
     return {
         port: ArrayOutputBinding(

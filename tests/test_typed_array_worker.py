@@ -20,8 +20,8 @@ from hololab.pack_install import install
 from hololab.pack_publish import publish
 
 
-@pytest.fixture
-def array_installation(tmp_path):
+@pytest.fixture(params=["typed", "shell"])
+def array_installation(tmp_path, request):
     type_dir = tmp_path / "type"
     type_dir.mkdir()
     ref = "logical-sequence@1.0.0"
@@ -72,6 +72,14 @@ class LogicalSequence(SliceableArrayValue):
     )
     algorithm = tmp_path / "algorithm"
     algorithm.mkdir()
+    execution = (
+        {"exec": {"typed": {"api": 1, "entry": "entry.py:run", "type_packs": {"out": ref}}}}
+        if request.param == "typed"
+        else {
+            "exec": {"shell": 'python "{{ manifest_dir }}/entry.py" "{{ outputs.out }}"'},
+            "output_type_packs": {"out": ref},
+        }
+    )
     (algorithm / "manifest.yaml").write_text(
         yaml.safe_dump(
             dict(
@@ -81,7 +89,7 @@ class LogicalSequence(SliceableArrayValue):
                 version="1.0.0",
                 runtime=dict(env="fixture"),
                 outputs=dict(out=dict(tags=["logical-sequence"], storage="file")),
-                exec=dict(typed=dict(api=1, entry="entry.py:run", type_packs={"out": ref})),
+                **execution,
             )
         )
     )
@@ -90,6 +98,11 @@ class LogicalSequence(SliceableArrayValue):
         "def run(*, params, ctx):\n"
         "    return LogicalSequence(['first', 'second', 'last'])\n"
     )
+    if request.param == "shell":
+        (algorithm / "entry.py").write_text(
+            "import json, sys\nfrom pathlib import Path\n"
+            "Path(sys.argv[1]).write_text(json.dumps(['first', 'second', 'last']))\n"
+        )
     registry = (tmp_path / "registry").as_uri()
     release = publish(type_dir, registry, "tester", publisher_scope="test")
     publish(algorithm, registry, "tester")
@@ -113,19 +126,34 @@ class LogicalSequence(SliceableArrayValue):
         },
     }
     source = tmp_path / "source.json"
-    subprocess.run(
-        [sys.executable, "-m", "hololab.typed_worker", installed["manifest"]],
-        input=json.dumps(
-            dict(
-                inputs={},
-                outputs={"out": str(source)},
-                params={},
-                scratch=str(tmp_path / "producer-scratch"),
-            )
-        ),
-        text=True,
-        check=True,
-    )
+    if request.param == "typed":
+        subprocess.run(
+            [sys.executable, "-m", "hololab.typed_worker", installed["manifest"]],
+            input=json.dumps(
+                dict(
+                    inputs={},
+                    outputs={"out": str(source)},
+                    params={},
+                    scratch=str(tmp_path / "producer-scratch"),
+                )
+            ),
+            text=True,
+            check=True,
+        )
+    else:
+        from hololab.manifest.render import RenderContext, render_manifest
+
+        producer = Path(installed["manifest"])
+        declaration = load_manifest(producer)[0]
+        ctx = RenderContext(
+            inputs={},
+            outputs={"out": str(source)},
+            params={},
+            manifest_dir=str(producer.parent),
+            pack_dir=str(producer.parent),
+        )
+        rendered = render_manifest(declaration, ctx)
+        subprocess.run(rendered.shell, shell=True, check=True)
     return manifest, source, ref, identities
 
 

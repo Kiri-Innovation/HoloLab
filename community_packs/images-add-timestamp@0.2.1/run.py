@@ -1,5 +1,4 @@
 """Attach a timed component to its explicitly ordered image array."""
-
 import json
 import os
 import shutil
@@ -40,9 +39,7 @@ def ordered_ids(meta, times):
             raise ValueError("Invalid or duplicate rig_members position or image_id")
         positions[position] = image_id
     if set(positions) != set(range(len(times))) or set(positions.values()) != set(times):
-        raise ValueError(
-            "rig_members must cover every timestamp IMAGE_ID at a unique consecutive position"
-        )
+        raise ValueError("rig_members must cover every timestamp IMAGE_ID at a unique consecutive position")
     return [positions[index] for index in range(len(times))]
 
 

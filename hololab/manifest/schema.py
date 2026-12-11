@@ -774,13 +774,29 @@ class Manifest(BaseModel):
     previews: list[PreviewSpec] = Field(default_factory=list)
     progress: ProgressSpec | None = None
 
+    output_type_packs: dict[str, TypeRef] = Field(default_factory=dict)
+
+    @property
+    def type_locks(self) -> dict[str, TypeRef]:
+        typed = self.exec.typed
+        return {**(typed.type_packs if typed else {}), **self.output_type_packs}
+
     @model_validator(mode="after")
     def _check_type_packs(self):
         typed = self.exec.typed
-        if typed is None:
-            return self
+        if typed and typed.type_packs.keys() & self.output_type_packs.keys():
+            raise ValueError("a port cannot declare both a typed codec and an output Type Pack")
+        for port, ref in self.output_type_packs.items():
+            output = self.outputs.get(port)
+            if (
+                output is None
+                or output.arrayed
+                or output.tags_from is not None
+                or ref.split("@", 1)[0] not in output.tags
+            ):
+                raise ValueError(f"output Type Pack requires a fixed scalar output port: {port}")
         versions = {}
-        for port, ref in typed.type_packs.items():
+        for port, ref in self.type_locks.items():
             spec = self.inputs.get(port) or self.outputs.get(port)
             if (
                 spec is None

@@ -4,9 +4,9 @@ name: col4d/images-add-timestamp
 version: 0.2.1
 arrayable: true
 description: Attach original nanosecond timestamps by declared image position.
-docs: Each mapped invocation pairs one image array with one timed component.
-  time_meta.json must declare a complete rig_members position-to-image_id mapping.
-  Images keep their input order, encoding and alpha.
+docs: Each mapped invocation pairs one image array with one timed component. time_meta.json
+  must declare a complete rig_members position-to-image_id mapping. Images keep their
+  input order, encoding and alpha.
 source_entry: run.py
 inputs:
   images:
