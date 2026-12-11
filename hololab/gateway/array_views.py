@@ -31,6 +31,10 @@ def compile_array_views(graph, catalog, *, issues=None):
     )
 
     result = graph.model_copy(deep=True)
+    from hololab.gateway.array_assemble import port_view
+    from hololab.gateway.logical_arrays import plan_logical_arrays
+
+    plan_logical_arrays(result, catalog, issues)
     offers = resolve_capabilities(
         [(f"{p['name']}@{p['version']}", p.get("type_capabilities", {})) for p in catalog]
     )
@@ -47,7 +51,7 @@ def compile_array_views(graph, catalog, *, issues=None):
         return compatible(a, b, match, require_axis_label_match=labels)
 
     def port_types(node):
-        pack = packs.get(package_key(node.algorithm_name, node.algorithm_version))
+        pack = port_view(node, packs)
         if pack is None:
             return None
         return resolved_port_types(node, pack, result, nodes, packs)[0]

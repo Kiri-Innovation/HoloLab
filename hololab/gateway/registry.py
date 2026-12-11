@@ -730,6 +730,11 @@ class NodeRegistry:
                 entry["locations_by_node"][session.node_id] = [
                     location.model_dump(mode="json") for location in pk.locations
                 ]
+                if pk.array_outputs:
+                    entry.setdefault("array_outputs_by_node", {})[session.node_id] = {
+                        port: binding.model_dump(mode="json")
+                        for port, binding in pk.array_outputs.items()
+                    }
                 runtime = getattr(pk, "runtime", None)
                 environment = getattr(pk, "environment", None)
                 env_name = runtime.get("env") if isinstance(runtime, dict) else None
@@ -772,6 +777,8 @@ class NodeRegistry:
                             tag: capability.model_dump(mode="json")
                             for tag, capability in manifest.type_capabilities.items()
                         }
+                        if pk.origin == "bundled" and manifest.array_operation is not None:
+                            entry["array_operation"] = manifest.array_operation.model_dump(mode="json")
                         entry["arrayable"] = manifest.arrayable
                         entry["parallelism"] = manifest.parallelism
                         entry["node_viewers"] = [

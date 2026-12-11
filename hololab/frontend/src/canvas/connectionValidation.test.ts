@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { CatalogPack, GraphNode } from '../wire';
 import { portsCompatible, effectivePortArrayed, effectivePortDimLabels } from '../tags';
 import { validateConnection } from './connectionValidation';
-import type { EdgeTypeCtx } from './edgeLabels';
+import { effectiveOutputType, type EdgeTypeCtx } from './edgeLabels';
 import realCase from '../../e2e/fixtures/connection-real-case.json';
 
 const conn = { source: 's', sourceHandle: 'out', target: 't', targetHandle: 'in' };
@@ -15,6 +15,27 @@ function context(src: object, input: object, toggle = false): EdgeTypeCtx {
     algorithm_version: p.version, params: {}, arrayed_toggle: i ? toggle : false })) as GraphNode[];
   return { nodes, edges: [], catalogByKey: new Map(packs.map(p => [`${p.name}@1`, p])) };
 }
+
+it('uses only the logical array capability of the selected installation', () => {
+  const ctx = context({tags: ['recording']}, {tags: ['any'], arrayed: true});
+  const source = ctx.catalogByKey.get('source@1')!;
+  const target = ctx.catalogByKey.get('target@1')!;
+  source.array_outputs_by_node = {cpu: {out: {
+    type_ref: 'recording@1.0.0', type_identities: {},
+    access: {axis: 'cam', element: 'clip@1.0.0', element_storage: 'dir', sliceable: false},
+  }}};
+  target.array_operation = {kind: 'index', input: 'in', output: 'out'};
+  target.outputs = {out: {tags: ['any'], storage: 'dir', description: null, preview: null}};
+  expect(validateConnection(conn, ctx).ok).toBe(true);
+  ctx.edges = [{id: 'e', ...conn}];
+  expect(effectiveOutputType('t', 'out', ctx)).toEqual({tags: ['clip'], arrayed: false, dimLabels: []});
+  ctx.edges = [];
+  ctx.nodes[1].assigned_node_id = 'other';
+  expect(validateConnection(conn, ctx).ok).toBe(false);
+  ctx.nodes[1].assigned_node_id = 'cpu';
+  target.array_operation.kind = 'slice';
+  expect(validateConnection(conn, ctx).ok).toBe(false);
+});
 
 describe('feedback uses the final port compatibility predicate', () => {
   for (const srcArray of [false, true]) for (const tgtArray of [false, true])

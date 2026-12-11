@@ -112,7 +112,9 @@ def port_view(node, packs):
             outputs={port: OutputPortView(tags=(tag,), arrayed=True, dim_labels=("layer",))},
         )
     if node.kind != "intrinsic":
-        return packs.get((node.algorithm_name, node.algorithm_version))
+        from hololab.gateway.logical_arrays import logical_port_view
+
+        return logical_port_view(node, packs.get((node.algorithm_name, node.algorithm_version)))
     return PackHandle(
         inputs={
             s: InputPortView(tags=("any",), required=False, arrayed=False)

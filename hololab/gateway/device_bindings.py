@@ -103,6 +103,7 @@ async def resolve_devices(
     pass the declared capability contract, and are ordered by active job count.
     """
     from hololab.gateway.capabilities import check_workflow
+    from hololab.gateway.logical_arrays import verify_execution_offer
     from hololab.gateway.workflows import WorkflowGraph, is_task_node
     from hololab.package_identity import offered_identity
 
@@ -123,21 +124,38 @@ async def resolve_devices(
     sessions = sorted(
         app.state.registry.all_sessions(), key=lambda s: (loads.get(s.node_id, 0), s.node_id)
     )
+    tasks = [node for node in graph.nodes if is_task_node(node)]
+    operation_bindings = {}
+    source_bindings = {}
+    for node in tasks:
+        plan = getattr(node, "logical_array", None)
+        if plan:
+            operation_bindings[node.id] = plan
+            source_bindings.setdefault(plan["source_node_id"], []).append(plan)
     reports, issues, assignments, routing = {}, [], {}, {}
-    for node in graph.nodes:
-        if not is_task_node(node):
-            continue
+    for node in tasks:
         needed = required is None or node.id in required
         bound = state["bindings"].get(node.device)
         target = bound or node.assigned_node_id
         routing[node.id] = "binding" if bound else "legacy" if target else "automatic"
         candidates = [app.state.registry.get_session(target)] if target else sessions
+        operation = operation_bindings.get(node.id)
+        if operation and not target and (producer := assignments.get(operation["source_node_id"])):
+            candidates = sorted(candidates, key=lambda session: session.node_id != producer)
         failures = []
         selected = None
         unavailable_report = None
         for session in candidates:
             if session is None:
                 failures.append(f"compute node {target!r} is not online")
+                continue
+            try:
+                for plan in source_bindings.get(node.id, ()):
+                    verify_execution_offer(plan, session)
+                if operation is not None:
+                    verify_execution_offer(operation, session)
+            except ValueError as exc:
+                failures.append(f"{session.node_id}: {exc}")
                 continue
             if node.kind == "intrinsic":
                 if node.operation not in session.intrinsics:
