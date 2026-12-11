@@ -1,3 +1,4 @@
+import { NODE_PREVIEW_DRAWER_PADDING } from "./previewDimensions";
 import { PreviewFullscreenSurface, type usePreviewFullscreen } from "./PreviewFullscreen";
 import { packAssetUrl } from "../packageIdentity";
 // Shared preview policy and composition. Low-level viewers remain unchanged.
@@ -199,7 +200,7 @@ export function NodePreviews({ data, selection, fullscreen, fullscreenAvailable 
           className="nodrag hl-preview-drawer"
           data-preview-information={selection.outputFullscreen ? undefined : ""}
           style={{
-            padding: 8,
+            padding: NODE_PREVIEW_DRAWER_PADDING,
             borderTop: "1px solid var(--border)",
             background: "var(--inverse-surface)",
             borderRadius: "0 0 var(--radius-md) var(--radius-md)",
@@ -449,7 +450,7 @@ export function NodePreviews({ data, selection, fullscreen, fullscreenAvailable 
           className="nodrag"
           data-preview-information={selection.packFullscreen ? undefined : ""}
           style={{
-            padding: 8,
+            padding: NODE_PREVIEW_DRAWER_PADDING,
             borderTop: "1px solid var(--border)",
             background: "var(--inverse-surface)",
             borderRadius: expanded ? 0 : "0 0 var(--radius-md) var(--radius-md)",

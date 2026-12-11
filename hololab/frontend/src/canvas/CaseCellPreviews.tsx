@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { getHandle } from "../api";
 import { pLimit } from "../net";
-import type { CasePreviewNodes, CasePreviewRole, HandleInfo } from "../wire";
+import type { CasePreviewNodes, CasePreviewRole, ComputeNode, HandleInfo } from "../wire";
 import { CASE_PREVIEW_LABELS, CASE_PREVIEW_ROLES } from "./casePreviewRoles";
+import { OpenArtifactLocationButton } from "./OpenArtifactLocationButton";
 import { Preview } from "./previews";
 import { PreviewLoadingSkeleton } from "./PreviewPlaceholder";
 
@@ -118,7 +119,7 @@ function CasePreviewMedia({ output, arrayed, visible, enlarged }: {
 }
 
 export function CaseCellPreviews({
-  workflowId, caseId, versionId, snapshotId, nodes, scrollRoot, expanded, onExpand,
+  workflowId, caseId, versionId, snapshotId, nodes, scrollRoot, expanded, onExpand, header, details, computeNodesById,
 }: {
   workflowId: string;
   caseId: string;
@@ -128,6 +129,9 @@ export function CaseCellPreviews({
   scrollRoot: React.RefObject<HTMLDivElement>;
   expanded: string | null;
   onExpand: (value: string | null) => void;
+  header: ReactNode;
+  details?: ReactNode;
+  computeNodesById: Record<string, ComputeNode>;
 }) {
   const target = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(false);
@@ -144,7 +148,7 @@ export function CaseCellPreviews({
   }, [scrollRoot, snapshotId]);
 
   useEffect(() => {
-    if (!snapshotId) return;
+    if (!snapshotId || (!input && !output)) return;
     const query = new URLSearchParams({ case_id: caseId, version_id: versionId });
     if (input) query.set("input_node", input);
     if (output) query.set("output_node", output);
@@ -158,38 +162,56 @@ export function CaseCellPreviews({
     return () => controller.abort();
   }, [workflowId, caseId, versionId, snapshotId, input, output]);
 
+  const roles = CASE_PREVIEW_ROLES.filter(role => nodes[role]);
+  const previews = roles.map(role => {
+    const result = values?.[role];
+    const id = JSON.stringify([caseId, versionId, snapshotId, role]);
+    const output = result && typeof result !== "string" ? result : undefined;
+    const handle = output?.handle;
+    const arrayed = Boolean(output?.arrayed || handle?.dim_labels?.length || handle?.dim_sizes?.length);
+    const previewable = Boolean(handle && supportsPreview(handle));
+    const entry = handle?.preview?.entry;
+    const embedded = previewable && (!entry ||
+      /^\/api\/types\/(colmap4d-images|colmap-single-cam|pi4-output-beautified)\/assets\/(viewer|index)\.html(?:\?|$)/.test(entry));
+    const enlarged = expanded === id;
+    const label = CASE_PREVIEW_LABELS[role];
+    const provenance = output?.source_snapshot_id ? `继承自 ${output.source_snapshot_id}` : undefined;
+    const metadata = handle ? metadataLabel(handle, arrayed) : undefined;
+    const description = [label, output?.port, metadata, provenance].filter(Boolean).join(" · ");
+    const node = handle ? computeNodesById[handle.node_id] : undefined;
+    const path = handle?.absolute_path;
+    const directory = path && handle.storage === "file" ? path.slice(0, path.lastIndexOf("/")) || "/" : path;
+    const empty = !snapshotId ? "暂无结果" : failed ? "无法读取该格位的结果"
+      : typeof result === "string" ? result : "等待加载元数据";
+    return {
+      controls: <div className="hl-case-role-controls" key={role}>
+        <span className={handle ? "hl-case-preview-metadata" : undefined} title={description} aria-label={description}>
+          {roles.length === 1 ? label : role === "input" ? "输入" : "输出"}{provenance ? " · 继承" : ""}
+        </span>
+        {embedded && handle?.preview?.viewer !== "text" && <button type="button"
+          className="hl-icon-button hl-button--ghost" aria-expanded={enlarged}
+          aria-label={`${enlarged ? "恢复" : "放大"}${label}大小`}
+          title={enlarged ? "恢复大小" : "放大预览"} onClick={() => onExpand(enlarged ? null : id)}>
+          <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round">
+            <path d={enlarged ? "M2 5h3V2m9 3h-3V2M2 11h3v3m9-3h-3v3" : "M2 5V2h3m9 3V2h-3M2 11v3h3m9-3v3h-3"} />
+          </svg>
+        </button>}
+        {directory && node?.flops_executor_id?.trim() &&
+          <OpenArtifactLocationButton path={directory} computeNode={node} />}
+      </div>,
+      body: <section key={role} aria-label={label} className="hl-case-cell-preview">
+        {embedded && output ? <CasePreviewMedia output={output} arrayed={arrayed} visible={visible} enlarged={enlarged} /> :
+          <small className="hl-case-cell-message">{output
+            ? previewable ? "此类型的自定义 viewer 无法在矩阵中安全自动嵌入，请在对应 Run 查看。" : "没有可预览的输出"
+            : empty}</small>}
+      </section>,
+    };
+  });
+
   return <div className="hl-case-cell-previews" ref={target}>
-    {CASE_PREVIEW_ROLES.filter(role => nodes[role]).map(role => {
-      const result = values?.[role];
-      const id = JSON.stringify([caseId, versionId, snapshotId, role]);
-      const arrayed = result && typeof result !== "string" &&
-        (result.arrayed || Boolean(result.handle.dim_labels?.length || result.handle.dim_sizes?.length));
-      const handle = result && typeof result !== "string" ? result.handle : null;
-      const viewer = handle?.preview?.viewer;
-      const previewable = handle !== null && supportsPreview(handle);
-      const embedded = previewable && (!handle.preview?.entry ||
-        /^\/api\/types\/(colmap4d-images|colmap-single-cam|pi4-output-beautified)\/assets\/(viewer|index)\.html(?:\?|$)/.test(handle.preview.entry));
-      const enlarged = expanded === id;
-      const empty = !snapshotId ? "暂无结果" : failed ? "无法读取该格位的结果"
-        : typeof result === "string" ? result : "等待加载元数据";
-      return <div className="hl-case-cell-preview" key={role}>
-        <strong>{CASE_PREVIEW_LABELS[role]}</strong>
-        {result && typeof result !== "string" ? <>
-          <small title={result.source_snapshot_id ?? undefined}>
-            {result.port}{result.source_snapshot_id ? ` · 继承自 ${result.source_snapshot_id.slice(0, 8)}` : ""}
-          </small>
-          <small className="hl-case-preview-metadata">{metadataLabel(result.handle, Boolean(arrayed))}</small>
-          {!previewable && <small>没有可预览的输出</small>}
-          {previewable && !embedded && <small>此类型的自定义 viewer 无法在矩阵中安全自动嵌入，请在对应 Run 查看。</small>}
-          {embedded && <CasePreviewMedia output={result} arrayed={Boolean(arrayed)}
-            visible={visible} enlarged={enlarged} />}
-          {embedded && viewer !== "text" && <button type="button" aria-expanded={enlarged}
-            aria-label={`${enlarged ? "恢复" : "放大"}${CASE_PREVIEW_LABELS[role]}大小`}
-            onClick={() => onExpand(enlarged ? null : id)}>
-            {enlarged ? "恢复大小" : "放大预览"}
-          </button>}
-        </> : <small>{empty}</small>}
-      </div>;
-    })}
+    {(header || previews.length > 0 || details) && <div className="hl-case-cell-header">
+      {header}{previews.map(item => item.controls)}{details}
+    </div>}
+    {previews.map(item => item.body)}
   </div>;
 }

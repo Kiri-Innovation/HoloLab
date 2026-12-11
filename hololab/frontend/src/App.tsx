@@ -3357,7 +3357,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     <>
       {workflowId && !viewingSnapshot && <CaseSelector key={workflowId} cases={cases} beforeRun={async () => { await autosave.save(); }}
         onOpen={sid => void onOpenSnapshot(sid)} />}
-      {workflowId && !viewingSnapshot && cases.matrixOpen && <CasesMatrix key={workflowId} workflowId={workflowId} cases={cases} previewNodes={casePreviewNodes}
+      {workflowId && !viewingSnapshot && cases.matrixOpen && <CasesMatrix key={workflowId} workflowId={workflowId} cases={cases} previewNodes={casePreviewNodes} computeNodesById={computeNodesById}
         beforeRun={async () => { await autosave.save(); }} onOpen={sid => void onOpenSnapshot(sid)} />}
       {workflowFileError && <div role="alert">{workflowFileError}</div>}
       {autosave.error && <div role="alert">{autosave.error}</div>}

@@ -35,6 +35,7 @@ import { effectivePortArrayed, effectivePortDimLabels, firstTagColour } from "..
 import { useCanvasContext } from "./CanvasContext";
 import { deviceRoute } from "./WorkflowDevices";
 import type { NodeStaleness } from "./staleness";
+import { NODE_CARD_BORDER, NODE_PREVIEW_CARD_WIDTH } from "./previewDimensions";
 import { OpenArtifactLocationButton } from "./OpenArtifactLocationButton";
 import type { LiveViewerFrame } from "./NodeViewerFrame";
 
@@ -299,7 +300,6 @@ const PORT_ROW: React.CSSProperties = {
 };
 
 const NODE_WIDTH = 220;
-const NODE_WIDTH_EXPANDED = 340; // wider slot so previews have room to breathe
 
 // Outer frame dimensions for ``arrayed_toggle`` nodes. The frame's job is
 // to say "this node fans out over its array input" at a glance without
@@ -467,7 +467,7 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
   const previewExpanded = collapsibleNodeViewer ? nodeViewerVisible : Boolean(expanded);
   const width =
     (nodeViewerVisible || expanded)
-      ? NODE_WIDTH_EXPANDED
+      ? NODE_PREVIEW_CARD_WIDTH
       : NODE_WIDTH;
   const runInFlight =
     runState === "pending" || runState === "assigned" || runState === "running";
@@ -565,7 +565,7 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
       style={{
         width,
         background: "var(--surface-2)",
-        border: `1px solid ${selected ? "var(--accent)" : failedTint ? "var(--status-failed)" : "var(--border-strong)"}`,
+        border: `${NODE_CARD_BORDER}px solid ${selected ? "var(--accent)" : failedTint ? "var(--status-failed)" : "var(--border-strong)"}`,
         borderRadius: "var(--radius-md)",
         boxShadow: arrayedOn ? "none" : "var(--rf-node-shadow)",
         fontFamily: "var(--font-sans)",

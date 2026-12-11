@@ -265,9 +265,25 @@ try {
   expect((await previews(alphaV2.snapshot_id, "default", v2, "absent")).input).toBeNull();
   await previews(alphaV2.snapshot_id, beta, v2, "read", 404);
   await previews(alphaV2.snapshot_id, "default", v1, "read", 404);
-  await expect(defaultV2).toContainText("result");
+  await expect(defaultV2.locator(".hl-case-preview-metadata").first()).toHaveAttribute("title", /result/);
   await expect(defaultV2.getByText("alpha:2", { exact: true })).toBeVisible();
-  await expect(defaultV2.getByText(`result · 继承自 ${initial.default.snapshot_id.slice(0, 8)}`, { exact: true })).toBeVisible();
+  await expect(defaultV2.locator(`[title$="继承自 ${initial.default.snapshot_id}"]`)).toBeVisible();
+  const cellLayout = await defaultV2.evaluate(cell => {
+    const header = cell.querySelector(".hl-case-cell-header");
+    const content = [...cell.querySelectorAll(".hl-case-cell-viewer")];
+    const c = cell.getBoundingClientRect();
+    const first = content[0].getBoundingClientRect();
+    const last = content.at(-1).getBoundingClientRect();
+    return {
+      headerCount: cell.querySelectorAll(".hl-case-cell-header").length,
+      roleCount: header.querySelectorAll(".hl-case-role-controls").length,
+      leftGap: first.left - c.left,
+      rightGap: c.right - first.right,
+      bottomGap: c.bottom - last.bottom,
+      width: first.width,
+    };
+  });
+  expect(cellLayout).toEqual({headerCount: 1, roleCount: 2, leftGap: 0, rightGap: 1, bottomGap: 1, width: 322});
   await expect(betaV1.getByText("bravo:7", { exact: true })).toHaveCount(2);
   await expect(betaV1.getByText("alpha:2", { exact: true })).toHaveCount(0);
   await expect(defaultV2.getByText("alpha:2:v2", { exact: true })).toBeVisible();

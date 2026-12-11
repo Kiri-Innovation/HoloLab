@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
+import { NODE_DRAWER_VIEWER_WIDTH } from "./previewDimensions";
 import { CaseCellPreviews } from "./CaseCellPreviews";
 import { CaseDropdown } from "./CaseDropdown";
 import { ApiError, getSnapshot, patchRun } from "../api";
 import { readExactJSON } from "../exactIntegers";
 import { newId } from "../newId";
-import type { CasePreviewNodes, SnapshotDetail } from "../wire";
+import type { CasePreviewNodes, ComputeNode, SnapshotDetail } from "../wire";
 import "./cases.css";
 
 export const DEFAULT_CASE = "default";
@@ -248,9 +249,9 @@ export function CaseSelector({ cases, beforeRun, onOpen }: {
   </div>;
 }
 
-export function CasesMatrix({ cases, onOpen, beforeRun, workflowId, previewNodes }: {
+export function CasesMatrix({ cases, onOpen, beforeRun, workflowId, previewNodes, computeNodesById }: {
   cases: CasesState; onOpen: (id: string) => void; beforeRun: () => Promise<void>;
-  workflowId: string; previewNodes: CasePreviewNodes;
+  workflowId: string; previewNodes: CasePreviewNodes; computeNodesById: Record<string, ComputeNode>;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const scrollRoot = useRef<HTMLDivElement>(null);
@@ -286,7 +287,11 @@ export function CasesMatrix({ cases, onOpen, beforeRun, workflowId, previewNodes
     history.push(attempt);
     cells.set(key, history);
   }
+  const expandedVersion = expanded ? (JSON.parse(expanded) as string[])[1] : undefined;
+  const hasExpandedColumn = versions.some(item => item.version_id === expandedVersion);
+  const tableWidth = `calc(var(--hl-case-name-width) + var(--hl-case-version-width) * ${versions.length - Number(hasExpandedColumn)}${hasExpandedColumn ? " + var(--hl-case-expanded-width)" : ""})`;
   return createPortal(<dialog ref={dialog} className="hl-cases-matrix nodrag nopan nowheel"
+    style={{ "--hl-case-viewer-width": `${NODE_DRAWER_VIEWER_WIDTH}px` } as CSSProperties}
     aria-label="快照 × Cases" onCancel={event => { event.preventDefault(); close(); }}>
     <header><strong>快照 × Cases</strong>
       <label><input type="checkbox" checked={cases.allVersions} onChange={e => {
@@ -315,9 +320,11 @@ export function CasesMatrix({ cases, onOpen, beforeRun, workflowId, previewNodes
     </p>}
     {cases.error && <p role="alert">{cases.error}</p>}
     {!versions.length && <p>工作流还没有快照。运行当前画布即可创建版本。</p>}
-    <div className="hl-cases-grid-scroll" ref={scrollRoot}><table>
+    <div className="hl-cases-grid-scroll" ref={scrollRoot}><table style={{ width: tableWidth }}>
+      <colgroup><col className="hl-case-name-col" />{versions.map(v => <col key={v.version_id}
+        className={v.version_id === expandedVersion ? "hl-case-version-col-expanded" : "hl-case-version-col"} />)}</colgroup>
       <thead><tr><th scope="col">Cases</th>{versions.map(v => <th scope="col" key={v.version_id} title={v.version_id}>
-        {v.snapshot_id ? <button type="button" onClick={() => openSnapshot(v.snapshot_id!)}>{versionLabel(v)}</button> : versionLabel(v)}
+        {v.snapshot_id ? <button className="hl-case-version-link" type="button" title={versionLabel(v)} onClick={() => openSnapshot(v.snapshot_id!)}>{versionLabel(v)}</button> : versionLabel(v)}
         <button type="button" aria-label={`${v.favorite ? "取消星标" : "星标"} ${v.version_id.slice(0, 8)}`}
           aria-pressed={v.favorite} onClick={() => void cases.starVersion(v)}>{v.favorite ? "★" : "☆"}</button>
       </th>)}</tr></thead>
@@ -330,27 +337,33 @@ export function CasesMatrix({ cases, onOpen, beforeRun, workflowId, previewNodes
         {versions.map(v => {
           const [attempt, ...history] = cells.get(JSON.stringify([row.case_id, v.version_id])) ?? [];
           const sid = attempt ? attempt.snapshot_id : row.case_id === DEFAULT_CASE ? v.snapshot_id : null;
+          const status = attempt ? attemptLabel(attempt) : sid ? "历史 Run" : "";
           return <td key={v.version_id} title={attempt?.attempt_id} data-case-state={attempt?.state ?? "empty"}>
-            {attempt ? <>
-              {attempt.snapshot_id ? <button type="button" onClick={() => openSnapshot(attempt.snapshot_id!)}>
-                {attemptLabel(attempt)}
-              </button> : attemptLabel(attempt)}
-              {attempt.error && <small>{attempt.error}</small>}
-              {String(row.revision) !== attempt.case_revision && <small>使用历史 Case 值</small>}
-              {!!history.length && <details><summary>较早尝试（{history.length}）</summary>
-                {history.map(item => <div key={item.attempt_id} title={item.error ?? item.attempt_id}>
-                  {item.snapshot_id ? <button type="button" onClick={() => openSnapshot(item.snapshot_id!)}>
-                    {attemptLabel(item)} · {item.attempt_id.slice(0, 8)}
-                  </button> : `${labels[item.state] ?? item.state} · ${item.attempt_id.slice(0, 8)}`}
-                </div>)}
-              </details>}
-            </> : row.case_id === DEFAULT_CASE && v.snapshot_id ? <button type="button" onClick={() => openSnapshot(v.snapshot_id!)}>
-              历史 Run
-            </button> : <span aria-label="尚未运行">—</span>}
-            {(previewNodes.input || previewNodes.output) && <CaseCellPreviews
+            <CaseCellPreviews
               key={JSON.stringify([sid, attempt?.state, previewNodes.input, previewNodes.output])}
               workflowId={workflowId} caseId={row.case_id} versionId={v.version_id} snapshotId={sid}
-              nodes={previewNodes} scrollRoot={scrollRoot} expanded={expanded} onExpand={setExpanded} />}
+              nodes={previewNodes} scrollRoot={scrollRoot} expanded={expanded} onExpand={setExpanded}
+              computeNodesById={computeNodesById}
+              header={sid ? <button type="button" className="hl-icon-button hl-button--ghost"
+                aria-label={`查看 Run · ${status}`} title={`查看 Run · ${status}`} onClick={() => openSnapshot(sid)}>
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true">
+                  <circle cx="8" cy="8" r="5.5" /><path d="M8 4.5v4l2.5 1.5" strokeLinecap="round" />
+                </svg>
+              </button> : status ? <small>{status}</small> : null}
+              details={(attempt?.error || (attempt && String(row.revision) !== attempt.case_revision) || history.length > 0) ?
+                <details className="hl-case-cell-details">
+                  <summary className="hl-icon-button hl-button--ghost" title="查看运行详情" aria-label="查看运行详情">⋯</summary>
+                  <div className="hl-case-cell-message">
+                    {attempt?.error && <small>{attempt.error}</small>}
+                    {attempt && String(row.revision) !== attempt.case_revision && <small>使用历史 Case 值</small>}
+                    {!!history.length && <small>较早尝试（{history.length}）</small>}
+                    {history.map(item => <div key={item.attempt_id} title={item.error ?? item.attempt_id}>
+                      {item.snapshot_id ? <button type="button" onClick={() => openSnapshot(item.snapshot_id!)}>
+                        {attemptLabel(item)} · {item.attempt_id.slice(0, 8)}
+                      </button> : `${labels[item.state] ?? item.state} · ${item.attempt_id.slice(0, 8)}`}
+                    </div>)}
+                  </div>
+                </details> : (!sid && !attempt && !previewNodes.input && !previewNodes.output) ? <small>尚未运行</small> : undefined} />
           </td>;
         })}
       </tr>)}</tbody>
