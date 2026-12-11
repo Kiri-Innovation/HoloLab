@@ -12,6 +12,7 @@ from typing import Any
 from pydantic import BaseModel, Field, model_validator
 
 from hololab.package_identity import validate_identity
+from hololab.type_pack import ArrayOutputBinding
 
 # ---------------------------------------------------------------------------
 # Node ↔ Gateway: registration and health
@@ -87,6 +88,8 @@ class PackInventoryEntry(BaseModel):
     # Node-generated identity of the scan that measured this inventory entry.
     # Incremental evidence must identify the same scan.
     environment_inventory_id: str | None = None
+    # Per-port declaration derived from this node's exact installation lock.
+    array_outputs: dict[str, ArrayOutputBinding] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _check_package_identity(self):

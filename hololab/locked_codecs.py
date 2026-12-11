@@ -9,6 +9,7 @@ import inspect
 import json
 import sys
 from contextlib import contextmanager
+from dataclasses import dataclass
 from importlib.machinery import PathFinder
 from pathlib import Path
 
@@ -16,10 +17,23 @@ import yaml
 
 from hololab.pack_registry import TypeRelease, safe_relative
 from hololab.source_loader import SourceOnlyLoader
-from hololab.type_pack import TYPE_LOCK, TypeManifest, check_type_version, codec_file
+from hololab.type_pack import (
+    TYPE_LOCK,
+    ArrayOutputBinding,
+    TypeManifest,
+    check_type_version,
+    codec_file,
+)
 from hololab.typed_values import HType
 
 RECEIPT = ".hololab-install.json"
+
+
+@dataclass(frozen=True)
+class CodecBinding:
+    cls: type[HType]
+    declaration: TypeManifest
+    identity: dict[str, str]
 
 
 class LockedCodecFinder:
@@ -36,6 +50,38 @@ class LockedCodecFinder:
 
 
 def locked_type_files(manifest: Path, ports):
+    files, declarations, _ = _locked_type_files(manifest, ports)
+    return files, declarations
+
+
+def locked_array_outputs(manifest: Path, declaration):
+    """Describe the installed scalar outputs that support logical array access.
+
+    Inventory reads only manifests and checksums. Runtime checks the Python
+    implementation in the interpreter that executes the operation.
+    """
+    typed = declaration.exec.typed
+    if not typed:
+        return {}
+    outputs = {
+        port: ref
+        for port, ref in typed.type_packs.items()
+        if port in declaration.outputs and not declaration.outputs[port].arrayed
+    }
+    if not outputs:
+        return {}
+    _, _, metadata = _locked_type_files(manifest, typed.type_packs)
+    identities = {ref: identity for ref, (_, identity) in metadata.items()}
+    return {
+        port: ArrayOutputBinding(
+            type_ref=ref, type_identities=identities, access=metadata[ref][0].array_access
+        ).model_dump(mode="json")
+        for port, ref in outputs.items()
+        if metadata[ref][0].array_access is not None
+    }
+
+
+def _locked_type_files(manifest: Path, ports):
     installation = next(
         (parent for parent in manifest.parents if (parent / RECEIPT).is_file()), None
     )
@@ -44,7 +90,7 @@ def locked_type_files(manifest: Path, ports):
     lock = json.loads((installation / TYPE_LOCK).read_text())
     if lock.get("format") != 1 or lock.get("ports") != ports:
         raise ValueError(f"Type Pack lock does not match declared ports: {manifest}")
-    files, declarations, versions = {}, {}, {}
+    files, declarations, metadata, versions = {}, {}, {}, {}
     releases = lock.get("releases", {})
     checksums = lock.get("files", {})
     pending = sorted(set(ports.values()), reverse=True)
@@ -80,18 +126,37 @@ def locked_type_files(manifest: Path, ports):
             raise ValueError(f"locked Type codec SHA-256 mismatch: {ref}")
         files[module] = file
         declarations[ref] = module, name
+        metadata[ref] = (
+            declaration,
+            {
+                "code_sha256": release.code_sha256,
+                "manifest_sha256": checksums[ref]["manifest_sha256"],
+                "codec_sha256": checksums[ref]["codec_sha256"],
+            },
+        )
         pending.extend(reversed(declaration.dependencies))
     if releases.keys() != declarations.keys() or checksums.keys() != declarations.keys():
         raise ValueError(f"Type Pack lock contains undeclared releases: {manifest}")
-    return files, declarations
+    return files, declarations, metadata
 
 
 @contextmanager
 def locked_codecs(manifest: Path, ports):
+    with locked_codec_bindings(manifest, ports) as bindings:
+        yield {port: bindings[ref].cls for port, ref in ports.items()}
+
+
+@contextmanager
+def locked_codec_bindings(manifest: Path, ports, *, expected_identities=None):
     if not ports:
         yield {}
         return
-    files, declarations = locked_type_files(manifest, ports)
+    files, declarations, metadata = _locked_type_files(manifest, ports)
+    if (
+        expected_identities is not None
+        and {ref: identity for ref, (_, identity) in metadata.items()} != expected_identities
+    ):
+        raise ValueError("array operation Type Pack lock differs from the execution plan")
     for module in files:
         if module in sys.modules or PathFinder.find_spec(module, [str(manifest.parent), *sys.path]):
             raise ValueError(
@@ -108,9 +173,27 @@ def locked_codecs(manifest: Path, ports):
                 raise ValueError(f"cannot load locked Type codec {ref}: {exc}") from exc
             if not inspect.isclass(cls) or not issubclass(cls, HType):
                 raise ValueError(f"locked Type codec must be an HType class: {ref}")
-            codecs[ref] = cls
-        yield {port: codecs[ref] for port, ref in ports.items()}
+            codecs[ref] = CodecBinding(cls, *metadata[ref])
+        _validate_array_access(codecs)
+        yield codecs
     finally:
         sys.meta_path.remove(finder)
         for module in files:
             sys.modules.pop(module, None)
+
+
+def _validate_array_access(codecs):
+    from hololab.array_values import ArrayValue, SliceableArrayValue
+
+    for ref, binding in codecs.items():
+        cls = binding.cls
+        access = binding.declaration.array_access
+        if not access:
+            if issubclass(cls, ArrayValue):
+                raise ValueError(f"array codec lacks array_access declaration: {ref}")
+            continue
+        element = codecs[access.element].cls
+        if not issubclass(cls, ArrayValue) or cls.element_type() is not element:
+            raise ValueError(f"codec element class disagrees with array_access: {ref}")
+        if issubclass(cls, SliceableArrayValue) != access.sliceable:
+            raise ValueError(f"codec slice support disagrees with array_access: {ref}")

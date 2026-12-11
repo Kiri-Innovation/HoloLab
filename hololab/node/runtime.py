@@ -827,6 +827,7 @@ class NodeRuntime:
 
     def _pack_inventory(self) -> list[PackInventoryEntry]:
         """Build inventory with the last evidence for each pack."""
+        from hololab.locked_codecs import locked_array_outputs
 
         def entry(p: LoadedPack) -> PackInventoryEntry:
             content = p.inventory_content
@@ -835,6 +836,12 @@ class NodeRuntime:
                 p.environment_inventory_id
             ):
                 evidence = None
+            try:
+                array_outputs = locked_array_outputs(p.manifest_path, p.manifest)
+            except (OSError, ValueError):
+                # Development packs without an installation lock remain
+                # visible as algorithms but cannot advertise logical arrays.
+                array_outputs = {}
             return PackInventoryEntry(
                 name=p.manifest.name,
                 version=p.manifest.version,
@@ -853,6 +860,7 @@ class NodeRuntime:
                 bundled_identity=p.bundled_identity,
                 environment=evidence,
                 environment_inventory_id=p.environment_inventory_id,
+                array_outputs=array_outputs,
             )
 
         return [entry(p) for p in self._packs.values()]
