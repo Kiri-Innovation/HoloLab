@@ -31,3 +31,19 @@ matching producer installations and Type Pack locks.
 - A historical graph that connected an implicitly converted model to an
   arbitrary array consumer requires redesign around an explicit physical
   array producer. Historical snapshots and artifact references remain readable.
+
+
+## Explicit conversions
+
+Use `col4d/colmap4d-to-array@0.1.1` to materialize a model as an
+`array<colmap4d>[frame]`. Its elements preserve the source and exposure
+identity needed by `col4d/colmap4d-from-array@0.1.0`. Use
+`col4d/colmap4d-cams-to-array@0.1.0` for a physical camera array and
+`col4d/colmap4d-cams-from-array@0.1.0` when the selected leaves need to be
+reassembled into a timed camera component. Both inverse nodes depend on the
+matching explicit producer's provenance. Camera JSON written by logical index
+or sampling carries its camera data and time, but lacks that inverse provenance.
+
+These are ordinary nodes with explicit input and output ports. A raw model or
+camera component can also use a 0.2.0 builtin directly when its producer offers
+the locked logical type described above.
