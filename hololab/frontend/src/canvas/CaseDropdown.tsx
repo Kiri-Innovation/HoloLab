@@ -35,16 +35,18 @@ export function CaseDropdown({ rows, selected, onSelect, onRename, onCreate }: {
     const card = popup.current;
     if (!anchor || !toolbar || !card) return;
     const place = () => {
-      const rect = anchor.getBoundingClientRect();
-      const left = Math.max(8, Math.min(toolbar.getBoundingClientRect().left, window.innerWidth - 188));
+      const rect = toolbar.getBoundingClientRect();
+      const gap = Number.parseFloat(getComputedStyle(card).paddingTop);
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - 188));
       const width = Math.min(264, window.innerWidth - left - 8);
-      const below = window.innerHeight - rect.bottom - 12;
-      const up = below < 180 && rect.top > below;
+      const below = window.innerHeight - rect.bottom - gap - 8;
+      const above = rect.top - gap - 8;
+      const up = below < 180 && above > below;
       card.style.width = `${width}px`;
       card.style.left = `${left}px`;
-      card.style.top = up ? "auto" : `${rect.bottom + 4}px`;
-      card.style.bottom = up ? `${window.innerHeight - rect.top + 4}px` : "auto";
-      card.style.maxHeight = `${Math.min(380, up ? rect.top - 12 : below)}px`;
+      card.style.top = up ? "auto" : `${rect.bottom + gap}px`;
+      card.style.bottom = up ? `${window.innerHeight - rect.top + gap}px` : "auto";
+      card.style.maxHeight = `${Math.max(0, Math.min(380, up ? above : below))}px`;
     };
     const outside = (event: PointerEvent) => {
       const target = event.target as Node;

@@ -1,3 +1,5 @@
+import { BottomDock } from "./canvas/BottomDock";
+import { useDockPreference } from "./canvas/useDockPreference";
 import { initRunTiming, linkRunJob, reportRunTiming, reportRunningTiming, reportVisualTiming, startRunTiming } from "./runTiming";
 import { parseExactJSON } from "./exactIntegers";
 import { CasesMatrix, CaseSelector, DEFAULT_CASE, useCases } from "./canvas/Cases";
@@ -419,9 +421,8 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   const leftDock = useResizableSlot("hl-layout-left", 300, 180, 420);
   const rightDock = useResizableSlot("hl-layout-inspector-right", 380, 320, 400);
   const bottomDock = useResizableSlot("hl-layout-bottom", 400, 160, Number.POSITIVE_INFINITY);
-  const [bottomTab, setBottomTab] = useState<"pulse" | "jobs">("pulse");
   const [rightTab, setRightTab] = useState<"inspector" | "runs">("runs");
-  const [leftTab, setLeftTab] = useState<"workflow" | "packs">("packs");
+  const [leftTab, setLeftTab] = useDockPreference("hl-layout-left-tab", ["workflow", "packs"] as const, "workflow");
   const [minimapOpen, setMinimapOpen] = useState(false);
 
   // Bumped by the WS lifecycle on true reconnects (previously connected →
@@ -4084,30 +4085,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         <Splitter label="Resize compute panel" onResize={bottomDock.resize}
           onReset={bottomDock.reset} orientation="horizontal" reverse />
       </div>
-      <section className="hl-compute-dock" aria-label="Bottom dock" style={{ gridArea: "bottom" }}>
-        <div className="hl-dock-tabs hl-bottom-tabs" role="tablist" aria-label="Bottom dock"
-          onKeyDown={event => {
-            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-            event.preventDefault();
-            const next = event.key === "Home" ? "pulse" : event.key === "End" ? "jobs"
-              : bottomTab === "pulse" ? "jobs" : "pulse";
-            setBottomTab(next);
-            document.getElementById(`hl-bottom-tab-${next}`)?.focus();
-          }}>
-          {(["pulse", "jobs"] as const).map(tab => <button key={tab} type="button"
-            role="tab" id={`hl-bottom-tab-${tab}`} aria-controls={`hl-bottom-panel-${tab}`}
-            aria-selected={bottomTab === tab} tabIndex={bottomTab === tab ? 0 : -1}
-            onClick={() => setBottomTab(tab)}>{tab === "pulse" ? "Compute Nodes · Pulse" : "Jobs"}</button>)}
-        </div>
-        <div className="hl-dock-panel" role="tabpanel" id="hl-bottom-panel-pulse"
-          aria-labelledby="hl-bottom-tab-pulse" hidden={bottomTab !== "pulse"}>
-          {nodesSlot}
-        </div>
-        <div className="hl-dock-panel" role="tabpanel" id="hl-bottom-panel-jobs"
-          aria-labelledby="hl-bottom-tab-jobs" hidden={bottomTab !== "jobs"}>
-          {jobsSlot}
-        </div>
-      </section>
+      <BottomDock nodes={nodesSlot} jobs={jobsSlot} />
     </div>
   );
 }
