@@ -1,0 +1,47 @@
+apiVersion: hololab.dev/v1
+kind: Algorithm
+name: col4d/colmap4d-cams-trim
+version: 0.1.0
+arrayable: true
+description: Trim timed camera observations to an absolute nanosecond window.
+category: reconstruction/colmap4d
+source_entry: trim.py
+docs: |
+  Keep start_time_ns <= t < end_time_ns. A value of -1 for the end keeps
+  all later records. Camera IDs, image IDs, matching observations and clock
+  metadata are preserved. Equal timestamps stay together. The scalar result
+  supports logical camera length, indexing and slicing on the upgraded runtime.
+inputs:
+  input:
+    tags: [colmap4d-cams]
+    storage: dir
+outputs:
+  output:
+    tags: [colmap4d-cams]
+    storage: dir
+output_type_packs:
+  output: colmap4d-cams@0.2.0
+params:
+  start_time_ns:
+    type: int
+    default: 0
+    description: Inclusive absolute signed int64 timestamp in nanoseconds.
+  end_time_ns:
+    type: int
+    default: -1
+    description: Exclusive absolute signed int64 timestamp, with -1 for no upper bound.
+requires:
+  packages: [colmap4d>=1.0.6, numpy]
+runtime:
+  env: colmap4d
+  gpu:
+    required: false
+  resources:
+    mem_gb: 4
+    scratch_gb: 2
+exec:
+  shell: |
+    set -euo pipefail
+    python "{{ manifest_dir }}/trim.py" <<'CONFIG'
+    {{ {'inputs': inputs, 'outputs': outputs, 'params': params} | tojson }}
+    CONFIG

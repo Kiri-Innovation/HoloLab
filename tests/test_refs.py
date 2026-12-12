@@ -179,6 +179,7 @@ def test_resolve_workflow(tmp_path: Path) -> None:
         assert body["related"] == {
             "workflow": root,
             "runs": f"{root}/runs",
+            "run_pool": f"{root}/runs?include_cases=true",
             "run": f"{root}/run",
             "cases": f"{root}/cases",
         }

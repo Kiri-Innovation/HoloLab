@@ -11,8 +11,8 @@ from hololab.gateway.cases import fetch
 from hololab.gateway.execution import run_snapshot
 from hololab.gateway.preparation import digest, prepare_execution, validate_prepared_graph
 from hololab.gateway.run_timing import publish_job_link, take_case_timing
-from hololab.logging import get_logger
 from hololab.gateway.workflows import downstream_closures, is_task_node
+from hololab.logging import get_logger
 
 
 async def run_case_node(
@@ -172,14 +172,19 @@ async def run_case_node(
         if timing:
             timing_id, request_id, entered = timing
             get_logger("gateway.case_timing").info(
-                "Case node dispatch profile", timing_id=timing_id, request_id=request_id,
-                job_id=job_id, attempt_id=attempt_id, snapshot_id=snapshot.snapshot_id,
+                "Case node dispatch profile",
+                timing_id=timing_id,
+                request_id=request_id,
+                job_id=job_id,
+                attempt_id=attempt_id,
+                snapshot_id=snapshot.snapshot_id,
                 admission_to_worker_ms=round((started - entered) * 1000, 1),
                 prepare_ms=round((prepared_at - started) * 1000, 1),
                 lineage_ms=round((snapshot_at - prepared_at) * 1000, 1),
                 launch_ms=round((time.monotonic() - snapshot_at) * 1000, 1),
             )
             publish_job_link(app.state.hub, timing_id, request_id, job_id)
+
     app.state.hub.case_snapshots[snapshot.snapshot_id] = case_id
     witness_only = CaseReuse(app, snapshot, None, {})
     await run_snapshot(

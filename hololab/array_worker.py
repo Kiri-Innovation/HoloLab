@@ -38,10 +38,10 @@ def run(manifest_path: Path, request: dict) -> None:
     """
     manifest_path = manifest_path.resolve()
     manifest, _ = load_manifest(manifest_path)
-    typed = manifest.exec.typed
+    refs = manifest.type_locks
     port = request["port"]
     spec = manifest.outputs.get(port)
-    ref = typed.type_packs.get(port) if typed else None
+    ref = refs.get(port)
     if spec is None or spec.arrayed or ref != request["type_ref"] or ref is None:
         raise ValueError("array operation requires a locked scalar output port")
 
@@ -65,7 +65,7 @@ def run(manifest_path: Path, request: dict) -> None:
     if not isinstance(expected_identities, dict) or ref not in expected_identities:
         raise ValueError("array operation requires pinned Type Pack identities")
     with locked_codec_bindings(
-        manifest_path, typed.type_packs, expected_identities=expected_identities
+        manifest_path, refs, expected_identities=expected_identities, load_refs=(ref,)
     ) as bindings:
         binding = bindings[ref]
         access = binding.declaration.array_access

@@ -656,6 +656,7 @@ class ArtifactDeleteResp(BaseModel):
 
 class RunTimingLink(BaseModel):
     """Optional browser diagnostic link. Carries no submission key."""
+
     timing_id: str
     job_id: str
 

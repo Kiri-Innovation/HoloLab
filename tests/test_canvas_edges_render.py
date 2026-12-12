@@ -211,7 +211,7 @@ def test_run_node_handler_captures_snapshot_id() -> None:
 
     handler = body[:m.start()]
     save = handler.rindex("saveRecipeRef.current().then(async () => {")
-    dispatch = handler.index("await dispatchNode(wid, graph_node_id)", save)
+    dispatch = handler.index("await dispatchNode(wid, graph_node_id", save)
     then_arg = handler[dispatch:]
 
     assert "setLatestSnapshotId" in then_arg, (

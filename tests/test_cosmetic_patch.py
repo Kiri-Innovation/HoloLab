@@ -278,10 +278,21 @@ def test_concurrent_snapshot_cosmetics_preserve_other_nodes_and_continue(tmp_pat
             assert current is not None
             assert current.graph.nodes[0].params == graph.nodes[0].params
             assert current.graph.edges == graph.edges
+            # Cosmetic-only changes merge and allow Continue without 409.
+            await store.extend_snapshot(snap, snap.graph, protected=set())
+            after = await store.get_snapshot(snap.snapshot_id)
+            assert after is not None
+            assert {node.id: node.preview_open for node in after.graph.nodes} == expected
+            # Structural drift on the baseline still triggers 409 CAS rejection.
+            from dataclasses import replace
+
+            drifted_graph = snap.graph.model_copy(deep=True)
+            drifted_graph.nodes[0].params = {"message": "drifted"}
+            drifted = replace(snap, graph=drifted_graph)
             with pytest.raises(HTTPException) as stale:
-                await store.extend_snapshot(snap, snap.graph, protected=set())
+                await store.extend_snapshot(drifted, drifted.graph, protected=set())
             assert stale.value.status_code == 409
-            await store.extend_snapshot(current, current.graph, protected=set())
+            await store.extend_snapshot(after, after.graph, protected=set())
 
     asyncio.run(check())
 

@@ -257,7 +257,7 @@ async def test_sql_history_query_has_no_window_and_keeps_running(tmp_path, monke
         get_snapshot=AsyncMock(return_value=SimpleNamespace(graph=g)),
         get_snapshots_for_selection=AsyncMock(
             side_effect=lambda ids: {sid: SimpleNamespace(graph=g) for sid in ids}
-        )
+        ),
     )
     store = SimpleNamespace(
         list_by_snapshot=AsyncMock(return_value=[job("b", suffix="11")]),
@@ -265,7 +265,7 @@ async def test_sql_history_query_has_no_window_and_keeps_running(tmp_path, monke
             side_effect=lambda ids: {
                 sid: [job("a" if sid == "0" else "b", suffix=sid)] for sid in ids
             }
-        )
+        ),
     )
     app = SimpleNamespace(state=SimpleNamespace(db=DB(), workflows=workflows, jobs_store=store))
     result = await canvas_jobs(app, "w", g)
@@ -418,12 +418,12 @@ async def test_display_analysis_projects_draft_values_without_parameter_validati
 
 
 @pytest.mark.asyncio
-async def test_display_analysis_isolates_zero_candidate_edge(monkeypatch, device_resolution):
+async def test_display_analysis_isolates_unsupported_logical_slice(monkeypatch, device_resolution):
     from hololab.gateway.preparation import analyze_execution
-    from tests.test_array_view_planner import fixture
+    from tests.test_logical_array_planning import graph_fixture
 
-    g, catalog = fixture()
-    catalog[0]["outputs"]["out"] = dict(tags=["image"], arrayed=False)
+    g, catalog = graph_fixture()
+    catalog[0]["array_outputs_by_node"]["cpu"]["out"]["access"]["sliceable"] = False
     before = g.model_dump()
     monkeypatch.setattr("hololab.gateway.canvas_jobs.canvas_jobs", AsyncMock(return_value=[]))
     app = SimpleNamespace(
@@ -436,8 +436,8 @@ async def test_display_analysis_isolates_zero_candidate_edge(monkeypatch, device
     )
     result = await analyze_execution(app, "w", g, display_only=True)
     assert g.model_dump() == before
-    assert result["issues"][0]["edge_id"] == "a"
-    assert "got 0" in result["staleness"]["slice"]["title"]
+    assert result["issues"][0]["edge_id"] == "source"
+    assert "does not support slices" in result["staleness"]["slice"]["title"]
     assert "source" in result["staleness"]
     assert result["canvas_jobs"] == []
 
@@ -448,10 +448,10 @@ def test_canvas_state_returns_200_with_invalid_edge_and_other_jobs(
     from fastapi.testclient import TestClient
 
     from hololab.gateway.app import create_app
-    from tests.test_array_view_planner import fixture
+    from tests.test_logical_array_planning import graph_fixture
 
-    g, catalog = fixture()
-    catalog[0]["outputs"]["out"] = dict(tags=["image"], arrayed=False)
+    g, catalog = graph_fixture()
+    catalog[0]["array_outputs_by_node"]["cpu"]["out"]["access"]["sliceable"] = False
     app = create_app(db_path=tmp_path / "unused.sqlite")
     app.state.registry = SimpleNamespace(catalog_json=lambda: catalog, get_session=lambda _: None)
     app.state.workflows = SimpleNamespace(
@@ -469,7 +469,7 @@ def test_canvas_state_returns_200_with_invalid_edge_and_other_jobs(
     client.close()
     assert response.status_code == 200
     body = response.json()
-    assert body["issues"][0]["edge_id"] == "a"
-    assert "got 0" in body["staleness"]["slice"]["title"]
+    assert body["issues"][0]["edge_id"] == "source"
+    assert "does not support slices" in body["staleness"]["slice"]["title"]
     assert body["canvas_jobs"][0]["job_id"] == "retained"
     assert g.edges[0].source == "source"

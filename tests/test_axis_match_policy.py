@@ -147,7 +147,7 @@ exec:
             source_dir=str(tmp_path),
         )
         client.app.state.registry._sessions["node"] = SimpleNamespace(
-            node_id="node", packs=[pack], pack_dirs=[]
+            node_id="node", packs=[pack], envs={}, pack_dirs=[]
         )
         catalog = client.get("/api/pack-catalog").json()
         assert catalog[0]["inputs"]["folders"]["require_axis_label_match"] is False

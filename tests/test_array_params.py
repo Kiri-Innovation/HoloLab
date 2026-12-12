@@ -121,6 +121,7 @@ def test_runtime_rejects_array_before_process():
         job_id="test",
         params={"items": [True]},
         intrinsic=None,
+        logical_array=None,
     )
     asyncio.run(NodeRuntime._run_job(runtime, assign, asyncio.Event()))
     fail.assert_awaited_once()

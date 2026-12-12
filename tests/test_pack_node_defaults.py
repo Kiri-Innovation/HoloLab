@@ -52,6 +52,8 @@ def test_schema_and_catalog(tmp_path, values):
                 manifest_path=str(path),
                 source_dir=str(tmp_path),
                 locations=[],
+                array_outputs={},
+                origin=None,
             )
         ],
     )

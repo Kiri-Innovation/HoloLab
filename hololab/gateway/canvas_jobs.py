@@ -316,7 +316,9 @@ async def fork_parent_members(app, workflow_id, graph, baseline, frozen, cleared
         if version[0] != baseline.stored_graph_json:
             raise HTTPException(409, "Fork parent changed")
         hydrated = await app.state.jobs_store.list_by_snapshots(
-            [parent_id], connection=conn, members_only=True,
+            [parent_id],
+            connection=conn,
+            members_only=True,
         )
     jobs = hydrated[parent_id]
     sources = {parent_id: (frozen, jobs)}
@@ -331,11 +333,17 @@ async def fork_parent_members(app, workflow_id, graph, baseline, frozen, cleared
     ]
     verified = await verified_adoptions(app, workflow_id, graph, candidates, sources)
     accepted_adoptions = {}
-    selected = await to_thread.run_sync(partial(
-        select_canvas_jobs, graph, candidates, sources,
-        adoptions=verified, accepted_adoptions=accepted_adoptions,
-        invalid_by_source=None if changed is None else {parent_id: changed},
-    ))
+    selected = await to_thread.run_sync(
+        partial(
+            select_canvas_jobs,
+            graph,
+            candidates,
+            sources,
+            adoptions=verified,
+            accepted_adoptions=accepted_adoptions,
+            invalid_by_source=None if changed is None else {parent_id: changed},
+        )
+    )
     inherited = {
         slot: receipt for slot, receipt in accepted_adoptions.items() if slot not in cleared
     }
@@ -343,7 +351,8 @@ async def fork_parent_members(app, workflow_id, graph, baseline, frozen, cleared
     # Never turn a reference into a new attribution to an absent origin.
     members = [
         (job["job_id"], job["graph_node_id"])
-        for job in selected if job["graph_node_id"] not in cleared
+        for job in selected
+        if job["graph_node_id"] not in cleared
     ]
 
     async def check_version(conn):
@@ -351,14 +360,21 @@ async def fork_parent_members(app, workflow_id, graph, baseline, frozen, cleared
             raise HTTPException(409, "Fork parent changed")
         if inherited:
             latest = await verified_adoptions(
-                app, workflow_id, graph, candidates, sources, connection=conn,
+                app,
+                workflow_id,
+                graph,
+                candidates,
+                sources,
+                connection=conn,
             )
             if any(latest.get((parent_id, slot)) != receipt for slot, receipt in inherited.items()):
                 raise HTTPException(409, "Fork adoption changed")
 
     ready_slots = {
-        job["graph_node_id"] for job in selected
-        if not job.get("parent_job_id") and job["state"] == "done"
+        job["graph_node_id"]
+        for job in selected
+        if not job.get("parent_job_id")
+        and job["state"] == "done"
         and job["graph_node_id"] not in cleared
     }
     return members, inherited, ready_slots, check_version

@@ -295,15 +295,15 @@ def install(spec: str, sources: list[str], destination: Path, pack_dirs: list[Pa
         local = inspect_local(spec, [*pack_dirs, destination], expected)
         if local:
             manifest = Path(local["manifest"])
-            typed = Scope.load(manifest).manifest.exec.typed
-            if typed and typed.type_packs:
+            refs = Scope.load(manifest).manifest.type_locks
+            if refs:
                 from hololab.locked_codecs import locked_type_files
 
                 if receipt_for(manifest) is None:
                     raise RegistryError(
                         f"Type Pack algorithm is shadowed by an unlocked source: {manifest}"
                     )
-                locked_type_files(manifest, typed.type_packs)
+                locked_type_files(manifest, refs)
             return local
         source, release = find_release(spec, sources, expected)
         if release.yanked:
@@ -323,9 +323,8 @@ def install(spec: str, sources: list[str], destination: Path, pack_dirs: list[Pa
         with tempfile.TemporaryDirectory(prefix=".install-", dir=target.parent) as temporary:
             staging = Path(temporary)
             scope, record = stage_release(staging, source, release)
-            typed = scope.manifest.exec.typed
-            if typed and typed.type_packs:
-                stage_types(staging, source, typed.type_packs)
+            if refs := scope.manifest.type_locks:
+                stage_types(staging, source, refs)
             record["path"] = str(target / "content" / scope.root.relative_to(staging / "content"))
             atomic_json(
                 staging / RECEIPT,

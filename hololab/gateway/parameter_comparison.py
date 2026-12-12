@@ -66,10 +66,14 @@ def _catalog_declaration(graph, node):
     cache = _catalogs.get()
     key = package_key(node.algorithm_name, node.algorithm_version)
     if cache is None:
-        return _choose_declaration([
-            pack for pack in packs if isinstance(pack, dict)
-            and package_key(pack.get("name"), pack.get("version")) == key
-        ])
+        return _choose_declaration(
+            [
+                pack
+                for pack in packs
+                if isinstance(pack, dict)
+                and package_key(pack.get("name"), pack.get("version")) == key
+            ]
+        )
     if id(graph) not in cache:
         by_package = {}
         for pack in packs:
@@ -152,7 +156,8 @@ def _compatible_specs(current, node, frozen, old) -> dict[str, ParamSpec]:
     right_schema = _schema_for(b) if left_schema is not None else None
     result = (
         left_schema[0]
-        if left_schema is not None and right_schema is not None
+        if left_schema is not None
+        and right_schema is not None
         and strict_value_equal(left_schema[1], right_schema[1])
         else {}
     )
@@ -172,19 +177,22 @@ def _schema_for(raw):
     else:
         # Catalogs expand defaults. Keep unknown extension fields and compare
         # through the same schema parser as sparse captured manifests.
-        resolved = parsed, {
-            key: {
-                "spec": parsed[key].model_dump(mode="json"),
-                "extensions": {
-                    name: value
-                    for name, value in declaration.items()
-                    if name not in ParamSpec.model_fields
+        resolved = (
+            parsed,
+            {
+                key: {
+                    "spec": parsed[key].model_dump(mode="json"),
+                    "extensions": {
+                        name: value
+                        for name, value in declaration.items()
+                        if name not in ParamSpec.model_fields
+                    }
+                    if isinstance(declaration, dict)
+                    else {},
                 }
-                if isinstance(declaration, dict)
-                else {},
-            }
-            for key, declaration in raw.items()
-        }
+                for key, declaration in raw.items()
+            },
+        )
     if cache is not None:
         cache[id(raw)] = (raw, resolved)
     return resolved

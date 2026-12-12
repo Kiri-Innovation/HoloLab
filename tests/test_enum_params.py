@@ -73,6 +73,7 @@ def test_runtime_rejects_enum_before_environment_or_process():
         job_id="test",
         params={"mode": "legacy"},
         intrinsic=None,
+        logical_array=None,
     )
     asyncio.run(NodeRuntime._run_job(runtime, assign, asyncio.Event()))
     fail.assert_awaited_once()

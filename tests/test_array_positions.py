@@ -189,7 +189,7 @@ async def prepared(tmp_path, *, batch_size=1, right_count=3):
             registry=registry,
             jobs_store=store,
             handles=book,
-            hub=MagicMock(),
+            hub=MagicMock(case_snapshots={}),
             snapshot_jobs=SimpleNamespace(attribute=AsyncMock()),
             workflows=object(),
         )

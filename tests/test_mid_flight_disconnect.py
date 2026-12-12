@@ -79,6 +79,7 @@ class _StubHub:
 
     def __init__(self) -> None:
         self.pushed: list[Any] = []
+        self.case_snapshots: dict[str, str] = {}
 
     def broadcast(self, frame: str) -> None:  # matches FrontendHub API
         self.pushed.append(frame)

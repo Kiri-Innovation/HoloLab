@@ -432,7 +432,8 @@ def browser_timing_id(app, request):
 def case_timing_request(app, request, batch_id):
     timing_id = browser_timing_id(app, request)
     if (
-        timing_id and request.headers.get("x-hololab-run-timing") == "1"
+        timing_id
+        and request.headers.get("x-hololab-run-timing") == "1"
         and request.query_params.get("hl_timing") == timing_id
         and request.headers.get("x-hololab-case-batch") == batch_id
         and valid_uuid(batch_id)

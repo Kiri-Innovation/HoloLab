@@ -25,19 +25,22 @@ async def test_run_keeps_preview_slot_and_releases_budget_on_cancellation():
         return asyncio.create_task(budget({"type": "http", "method": method, "path": path}, None, None))
 
     tasks = []
+
+    async def exercise():
+        run = invoke("POST", prepare)
+        tasks.append(run)
+        await entered[prepare].wait()
+        tasks.extend(invoke("GET", path) for path in preview)
+        await entered[preview[0]].wait()
+        tasks.append(invoke("GET", health))
+        await entered[health].wait()
+        assert not any(entered[path].is_set() for path in preview[1:])
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        await asyncio.gather(*(entered[path].wait() for path in preview[1:]))
+
     try:
-        async with asyncio.timeout(2):
-            run = invoke("POST", prepare)
-            tasks.append(run)
-            await entered[prepare].wait()
-            tasks.extend(invoke("GET", path) for path in preview)
-            await entered[preview[0]].wait()
-            tasks.append(invoke("GET", health))
-            await entered[health].wait()
-            assert not any(entered[path].is_set() for path in preview[1:])
-            run.cancel()
-            await asyncio.gather(run, return_exceptions=True)
-            await asyncio.gather(*(entered[path].wait() for path in preview[1:]))
+        await asyncio.wait_for(exercise(), timeout=2)
     finally:
         for task in tasks:
             task.cancel()
