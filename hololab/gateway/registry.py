@@ -818,7 +818,9 @@ class NodeRegistry:
                             manifest.requires.as_dict() if manifest.requires is not None else None
                         )
                         if pk.origin == "bundled" and manifest.array_operation is not None:
-                            entry["array_operation"] = manifest.array_operation.model_dump(mode="json")
+                            entry["array_operation"] = manifest.array_operation.model_dump(
+                                mode="json"
+                            )
                         entry["arrayable"] = manifest.arrayable
                         entry["parallelism"] = manifest.parallelism
                         entry["node_viewers"] = [
@@ -1794,7 +1796,9 @@ class JobsStore:
         clauses: list[str] = []
         params: list[Any] = []
         if not include_cases:
-            clauses.append("NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.snapshot_id=jobs.snapshot_id AND s.case_id IS NOT NULL)")
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.snapshot_id=jobs.snapshot_id AND s.case_id IS NOT NULL)"
+            )
         if workflow_id:
             clauses.append("workflow_id=?")
             params.append(workflow_id)
@@ -1901,7 +1905,9 @@ class JobsStore:
             return {row[0] for row in await cur.fetchall() if row[0]}
 
     async def list_by_snapshots(
-        self, snapshot_ids: list[str], *,
+        self,
+        snapshot_ids: list[str],
+        *,
         connection: aiosqlite.Connection | None = None,
         members_only: bool = False,
     ) -> dict[str, list[dict[str, Any]]]:
@@ -1913,7 +1919,10 @@ class JobsStore:
         encoded_ids = json.dumps(list(by_snapshot))
         # Forks require actual snapshot membership. Canvas readers also
         # display legacy unfinished attempts that never acquired a bridge row.
-        unattributed = "" if members_only else """
+        unattributed = (
+            ""
+            if members_only
+            else """
                 UNION ALL
                 SELECT j.job_id, j.workflow_id, j.node_id, j.graph_node_id,
                        j.algorithm_name, j.algorithm_version,
@@ -1932,8 +1941,9 @@ class JobsStore:
                       WHERE sj2.snapshot_id = j.snapshot_id AND sj2.job_id = j.job_id
                   )
         """
+        )
         arguments = (encoded_ids,) if members_only else (encoded_ids, encoded_ids)
-        async with (self._db.read() if connection is None else nullcontext(connection)) as conn:
+        async with self._db.read() if connection is None else nullcontext(connection) as conn:
             async with conn.execute(
                 f"""
                 SELECT j.job_id, j.workflow_id, j.node_id, sj.graph_node_id,
@@ -2135,7 +2145,11 @@ class SnapshotJobsStore:
         )
 
     async def get_job_at(
-        self, snapshot_id: str, graph_node_id: str, *, conn: aiosqlite.Connection | None = None,
+        self,
+        snapshot_id: str,
+        graph_node_id: str,
+        *,
+        conn: aiosqlite.Connection | None = None,
     ) -> str | None:
         """Return the ``job_id`` attributed to ``graph_node_id`` in this
         snapshot, or ``None`` if that slot is empty.
@@ -2171,7 +2185,10 @@ class SnapshotJobsStore:
             return await self._job_at(conn, snapshot_id, graph_node_id)
 
     async def dispatch_slot_with_head(
-        self, workflow_id: str, snapshot_id: str, graph_node_id: str,
+        self,
+        workflow_id: str,
+        snapshot_id: str,
+        graph_node_id: str,
     ) -> tuple[str | None, JobState | None, bool, str | None, bool]:
         """Read the head and the attributed producer from the same DB view."""
         from hololab.gateway.artifact_lifecycle import resolve_job_origin
@@ -2212,7 +2229,9 @@ class SnapshotJobsStore:
 
     @staticmethod
     async def _job_at(
-        conn: aiosqlite.Connection, snapshot_id: str, graph_node_id: str,
+        conn: aiosqlite.Connection,
+        snapshot_id: str,
+        graph_node_id: str,
     ) -> str | None:
         async with conn.execute(
             _ATTRIBUTED_JOB,

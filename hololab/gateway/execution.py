@@ -1484,7 +1484,9 @@ async def _dispatch_job(
         graph_node_id=gnode.id,
     )
     assigned = await store.create_assigned(
-        job, node_id=session.node_id, code_identity=gnode.code_identity,
+        job,
+        node_id=session.node_id,
+        code_identity=gnode.code_identity,
         attribute=snapshot_jobs is not None,
     )
     _push_update(hub, job)
@@ -1711,7 +1713,9 @@ async def _dispatch_graph_node(
         raise DispatchError("Case snapshots only support full-graph execution")
     if base_snapshot_id and (baseline is None or baseline.workflow_id != workflow_id):
         raise DispatchError("base snapshot does not belong to this workflow")
-    frozen_base = await historical_execution(app, baseline, for_selection=True) if baseline else None
+    frozen_base = (
+        await historical_execution(app, baseline, for_selection=True) if baseline else None
+    )
     lineage_spans["baseline_load"] = time.monotonic() - lineage_started
     decision_started = time.monotonic()
     decision_step_started = decision_started
@@ -1769,8 +1773,12 @@ async def _dispatch_graph_node(
     # change that decision or the fork's inherited-result selection.
     protected = (
         await jobs_store.protected_graph_nodes(base_snapshot_id)
-        if baseline and retryable and head == base_snapshot_id and not frozen_case_version
-        and not (frozen_base.execution or {}).get("result_adoption") else set()
+        if baseline
+        and retryable
+        and head == base_snapshot_id
+        and not frozen_case_version
+        and not (frozen_base.execution or {}).get("result_adoption")
+        else set()
     )
     finish_decision_step("protected_membership")
     if frozen_base:
@@ -1902,11 +1910,13 @@ async def _dispatch_graph_node(
         finish_decision_step("upstream_topology")
         selected = (
             await canvas_jobs(app, workflow_id, prepared, required_slots=upstream)
-            if upstream else []
+            if upstream
+            else []
         )
         finish_decision_step("upstream_history")
         upstream_jobs = [
-            job for job in selected
+            job
+            for job in selected
             if job["graph_node_id"] in upstream and not job.get("parent_job_id")
         ]
         if upstream_jobs:
@@ -1915,7 +1925,10 @@ async def _dispatch_graph_node(
             async with app.state.db.read() as conn:
                 for job in upstream_jobs:
                     nid = job["graph_node_id"]
-                    if await snapshot_jobs.get_job_at(base_snapshot_id, nid, conn=conn) != job["job_id"]:
+                    if (
+                        await snapshot_jobs.get_job_at(base_snapshot_id, nid, conn=conn)
+                        != job["job_id"]
+                    ):
                         can_continue = False
                         fork_reason = {
                             "kind": "upstream_selected_from_other_run",
@@ -1992,7 +2005,12 @@ async def _dispatch_graph_node(
             from hololab.gateway.canvas_jobs import fork_parent_members
 
             members, inherited, ready_slots, check_parent = await fork_parent_members(
-                app, workflow_id, graph, baseline, frozen_base, cleared,
+                app,
+                workflow_id,
+                graph,
+                baseline,
+                frozen_base,
+                cleared,
                 changed if comparison is graph else None,
             )
             lineage_spans["fork_result_selection"] = time.monotonic() - selection_started
@@ -2005,14 +2023,17 @@ async def _dispatch_graph_node(
                     raise DispatchError(
                         f"上游节点 {edge.source!r} 没有可用于本次运行的产物。"
                         "指定父快照中没有可用结果。"
-                        "请选择包含该上游结果的快照，或先运行上游节点。"
+                        "请选择包含该上游结果的快照，或先运行上游节点。"  # noqa: RUF001
                     )
         else:
             from hololab.gateway.canvas_jobs import materialization_members
 
             accepted_adoptions = {}
             selected = await canvas_jobs(
-                app, workflow_id, graph, accepted_adoptions=accepted_adoptions,
+                app,
+                workflow_id,
+                graph,
+                accepted_adoptions=accepted_adoptions,
                 required_slots={node.id for node in graph.nodes} - cleared,
             )
             lineage_spans["fork_result_selection"] = time.monotonic() - selection_started

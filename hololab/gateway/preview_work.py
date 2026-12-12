@@ -19,12 +19,18 @@ class PreviewWorkBudget:
 
         segments = scope["path"].split("/")
         method = scope["method"]
-        foreground = method == "POST" and segments[1:3] == ["api", "workflows"] and (
-            (len(segments) == 5 and segments[4] == "prepare")
-            or (len(segments) == 6 and segments[4] == "dispatch")
+        foreground = (
+            method == "POST"
+            and segments[1:3] == ["api", "workflows"]
+            and (
+                (len(segments) == 5 and segments[4] == "prepare")
+                or (len(segments) == 6 and segments[4] == "dispatch")
+            )
         )
-        preview = method == "GET" and segments[1:3] == ["api", "handles"] and (
-            len(segments) == 4 or (len(segments) == 5 and segments[4] == "summary")
+        preview = (
+            method == "GET"
+            and segments[1:3] == ["api", "handles"]
+            and (len(segments) == 4 or (len(segments) == 5 and segments[4] == "summary"))
         )
 
         if not (foreground or preview):

@@ -49,14 +49,20 @@ def install_submission_guard(app):
             return await serialize(request, call_next, parts, metrics)
         finally:
             current.reset(token)
-            request_id = request.headers.get("X-HoloLab-Case-Batch" if kind == "case_node" else "X-Request-ID")
+            request_id = request.headers.get(
+                "X-HoloLab-Case-Batch" if kind == "case_node" else "X-Request-ID"
+            )
             log.info(
                 "run HTTP wait profile",
-                kind=kind, timing_id=timing_id,
+                kind=kind,
+                timing_id=timing_id,
                 request_id=request_id if valid_uuid(request_id) else None,
                 total_ms=round((time.monotonic() - started) * 1000, 1),
-                **{key: round(value, 1) for key, value in metrics.items()
-                   if isinstance(value, (int, float))},
+                **{
+                    key: round(value, 1)
+                    for key, value in metrics.items()
+                    if isinstance(value, (int, float))
+                },
             )
 
     async def serialize(request, call_next, parts, metrics=None):

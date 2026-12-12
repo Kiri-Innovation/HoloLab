@@ -1,4 +1,5 @@
 """Preserve node Pong deadlines while Uvicorn itself pauses socket reads."""
+
 from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIOProtocol
 
 
@@ -19,8 +20,7 @@ class NodeReadPauseWebSocket(WebSocketsSansIOProtocol):
             and not self.transport.is_closing()
             and self.ping_timeout is not None
             and self.ping_sent_at is not None
-            and self.loop.time() - self.ping_sent_at
-                < self.ping_timeout + self._read_pause_grace_s
+            and self.loop.time() - self.ping_sent_at < self.ping_timeout + self._read_pause_grace_s
         ):
             if self.read_paused:
                 self._paused_pong_deadline = True

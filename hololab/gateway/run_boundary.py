@@ -43,7 +43,9 @@ class RunBoundary:
         if timing_id is None:
             await self.app(scope, receive, send)
             return
-        request_id = request.headers.get("x-hololab-case-batch" if kind == "case_node" else "x-request-id")
+        request_id = request.headers.get(
+            "x-hololab-case-batch" if kind == "case_node" else "x-request-id"
+        )
 
         async def timed_send(message):
             if message["type"] != "http.response.start":

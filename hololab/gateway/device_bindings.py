@@ -125,12 +125,15 @@ async def resolve_devices(
         loads = {}
         if prefer_idle:
             async with app.state.db.read() as conn:
-                loads = dict(await conn.execute_fetchall(
-                    "SELECT node_id,COUNT(*) FROM jobs "
-                    "WHERE state IN ('pending','assigned','running','orphaned') GROUP BY node_id"
-                ))
+                loads = dict(
+                    await conn.execute_fetchall(
+                        "SELECT node_id,COUNT(*) FROM jobs "
+                        "WHERE state IN ('pending','assigned','running','orphaned') GROUP BY node_id"
+                    )
+                )
         sessions = sorted(
-            app.state.registry.all_sessions(), key=lambda session: (loads.get(session.node_id, 0), session.node_id)
+            app.state.registry.all_sessions(),
+            key=lambda session: (loads.get(session.node_id, 0), session.node_id),
         )
 
     offerings = {}
@@ -171,7 +174,9 @@ async def resolve_devices(
                         by_key.setdefault(package_key(pack.name, pack.version), []).append(pack)
                     cached = session.packs, by_key
                     offerings[id(session)] = cached
-                matching = cached[1].get(package_key(node.algorithm_name, node.algorithm_version), ())
+                matching = cached[1].get(
+                    package_key(node.algorithm_name, node.algorithm_version), ()
+                )
                 try:
                     offered_identity(matching, node.algorithm_name, node.algorithm_version)
                 except ValueError as exc:

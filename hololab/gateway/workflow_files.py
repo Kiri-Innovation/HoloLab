@@ -252,7 +252,11 @@ class WorkflowFiles:
                             and old is not None
                             and wid not in self.missing_ids
                         )
-                        if unchanged and registered.get(wid) == (str(path), path.stat().st_mtime, True):
+                        if unchanged and registered.get(wid) == (
+                            str(path),
+                            path.stat().st_mtime,
+                            True,
+                        ):
                             loaded += 1
                             continue
                         await self.register(document, path)
@@ -267,7 +271,8 @@ class WorkflowFiles:
                         # not echo our own atomic write: it already updated
                         # this cache before scheduling the write.
                         if old is not None and (
-                            await asyncio.to_thread(serialize, old) != disk or wid in self.missing_ids
+                            await asyncio.to_thread(serialize, old) != disk
+                            or wid in self.missing_ids
                         ):
                             self.revisions[wid] = self.revisions.get(wid, 0) + 1
                             if self.on_changed:
@@ -593,7 +598,12 @@ class WorkflowFiles:
                             raise ValueError("invalid graph field")
                         graph[op["field"]] = op["value"]
                     elif kind == "graph.map.set":
-                        if op["field"] not in ("variables", "variable_values", "pinned_params", "case_preview_nodes"):
+                        if op["field"] not in (
+                            "variables",
+                            "variable_values",
+                            "pinned_params",
+                            "case_preview_nodes",
+                        ):
                             raise ValueError("invalid graph mapping")
                         mapping = graph.setdefault(op["field"], {})
                         if op.get("remove"):

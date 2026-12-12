@@ -913,19 +913,32 @@ class WorkflowStore:
                     (parent_snapshot_id, workflow_id, case_attempt[1]),
                 ) as cursor:
                     if not await cursor.fetchone():
-                        raise HTTPException(409, "Case run parent was removed or does not belong to this Case")
+                        raise HTTPException(
+                            409, "Case run parent was removed or does not belong to this Case"
+                        )
             await conn.execute(
                 "INSERT INTO snapshots (snapshot_id, workflow_id, graph_json, "
                 "created_ts, parent_snapshot_id, case_id) VALUES (?, ?, ?, ?, ?, ?)",
-                (snapshot_id, workflow_id, graph_json, now, parent_snapshot_id,
-                 case_attempt[1] if case_attempt else None),
+                (
+                    snapshot_id,
+                    workflow_id,
+                    graph_json,
+                    now,
+                    parent_snapshot_id,
+                    case_attempt[1] if case_attempt else None,
+                ),
             )
             if case_attempt:
                 await conn.execute(
                     "UPDATE case_attempts SET snapshot_id=? WHERE attempt_id=?",
                     (snapshot_id, case_attempt[0]),
                 )
-            if case_attempt is None and catalog is None and parent_snapshot_id and not input_bindings:
+            if (
+                case_attempt is None
+                and catalog is None
+                and parent_snapshot_id
+                and not input_bindings
+            ):
                 await conn.execute(
                     "INSERT INTO snapshot_input_values SELECT ?, graph_node_id, input_port, digest FROM snapshot_input_values WHERE snapshot_id=?",
                     (snapshot_id, parent_snapshot_id),
@@ -943,10 +956,14 @@ class WorkflowStore:
                 if is_constant(node):
                     digest, value = constant_value(node.operation, node.params)
                     values.append((digest, json.dumps(value)))
-                    constant_rows.append((snapshot_id, node.id, OPERATIONS[node.operation][2], digest))
+                    constant_rows.append(
+                        (snapshot_id, node.id, OPERATIONS[node.operation][2], digest)
+                    )
 
             if values:
-                await conn.executemany("INSERT OR IGNORE INTO constant_values VALUES (?, ?)", values)
+                await conn.executemany(
+                    "INSERT OR IGNORE INTO constant_values VALUES (?, ?)", values
+                )
             if input_rows:
                 await conn.executemany(
                     "INSERT INTO snapshot_input_values VALUES (?, ?, ?, ?)", input_rows
@@ -968,7 +985,9 @@ class WorkflowStore:
                 from hololab.gateway.registry import SnapshotJobsStore
 
                 started = time.monotonic()
-                await SnapshotJobsStore.attribute_in_transaction(conn, snapshot_id, inherited_members)
+                await SnapshotJobsStore.attribute_in_transaction(
+                    conn, snapshot_id, inherited_members
+                )
                 if inherited_write_span is not None:
                     inherited_write_span["fork_members_in_transaction"] = time.monotonic() - started
             if case_inheritance:
@@ -1048,7 +1067,8 @@ class WorkflowStore:
                 raise HTTPException(409, "Run head or draft changed before Continue commit")
             async with conn.execute(
                 "SELECT graph_json FROM snapshots WHERE snapshot_id=? AND NOT EXISTS "
-                "(SELECT 1 FROM case_versions WHERE version_id=?)", (sid, sid)
+                "(SELECT 1 FROM case_versions WHERE version_id=?)",
+                (sid, sid),
             ) as cur:
                 row = await cur.fetchone()
             # Cosmetic patches preserve raw fields and can change JSON
@@ -1175,7 +1195,8 @@ class WorkflowStore:
         row = rows[0]
         graph = (
             await asyncio.to_thread(WorkflowGraph.model_validate_json, row[2])
-            if len(row[2]) >= 64 * 1024 else WorkflowGraph.model_validate_json(row[2])
+            if len(row[2]) >= 64 * 1024
+            else WorkflowGraph.model_validate_json(row[2])
         )
         return SnapshotRow(
             snapshot_id=row[0],
@@ -1233,6 +1254,7 @@ class WorkflowStore:
             ) as cur,
         ):
             rows = await cur.fetchall()
+
         def decode():
             return {
                 row[0]: SnapshotRow(
@@ -2594,10 +2616,7 @@ def _output_handle_facts(
 
 
 def _output_handle_facts_by_slot(specs_by_slot, cache) -> dict[str, dict[str, Any]]:
-    return {
-        slot: _output_handle_facts(specs, cache)
-        for slot, specs in specs_by_slot.items()
-    }
+    return {slot: _output_handle_facts(specs, cache) for slot, specs in specs_by_slot.items()}
 
 
 async def _preview_facts(specs_by_slot, cache) -> dict[str, dict[str, Any]]:
@@ -2637,7 +2656,9 @@ async def _snapshot_preview_facts(specs_by_slot, cache) -> dict[str, dict[str, A
                 batch = list(islice(work, 4))
                 if not batch:
                     return
-                facts.update(await to_thread.run_sync(compute, batch, limiter=cache.preview_workers))
+                facts.update(
+                    await to_thread.run_sync(compute, batch, limiter=cache.preview_workers)
+                )
         except Exception:
             failed.set()
             raise
@@ -2653,7 +2674,9 @@ async def _snapshot_preview_facts(specs_by_slot, cache) -> dict[str, dict[str, A
     # Assemble in the original port order, including aliases and empty slots.
     return {
         slot: {
-            port: _output_handle_entry(handle, labels, facts[(handle.handle_id, tuple(labels or ()))])
+            port: _output_handle_entry(
+                handle, labels, facts[(handle.handle_id, tuple(labels or ()))]
+            )
             for port, handle, labels in specs
         }
         for slot, specs in specs_by_slot.items()

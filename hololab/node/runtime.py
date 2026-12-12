@@ -1416,7 +1416,10 @@ class NodeRuntime:
             )
             if config_snapshot is None and self._config is not config:
                 return await self._environment_report(
-                    manifest, fresh=fresh, check_batch_id=check_batch_id, validate_cached=validate_cached
+                    manifest,
+                    fresh=fresh,
+                    check_batch_id=check_batch_id,
+                    validate_cached=validate_cached,
                 )
             if isinstance(persisted, dict):
                 if self._config is config:
@@ -1454,7 +1457,11 @@ class NodeRuntime:
             json.loads(json.dumps(report)),
         )
         await asyncio.to_thread(
-            self._persistent_cache.put, "environment_report", durable_key, durable_fingerprint, report
+            self._persistent_cache.put,
+            "environment_report",
+            durable_key,
+            durable_fingerprint,
+            report,
         )
         return report
 
@@ -1515,7 +1522,8 @@ class NodeRuntime:
         sent = time.monotonic()
         if sent - started >= 0.5:
             log.info(
-                "capability request profile", req_id=request.req_id,
+                "capability request profile",
+                req_id=request.req_id,
                 manifest_s=round(manifest_ready - started, 4) if manifest_ready else None,
                 report_s=round(report_ready - manifest_ready, 4) if report_ready else None,
                 send_and_publish_s=round(sent - report_ready, 4) if report_ready else None,
@@ -1558,7 +1566,9 @@ class NodeRuntime:
                 {"pack_root": str(package_root), "manifest_sha256": checked_manifest_hash},
                 sort_keys=True,
             )
-            prior = await asyncio.to_thread(self._persistent_cache.get_any, "code_identity", identity_key)
+            prior = await asyncio.to_thread(
+                self._persistent_cache.get_any, "code_identity", identity_key
+            )
             record = None
             if isinstance(prior, dict) and not request.refresh_cold:
                 try:
@@ -1612,7 +1622,7 @@ class NodeRuntime:
                 witness = await asyncio.to_thread(
                     verification_fingerprint, pack.manifest_path, record
                 )
-                package_root = await asyncio.to_thread(lambda: pack.package_root)
+                package_root = await asyncio.to_thread(lambda p=pack: p.package_root)
                 key = json.dumps(
                     {
                         "pack_root": str(package_root),
@@ -1620,7 +1630,9 @@ class NodeRuntime:
                     },
                     sort_keys=True,
                 )
-                await asyncio.to_thread(self._persistent_cache.put, "code_identity", key, witness, record)
+                await asyncio.to_thread(
+                    self._persistent_cache.put, "code_identity", key, witness, record
+                )
             except Exception:
                 log.debug("persistent cache revalidation skipped", pack=str(pack.manifest_path))
 
@@ -3129,9 +3141,14 @@ class NodeRuntime:
             output_handles.update(per_elem_handles)
         terminal_send_started_ts = time.time()
         await self._send("job_done", JobDone(job_id=assign.job_id, output_handles=output_handles))
-        log.info("job terminal sent", job_id=assign.job_id,
-                 subprocess_drained_ts=subprocess_drained_ts, validation_finished_ts=validation_finished_ts,
-                 terminal_send_started_ts=terminal_send_started_ts, terminal_sent_ts=time.time())
+        log.info(
+            "job terminal sent",
+            job_id=assign.job_id,
+            subprocess_drained_ts=subprocess_drained_ts,
+            validation_finished_ts=validation_finished_ts,
+            terminal_send_started_ts=terminal_send_started_ts,
+            terminal_sent_ts=time.time(),
+        )
 
         # Successful job → immediately reclaim scratch. Bytes there served
         # their purpose (outputs are registered, marker is written) and

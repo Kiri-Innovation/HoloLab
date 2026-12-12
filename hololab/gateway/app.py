@@ -276,7 +276,9 @@ def create_app(
 
     app = FastAPI(title="HoloLab Gateway", version="0.0.1")
     app.state.run_maintenance_token = os.environ.pop("HOLOLAB_RUN_MAINTENANCE_TOKEN", None)
-    install_run_timing(app, db_path or gateway_sqlite_path(), os.getenv("HOLOLAB_RUN_TIMING") == "1")
+    install_run_timing(
+        app, db_path or gateway_sqlite_path(), os.getenv("HOLOLAB_RUN_TIMING") == "1"
+    )
 
     @app.exception_handler(sqlite3.IntegrityError)
     async def namespace_conflict(request, exc):
@@ -342,6 +344,7 @@ def create_app(
         if enabled():
             app.state.latency_task = asyncio.create_task(monitor_loop(), name="latency-monitor")
         elif os.environ.get("HOLOLAB_LOOP_SAMPLES") == "1":
+
             async def sample_loop():
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(monitor_loop(), timeout=900)
@@ -2256,6 +2259,8 @@ def _mount_routes(app: FastAPI) -> None:
         # walking their artifact trees on the first-paint request.
         pending = getattr(app.state, "handle_facts_pending", set())
         app.state.handle_facts_pending = pending
+        tasks: set[asyncio.Task[None]] = getattr(app.state, "handle_facts_tasks", set())
+        app.state.handle_facts_tasks = tasks
         book: HandleBook = app.state.handles
         registry: NodeRegistry = app.state.registry
         jobs_store: JobsStore = app.state.jobs_store
@@ -2287,7 +2292,9 @@ def _mount_routes(app: FastAPI) -> None:
             if fact["status"] != "pending" or handle_id in pending:
                 continue
             pending.add(handle_id)
-            asyncio.create_task(backfill(handle_id))
+            task = asyncio.create_task(backfill(handle_id))
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
         return {"facts": facts}
 
     @app.post("/api/workflows/{workflow_id}/prepare", tags=["workflows"])
@@ -2367,7 +2374,9 @@ def _mount_routes(app: FastAPI) -> None:
         if timing_id:
             log.info(
                 "preparation HTTP profile",
-                timing_id=timing_id, workflow_id=workflow_id, compact=compact,
+                timing_id=timing_id,
+                workflow_id=workflow_id,
+                compact=compact,
                 draft_s=round(draft_ready - started, 4),
                 prepare_execution_s=round(prepared_at - draft_ready, 4),
                 serialize_s=round(queued_at - prepared_at, 4),
@@ -3199,7 +3208,9 @@ def _mount_routes(app: FastAPI) -> None:
         summary="Every historical run of one workflow, newest first, with state rollup.",
     )
     async def list_workflow_runs(
-        workflow_id: str, include_cases: bool = False, case_id: str | None = None,
+        workflow_id: str,
+        include_cases: bool = False,
+        case_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Every historical run of one workflow, newest first.
 
@@ -3282,7 +3293,11 @@ def _mount_routes(app: FastAPI) -> None:
                 error,
                 state,
                 count,
-                run_case_id, parent_id, version_id, target_id, attempt_state,
+                run_case_id,
+                parent_id,
+                version_id,
+                target_id,
+                attempt_state,
             ) = row
             summary = summaries.setdefault(
                 snapshot_id,
@@ -3346,9 +3361,16 @@ def _mount_routes(app: FastAPI) -> None:
                     ),
                     "favorite": summary["favorite"],
                     "note": summary["note"],
-                    **{key: summary[key] for key in (
-                        "case_id", "parent_snapshot_id", "version_id", "target_node_id", "attempt_state",
-                    )},
+                    **{
+                        key: summary[key]
+                        for key in (
+                            "case_id",
+                            "parent_snapshot_id",
+                            "version_id",
+                            "target_node_id",
+                            "attempt_state",
+                        )
+                    },
                 }
             )
         log.info(
@@ -3525,9 +3547,7 @@ def _mount_routes(app: FastAPI) -> None:
             for node in snap.graph.nodes
             if node.kind == "algorithm" and node.algorithm_name and node.algorithm_version
         }
-        packs_by_key = packs_by_key_from_catalog(
-            await registry.catalog_projection(keys=graph_keys)
-        )
+        packs_by_key = packs_by_key_from_catalog(await registry.catalog_projection(keys=graph_keys))
         from hololab.gateway.workflows import latest_runs_for_snapshot
 
         latest_runs = await latest_runs_for_snapshot(
@@ -3558,7 +3578,18 @@ def _mount_routes(app: FastAPI) -> None:
             ):
                 if row := await cur.fetchone():
                     case_evidence = dict(
-                        zip(("attempt_id", "version_id", "batch_id", "revision", "mode", "target_node_id"), row, strict=True)
+                        zip(
+                            (
+                                "attempt_id",
+                                "version_id",
+                                "batch_id",
+                                "revision",
+                                "mode",
+                                "target_node_id",
+                            ),
+                            row,
+                            strict=True,
+                        )
                     )
             if case_evidence is not None:
                 if case_evidence["target_node_id"] is not None:
@@ -3573,8 +3604,13 @@ def _mount_routes(app: FastAPI) -> None:
                     ) as cur,
                 ):
                     fields = (
-                        "graph_node_id", "job_id", "source_snapshot_id", "source_version_id",
-                        "origin_snapshot_id", "origin_version_id", "witness_sha256",
+                        "graph_node_id",
+                        "job_id",
+                        "source_snapshot_id",
+                        "source_version_id",
+                        "origin_snapshot_id",
+                        "origin_version_id",
+                        "witness_sha256",
                     )
                     case_evidence["inherited_nodes"] = [
                         dict(zip(fields, item, strict=True)) for item in await cur.fetchall()
@@ -4850,7 +4886,9 @@ async def _resolve_handle_tags(
     pack = port_view(node, packs_by_key)
     if pack is None:
         return list(handle.tags)
-    resolved = effective_output_tags(node, pack, handle.output_port_name, graph, node_by_id, packs_by_key)
+    resolved = effective_output_tags(
+        node, pack, handle.output_port_name, graph, node_by_id, packs_by_key
+    )
     return resolved or list(handle.tags)
 
 
@@ -5413,8 +5451,12 @@ async def _dispatch_node_frame(
         new = JobStateMachine.transition(job, JobState.DONE)
         kind_ev, ev_payload = event_from_transition(job, new)
         await store.update(new, kind_ev, ev_payload)
-        log.info("job terminal committed", job_id=new.job_id,
-                 frame_received_ts=terminal_received_ts, committed_ts=time.time())
+        log.info(
+            "job terminal committed",
+            job_id=new.job_id,
+            frame_received_ts=terminal_received_ts,
+            committed_ts=time.time(),
+        )
         # V8 attribution: record this done job in the snapshot_jobs
         # bridge so Continue/Fork dispatch and list_by_snapshot see it.
         # ``run_snapshot`` writes the same row (belt-and-braces —
