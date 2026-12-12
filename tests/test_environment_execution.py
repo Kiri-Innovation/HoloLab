@@ -481,7 +481,7 @@ def test_run_preparation_keeps_path_failures_separate_from_environment(tmp_path,
     ("params", "binding", "reason"),
     [
         ({"capture_dir": ""}, None, "capture_dir"),
-        ({"capture_dir": "/capture", "stride": "2"}, None, "finite int"),
+        ({"capture_dir": "/capture", "stride": "2"}, None, "signed int64 integer"),
         ({"capture_dir": "/capture", "stride": 0}, None, "must be >= 1"),
         ({"capture_dir": "/capture"}, "deleted_dir", "deleted_dir"),
     ],

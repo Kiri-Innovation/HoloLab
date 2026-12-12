@@ -411,16 +411,39 @@ def test_migration_cache_only_and_existing_binding_conflict(tmp_path):
 
 
 def test_migration_pre_stage_one_schema_dry_run_does_not_upgrade(tmp_path):
+    from hololab.persistence.migrations import MIGRATIONS
+
     database, root, path = seed_migration(tmp_path, True)
     with sqlite3.connect(database) as conn:
-        conn.execute("DROP TABLE workflow_device_bindings")
-        conn.execute("DROP TABLE workflow_device_binding_revisions")
-        conn.execute("UPDATE schema_version SET version=32")
+        workflows_rows = conn.execute("SELECT * FROM workflows").fetchall()
+        workflows_cols = [d[0] for d in conn.execute("SELECT * FROM workflows").description]
+        bindings_rows = conn.execute("SELECT * FROM workflow_bindings").fetchall()
+        bindings_cols = [d[0] for d in conn.execute("SELECT * FROM workflow_bindings").description]
+    database.unlink()
+    with sqlite3.connect(database) as conn:
+        for version, sql in MIGRATIONS:
+            if version >= 34:
+                break
+            conn.executescript(sql)
+            conn.execute("DELETE FROM schema_version")
+            conn.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
+        for row in workflows_rows:
+            placeholders = ",".join("?" for _ in workflows_cols)
+            conn.execute(
+                f"INSERT INTO workflows ({','.join(workflows_cols)}) VALUES ({placeholders})", row
+            )
+        for row in bindings_rows:
+            placeholders = ",".join("?" for _ in bindings_cols)
+            conn.execute(
+                f"INSERT INTO workflow_bindings ({','.join(bindings_cols)}) VALUES ({placeholders})",
+                row,
+            )
+        conn.commit()
     before = database.read_bytes(), path.read_bytes()
     assert migrate(database, root)["changed"] == 1
     assert (database.read_bytes(), path.read_bytes()) == before
     migrate(database, root, dry_run=False)
     with sqlite3.connect(database) as conn:
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 33
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == MIGRATIONS[-1][0]
         assert conn.execute("SELECT COUNT(*) FROM workflow_device_bindings").fetchone()[0] == 2
     assert migrate(database, root)["changed"] == 0

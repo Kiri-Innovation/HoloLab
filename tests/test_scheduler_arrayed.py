@@ -359,7 +359,7 @@ def _install_fake_catalog(client_app: Any, *, arrayable: bool = True) -> None:
         },
         "params": {},
     }
-    client_app.state.registry.catalog_json = lambda: [entry]
+    client_app.state.registry.catalog_json = lambda *_args, **_kwargs: [entry]
 
 
 async def _drive_shards(

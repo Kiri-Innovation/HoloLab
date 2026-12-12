@@ -141,7 +141,7 @@ def test_bad_calls(tmp_path):
     ctx = RunContext(tmp_path)
     for params, error in [
         ({"missing": 0}, "unknown parameters"),
-        ({"index": True}, "finite"),
+        ({"index": True}, "signed int64 integer"),
         ({}, "return keys"),
     ]:
         with pytest.raises(ValueError, match=error):
