@@ -180,9 +180,11 @@ def test_handle_facts_backfill_is_deduplicated_and_bounded(tmp_path, monkeypatch
         completed[handle.handle_id] += 1
 
     async def wait_until(predicate):
-        async with asyncio.timeout(2):
+        async def _poll():
             while not predicate():
                 await asyncio.sleep(0.005)
+
+        await asyncio.wait_for(_poll(), timeout=2)
 
     monkeypatch.setattr(gateway, "_resolve_handle_display_meta", project)
     monkeypatch.setattr(handle_facts, "persist", persist)
