@@ -88,6 +88,7 @@ exclude = [
     "hololab/builtin_packs/frame-extraction@0.2.1/extract_frames.py",
     "hololab/builtin_packs/frame-extraction@0.2.2/extract_frames.py",
     "hololab/builtin_packs/interval-pick@0.1.0/interval_pick.py",
+    "hololab/builtin_packs/interval-pick@0.1.1/interval_pick.py",
     "community_packs/images-add-timestamp@0.2.1/run.py",
 ]
 

@@ -1,8 +1,8 @@
 apiVersion: hololab.dev/v1
 kind: Algorithm
 name: col4d/colmap4d-to-array
-version: 0.1.1
-description: Materialize exposure groups of single-source colmap4d.
+version: 0.2.0
+description: Materialize exposure groups of single-source colmap4d into a physical array.
 category: reconstruction/colmap4d
 inputs:
   model:
@@ -25,7 +25,7 @@ runtime:
     required: false
 requires:
   packages:
-  - colmap4d>=1.0.4
+  - colmap4d>=1.0.6
   - numpy
   - pillow
 exec:

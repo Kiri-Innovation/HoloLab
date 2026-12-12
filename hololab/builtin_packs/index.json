@@ -148,6 +148,13 @@
       "manifest": "array-length@0.2.0/manifest.yaml",
       "code_sha256": "0d300926984026d905626a534b99cb3b681bd194e4f30e664ff261976f7e34b0",
       "identity_format": 2
+    },
+    {
+      "name": "builtin/interval-pick",
+      "version": "0.1.1",
+      "manifest": "interval-pick@0.1.1/manifest.yaml",
+      "code_sha256": "ed4353369fa4b910011101484b962dcfdf7f3c59bcae9ba60ce6bc116ed5ceaa",
+      "identity_format": 2
     }
   ]
 }

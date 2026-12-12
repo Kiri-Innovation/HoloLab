@@ -1,4 +1,4 @@
-"""Lossless binary camera-component views with timed seven-field JSON leaves."""
+"""Lossless binary camera-component array conversion with timed seven-field JSON leaves."""
 
 import argparse
 import base64
@@ -13,8 +13,9 @@ from pathlib import Path
 from colmap4d import colmap_io as cio
 from colmap4d.arrays import read_image_headers
 
-SIDECAR = ".camera-view.json"
-FORMAT = "hololab.camera-view.v2"
+SIDECAR = ".colmap4d-cams-array.json"
+ARCHIVE_DIR = ".colmap4d-cams-array"
+FORMAT = "hololab.colmap4d-cams-array.v1"
 
 
 def require(ok, message):
@@ -185,8 +186,8 @@ def to_array(source, output):
         },
     )
     output.mkdir(parents=True, exist_ok=True)
-    (output / ".camera-view").mkdir()
-    shutil.copyfile(source / "images.bin", output / ".camera-view/images.bin")
+    (output / ARCHIVE_DIR).mkdir()
+    shutil.copyfile(source / "images.bin", output / ARCHIVE_DIR / "images.bin")
     for name, data in payloads.items():
         (output / name).write_bytes(data)
     (output / SIDECAR).write_text(json.dumps(evidence, sort_keys=True) + "\n")
@@ -208,14 +209,20 @@ def from_array(source, output):
         resolved = path.resolve(strict=True)
         require(resolved.is_file(), "colmap4d-single-cam elements must be files")
         sidecar = resolved.parent / SIDECAR
+        require(
+            sidecar.is_file(),
+            "missing .colmap4d-cams-array.json provenance "
+            "(0.2.0 requires arrays produced by col4d/colmap4d-cams-to-array@0.2.0; "
+            "historical 0.1.x arrays require col4d/colmap4d-cams-from-array@0.1.1)",
+        )
         if sidecar not in cache:
             raw = sidecar.read_bytes()
             cache[sidecar] = (sha(raw), json.loads(raw))
         digest, data = cache[sidecar]
-        require(data.get("format") == FORMAT, "missing camera view provenance")
+        require(data.get("format") == FORMAT, "missing camera array provenance")
         if namespace is None:
             namespace, evidence = digest, data
-            archive = resolved.parent / ".camera-view/images.bin"
+            archive = resolved.parent / ARCHIVE_DIR / "images.bin"
         require(namespace == digest, "source identity conflict; automatic remapping forbidden")
         entry = data["entries"].get(resolved.name)
         require(entry is not None, "missing element identity")

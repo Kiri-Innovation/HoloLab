@@ -1,0 +1,43 @@
+apiVersion: hololab.dev/v1
+kind: Algorithm
+name: col4d/colmap4d-cams-from-array
+version: 0.2.0
+description: Restore timed camera components from unmodified per-image timed camera leaves.
+docs: >-
+  Restores a binary colmap4d-cams component from unmodified leaves produced by
+  col4d/colmap4d-cams-to-array@0.2.0, retaining original IDs, table order,
+  observations, and shared/unused intrinsics. Reads timestamp_ns from each
+  seven-field JSON leaf. interval-pick symlinks preserve provenance access.
+  Rejects modified leaves, mixed sources, legacy 0.1.x provenance, and empty
+  selections. Binary camera components only.
+category: reconstruction/colmap4d
+source_entry: convert.py
+inputs:
+  cameras:
+    tags:
+    - colmap4d-single-cam
+    storage: dir
+    arrayed: true
+    dim_labels:
+    - camera
+    description: Ordered array of seven-field timed camera JSON files with 0.2.0 provenance.
+outputs:
+  4d_cams:
+    tags:
+    - colmap4d-cams
+    storage: dir
+    arrayed: false
+    description: Restored binary timed COLMAP camera component directory.
+params: {}
+runtime:
+  env: colmap4d
+  gpu:
+    required: false
+requires:
+  packages:
+  - colmap4d>=1.0.6
+  - numpy
+output_type_packs:
+  4d_cams: colmap4d-cams@0.2.0
+exec:
+  shell: python -u "{{ pack_dir }}/convert.py" from_array --input "{{ inputs['cameras'] }}" --output "{{ outputs['4d_cams'] }}"

@@ -35,14 +35,18 @@ matching producer installations and Type Pack locks.
 
 ## Explicit conversions
 
-Use `col4d/colmap4d-to-array@0.1.1` to materialize a model as an
+Use `col4d/colmap4d-to-array@0.2.0` to materialize a model as an
 `array<colmap4d>[frame]`. Its elements preserve the source and exposure
-identity needed by `col4d/colmap4d-from-array@0.1.0`. Use
-`col4d/colmap4d-cams-to-array@0.1.0` for a physical camera array and
-`col4d/colmap4d-cams-from-array@0.1.0` when the selected leaves need to be
-reassembled into a timed camera component. Both inverse nodes depend on the
-matching explicit producer's provenance. Camera JSON written by logical index
-or sampling carries its camera data and time, but lacks that inverse provenance.
+identity (`.colmap4d-array.json`) needed by `col4d/colmap4d-from-array@0.2.0`.
+Use `col4d/colmap4d-cams-to-array@0.2.0` for a physical camera array and
+`col4d/colmap4d-cams-from-array@0.2.0` when the selected leaves need to be
+reassembled into a timed camera component (`.colmap4d-cams-array.json`). Both
+inverse nodes depend on the matching `0.2.0` explicit producer's provenance and
+explicitly reject missing or historical `0.1.x` provenance rather than
+fabricating compatibility; historical `0.1.x` arrays remain consumable with the
+immutable `0.1.1` inverse packs or can be regenerated with `0.2.0`. Camera JSON
+written by logical index or sampling carries its camera data and time, but
+lacks that inverse provenance.
 
 These are ordinary nodes with explicit input and output ports. A raw model or
 camera component can also use a 0.2.0 builtin directly when its producer offers
