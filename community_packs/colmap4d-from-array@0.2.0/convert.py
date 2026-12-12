@@ -1,7 +1,8 @@
-"""Exact exposure-group views for canonical single-source binary colmap4d.
+"""Exact exposure-group array conversion for canonical single-source binary colmap4d.
 
 No point objects or source symlinks. Read-only source, bounded writes, original
-ID/ns/observation records preserved. General multi-track models fail explicitly.
+ID/ns/observation records and RGB/RGBA image bytes preserved. General
+multi-track models fail explicitly.
 """
 
 import argparse
@@ -16,6 +17,12 @@ import numpy as np
 from colmap4d import colmap_io as cio
 from colmap4d.arrays import read_image_headers
 from PIL import Image as Pixels
+
+SIDECAR = ".colmap4d-array.json"
+ROOT_FORMAT = "hololab.colmap4d-array.v2"
+ELEMENT_FORMAT = "hololab.colmap4d-array.element.v2"
+RESTORED_FORMAT = "hololab.colmap4d-array.restored.v2"
+PROVIDER = "col4d/colmap4d-to-array@0.2.0"
 
 CHUNK = 262144
 POINT = np.dtype(
@@ -280,21 +287,21 @@ def to_array(source, output):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / "images" / headers[iid].name, target)
         evidence = dict(
-            format="hololab.array-view.element.v1",
+            format=ELEMENT_FORMAT,
             namespace=namespace,
             position=position,
             timestamp_ns=t,
             image_ids=sorted(iids),
-            view="exposure_groups",
-            provider="col4d/colmap4d-to-array@0.1.0",
+            partition="exposure_groups",
+            provider=PROVIDER,
             files=files_digest(root),
         )
-        (root / ".array-view.json").write_text(json.dumps(evidence, sort_keys=True))
+        (root / SIDECAR).write_text(json.dumps(evidence, sort_keys=True))
         members.append(dict(position=position, path=name, timestamp_ns=t, image_ids=sorted(iids)))
         print(f"group {position + 1}/{len(groups)}: {count} points", flush=True)
-    (output / ".array-view.json").write_text(
+    (output / SIDECAR).write_text(
         json.dumps(
-            dict(format="hololab.array-view.v1", namespace=namespace, members=members),
+            dict(format=ROOT_FORMAT, namespace=namespace, members=members),
             sort_keys=True,
         )
     )
@@ -314,13 +321,18 @@ def from_array(source, output):
     all_times = []
     point_times = []
     for root in roots:
-        evidence = json.loads((root / ".array-view.json").read_text())
+        sidecar = root / SIDECAR
         require(
-            evidence.get("format") == "hololab.array-view.element.v1", "missing view provenance"
+            sidecar.is_file(),
+            "missing .colmap4d-array.json provenance "
+            "(0.2.0 requires arrays produced by col4d/colmap4d-to-array@0.2.0; "
+            "historical 0.1.x arrays require col4d/colmap4d-from-array@0.1.1)",
         )
+        evidence = json.loads(sidecar.read_text())
+        require(evidence.get("format") == ELEMENT_FORMAT, "missing array provenance")
         require(
             evidence["files"] == files_digest(root),
-            "element content conflict: source view was modified",
+            "element content conflict: source element was modified",
         )
         if namespace is None:
             namespace = evidence["namespace"]
@@ -396,8 +408,15 @@ def from_array(source, output):
             shutil.copyfile(root / "images" / name, dest)
     (sparse / "time_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
     validate(output)
-    (output / ".array-view.json").write_text(
-        json.dumps(dict(namespace=namespace, restored_from=[str(p.name) for p in roots]))
+    (output / SIDECAR).write_text(
+        json.dumps(
+            dict(
+                format=RESTORED_FORMAT,
+                namespace=namespace,
+                restored_from=[str(p.name) for p in roots],
+            ),
+            sort_keys=True,
+        )
     )
     return dict(
         groups=len(roots), images=len(seen_images), points=int(keep.sum()), namespace=namespace

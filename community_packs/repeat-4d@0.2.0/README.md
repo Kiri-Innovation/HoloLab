@@ -11,7 +11,7 @@ This is a format-domain utility in `community_packs`, independent of any
 reconstruction algorithm. The requested `repeat-4d` name follows the existing
 `col4d` scope; no redundant camera prefix is needed.
 
-## Single-camera contract (for array-view / interval-pick authors)
+## Single-camera contract (for camera-array / interval-pick authors)
 
 Input port `camera`: **`colmap-camera`, storage file, arrayed false**.
 UTF-8 JSON with exactly these fields:
@@ -38,13 +38,13 @@ component and SHARP's `camera_track` is a reconstruction bundle with frames,
 COLMAP and algorithm artifacts, not a scalar pose. It does not change the
 colmap4d storage specification or add a framework type registration.
 
-A future `colmap4d-cams` array view should iterate **image records**, join each
+A `colmap4d-cams` array converter should iterate **image records**, join each
 record's CAMERA_ID to the cameras table, and emit these JSON leaves. Do not
 iterate just CAMERA_ID: several poses may share intrinsics. Remove original
 image IDs, names, times and point observations from this timeless projection.
 `interval-pick` must retain the `colmap-camera` leaf tag and file bytes; if its
 result remains an array, enable `arrayed_toggle: true` on the workflow node.
-This pack does not implement the array-view adapter.
+This pack does not implement the camera-array conversion node.
 
 ## Parallel camera arrays
 
