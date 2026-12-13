@@ -25,10 +25,15 @@ export class AnalysisGeneration {
   current(value: number) { return value === this.sequence; }
 }
 
+export function analyzeRequestBody(graph: WorkflowGraph, caseId?: string | null) {
+  return caseId ? { graph, case_id: caseId } : { graph };
+}
+
 export function useExecutionAnalysis(workflow: string | null, graph: WorkflowGraph, context?: AnalysisContext | null) {
   const [refresh, setRefresh] = useState(0);
+  const caseId = context?.caseId ?? null;
   const signatures = useMemo(() => analysisSignatures(graph, context), [
-    graph, context?.snapshotId, context?.snapshotGraph, context?.jobs,
+    graph, caseId, context?.snapshotId, context?.snapshotGraph, context?.jobs,
     context?.catalog, context?.devices, context?.reconnect,
   ]);
   const key = useMemo(
@@ -45,7 +50,7 @@ export function useExecutionAnalysis(workflow: string | null, graph: WorkflowGra
     const timer = setTimeout(() => setRefresh(n => n + 1), 5000);
     return () => clearTimeout(timer);
   }, [workflow, result, key]);
-  useEffect(() => { setResult(undefined); setLastSuccess(undefined); }, [workflow]);
+  useEffect(() => { setResult(undefined); setLastSuccess(undefined); }, [workflow, caseId]);
   useEffect(() => {
     const id = generation.current.next();
     if (!workflow) return;
@@ -56,7 +61,7 @@ export function useExecutionAnalysis(workflow: string | null, graph: WorkflowGra
       analysisMetrics.sent++;
       void fetch(`/api/workflows/${encodeURIComponent(workflow)}/analyze`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ graph }), signal: abort.signal,
+        body: JSON.stringify(analyzeRequestBody(graph, caseId)), signal: abort.signal,
       }).then(async response => {
         const data = await readExactJSON<ExecutionAnalysis & { detail?: unknown }>(response);
         if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '无法解析当前配置');

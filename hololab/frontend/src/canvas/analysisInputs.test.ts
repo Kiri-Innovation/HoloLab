@@ -53,3 +53,13 @@ it('ignores removed canvas batching but retains algorithm batch parameters',()=>
  legacy.nodes[0].params.batch_size=4;
  expect(stable(semanticGraph(legacy))).not.toBe(stable(semanticGraph(graph)));
 });
+
+it('invalidates baseline signature when active caseId changes',()=>{
+ const context:any={caseId:'default',snapshotId:null,snapshotGraph:null,jobs:[],devices:[],catalog:[],reconnect:0};
+ const defaultSig=analysisSignatures(graph,context);
+ const otherSig=analysisSignatures(graph,{...context,caseId:'case-b'});
+ const legacySig=analysisSignatures(graph,{...context,caseId:null});
+ expect(otherSig.baseline).not.toBe(defaultSig.baseline);
+ expect(legacySig.baseline).not.toBe(defaultSig.baseline);
+ expect(otherSig.edit).toBe(defaultSig.edit);
+});

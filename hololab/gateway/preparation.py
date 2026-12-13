@@ -853,10 +853,18 @@ async def analyze_execution(
     *,
     display_only: bool = False,
     display_catalog: list[dict] | None = None,
+    case_id: str | None = None,
 ) -> dict:
     """Authoritative effective values and staleness for one editing revision."""
     from hololab.constants import is_constant
     from hololab.gateway.workflows import downstream_closure, topological_order
+
+    async def latest_snapshot_id() -> str | None:
+        if case_id is None:
+            return await app.state.snapshot_jobs.get_latest_snapshot_for_workflow(workflow_id)
+        return await app.state.snapshot_jobs.get_latest_snapshot_for_workflow(
+            workflow_id, case_id=case_id
+        )
 
     prepared = await prepare_execution(
         app,
@@ -866,7 +874,7 @@ async def analyze_execution(
         workflow_id=workflow_id,
         display_catalog=display_catalog,
     )
-    sid = await app.state.snapshot_jobs.get_latest_snapshot_for_workflow(workflow_id)
+    sid = await latest_snapshot_id()
     snapshot = await app.state.workflows.get_snapshot(sid, for_display=True) if sid else None
     baseline = await historical_execution(app, snapshot, for_selection=True) if snapshot else None
     from hololab.gateway.canvas_jobs import canvas_jobs
@@ -875,7 +883,7 @@ async def analyze_execution(
     # Carry branch evidence with the selected jobs. The browser's dispatch id
     # can lag behind (another tab ran) or lead (analysis is still in flight).
     # A reused job may belong to both snapshots: compare membership, not origin.
-    evidence_sid = await app.state.snapshot_jobs.get_latest_snapshot_for_workflow(workflow_id)
+    evidence_sid = await latest_snapshot_id()
     baseline_jobs = (
         await app.state.jobs_store.list_by_snapshot(evidence_sid) if evidence_sid else []
     )
@@ -906,7 +914,7 @@ async def analyze_execution(
             package_issues[issue["node_id"]] = issue["message"]
         if issue.get("kind") == "invalid_edge":
             invalid_edges.setdefault(issue["node_id"], []).append(issue["message"])
-    states, diffs = {}, configuration_diff(prepared, baseline)
+    states, diffs = {}, configuration_diff(prepared, baseline) if baseline else []
     for node in prepared.nodes:
         if node.kind in ("view", "comment") or is_constant(node):
             continue

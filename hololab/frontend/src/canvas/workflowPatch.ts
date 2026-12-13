@@ -4,6 +4,35 @@ export type DocumentState = { name: string; graph: WorkflowGraph };
 export type WorkflowOp = Record<string, any> & { op: string };
 const equal = (a: unknown, b: unknown) =>
   JSON.stringify(a) === JSON.stringify(b);
+function canonicalizeObject(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeObject);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.keys(value as Record<string, unknown>)
+        .sort()
+        .map((k) => [k, canonicalizeObject((value as Record<string, unknown>)[k])]),
+    );
+  }
+  return value;
+}
+/**
+ * Normalize schema-default optional fields on a VariableDeclaration so that an
+ * omitted ``default`` and an explicit ``default: null`` (or omitted
+ * ``description`` vs ``""``) are treated identically across ``exclude_none``
+ * wire round-trips, without hiding real non-null defaults or opaque null
+ * extension values.
+ */
+function canonicalVariableDeclaration(decl: unknown): unknown {
+  if (!decl || typeof decl !== "object" || Array.isArray(decl)) return decl;
+  const record = decl as Record<string, unknown>;
+  const normalized: Record<string, unknown> = { description: "" };
+  for (const [key, value] of Object.entries(record)) {
+    if (key === "default" && (value === null || value === undefined)) continue;
+    if (key === "description" && value === undefined) continue;
+    normalized[key] = canonicalizeObject(value);
+  }
+  return canonicalizeObject(normalized);
+}
 function equalEdges(a: GraphEdge, b: GraphEdge): boolean {
   // API labels are derived. Extension key order can differ after hydration.
   return [...new Set([...Object.keys(a), ...Object.keys(b)])].every(
@@ -119,8 +148,11 @@ export function diffDocument(
       b = (after.graph as any)[field] ?? fallback;
     if (equal(a, b)) continue;
     if (["variables", "variable_values", "pinned_params", "case_preview_nodes"].includes(field)) {
-      for (const key of new Set([...Object.keys(a), ...Object.keys(b)]))
-        if (!equal(a[key], b[key]))
+      for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+        const same = field === "variables"
+          ? equal(canonicalVariableDeclaration(a[key]), canonicalVariableDeclaration(b[key]))
+          : equal(a[key], b[key]);
+        if (!same)
           ops.push({
             op: "graph.map.set",
             field,
@@ -128,6 +160,7 @@ export function diffDocument(
             value: b[key],
             remove: !(key in b),
           });
+      }
     } else ops.push({ op: "graph.set", field, value: b });
   }
   return ops;

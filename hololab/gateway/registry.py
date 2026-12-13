@@ -2262,27 +2262,35 @@ class SnapshotJobsStore:
             rows = await cur.fetchall()
         return [{"job_id": r[0], "graph_node_id": r[1]} for r in rows]
 
-    async def get_latest_snapshot_for_workflow(self, workflow_id: str) -> str | None:
-        """Return the newest snapshot id for the given workflow, or None.
+    async def get_latest_snapshot_for_workflow(
+        self, workflow_id: str, *, case_id: str | None = None
+    ) -> str | None:
+        """Return the newest snapshot id for the given workflow (and optional Case), or None.
 
-        Used by the "dispatch single node" endpoint when the caller
-        doesn't name an explicit base snapshot: the default base is the
-        workflow's most recent snapshot (Continue/Fork onto it) so the
-        UI's per-node "Run this" button doesn't need to remember which
-        snapshot to extend.
+        When ``case_id`` is None, returns the newest non-Case (legacy) snapshot
+        for the workflow (``case_id IS NULL``). When ``case_id`` is provided,
+        returns the newest materialized snapshot belonging to that Case.
         """
+        if case_id is None:
+            sql = """
+                SELECT snapshot_id FROM snapshots
+                WHERE workflow_id = ? AND case_id IS NULL
+                ORDER BY created_ts DESC, rowid DESC
+                LIMIT 1
+                """
+            params: tuple[Any, ...] = (workflow_id,)
+        else:
+            sql = """
+                SELECT snapshot_id FROM snapshots
+                WHERE workflow_id = ? AND case_id = ?
+                ORDER BY created_ts DESC, rowid DESC
+                LIMIT 1
+                """
+            params = (workflow_id, case_id)
 
         async with (
             self._db.read() as conn,
-            conn.execute(
-                """
-                SELECT snapshot_id FROM snapshots
-                WHERE workflow_id = ? AND case_id IS NULL
-                ORDER BY created_ts DESC
-                LIMIT 1
-                """,
-                (workflow_id,),
-            ) as cur,
+            conn.execute(sql, params) as cur,
         ):
             row = await cur.fetchone()
         return row[0] if row else None

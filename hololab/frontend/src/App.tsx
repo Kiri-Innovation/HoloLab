@@ -2875,9 +2875,28 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // when no snapshot exists yet or when the draft matches (structural only —
   // position / preview_open excluded). Passed to RunsPanel to drive both the
   // sentinel row visibility and the "检查" modal content.
-  const analysisGraph = useMemo(toGraph, [toGraph, lastHydratedWireRef.current]);
+  const analysisGraph = useMemo(
+    () => (cases.caseScoped && cases.selected && cases.selected !== DEFAULT_CASE
+      ? { ...toGraph(), variable_values: visibleCaseValues }
+      : toGraph()),
+    [toGraph, cases.caseScoped, cases.selected, visibleCaseValues, lastHydratedWireRef.current],
+  );
   const capabilityChecks = useCapabilityChecks(analysisGraph, JSON.stringify([catalog.map(p => [p.name, p.version, p.manifest_hash]), computeNodes.map(n => n.node_id), reconnectTick, workflowDevices.state?.revision]), !viewingSnapshot, workflowId);
-  const executionAnalysis = useExecutionAnalysis(workflowId, analysisGraph, {snapshotId:latestSnapshotId, snapshotGraph:latestSnapshotGraph, jobs:latestSnapshotJobs, catalog, devices:computeNodes, reconnect:reconnectTick + snapshotRefreshTick + (workflowDevices.state?.revision ?? 0)});
+  const analysisCaseId = cases.caseScoped ? (cases.selected || null) : null;
+  const awaitingCaseId = cases.caseScoped && !cases.selected && !cases.error;
+  const executionAnalysis = useExecutionAnalysis(
+    awaitingCaseId ? null : workflowId,
+    analysisGraph,
+    {
+      caseId: analysisCaseId,
+      snapshotId: cases.caseScoped ? (cases.snapshot?.snapshot_id ?? null) : latestSnapshotId,
+      snapshotGraph: cases.caseScoped ? (cases.snapshot?.graph ?? null) : latestSnapshotGraph,
+      jobs: cases.caseScoped ? cases.canvasJobs : latestSnapshotJobs,
+      catalog,
+      devices: computeNodes,
+      reconnect: reconnectTick + snapshotRefreshTick + (workflowDevices.state?.revision ?? 0),
+    },
+  );
   useEffect(() => {
     if (executionAnalysis.data) setEdgeIssues(executionAnalysis.data.issues ?? []);
   }, [executionAnalysis.data]);

@@ -412,7 +412,7 @@ def create_app(
                         id=wid,
                         rev=rev,
                         name=document.name,
-                        graph=document.graph.model_dump(mode="json"),
+                        graph=document.graph.model_dump(mode="json", exclude_none=True),
                         **metadata,
                     ),
                 )
@@ -432,7 +432,7 @@ def create_app(
                         id=wid,
                         rev=rev,
                         name=document.name,
-                        graph=document.graph.model_dump(mode="json"),
+                        graph=document.graph.model_dump(mode="json", exclude_none=True),
                         **metadata,
                     ),
                 )
@@ -448,7 +448,7 @@ def create_app(
                         id=wid,
                         rev=rev,
                         name=document.name,
-                        graph=document.graph.model_dump(mode="json"),
+                        graph=document.graph.model_dump(mode="json", exclude_none=True),
                         saved=True,
                     ),
                 )
@@ -463,7 +463,7 @@ def create_app(
                         id=wid,
                         rev=app.state.workflow_files.revisions[wid],
                         name=document.name,
-                        graph=document.graph.model_dump(mode="json"),
+                        graph=document.graph.model_dump(mode="json", exclude_none=True),
                         error=error,
                     ),
                 )
@@ -2223,8 +2223,16 @@ def _mount_routes(app: FastAPI) -> None:
             raise HTTPException(status_code=404, detail="workflow not found")
         try:
             graph = WorkflowGraph.model_validate(body["graph"])
+            raw_case_id = body.get("case_id")
+            if raw_case_id is not None and (
+                not isinstance(raw_case_id, str) or not raw_case_id.strip()
+            ):
+                raise ValueError("case_id must be a non-empty string or null")
+            case_id = raw_case_id.strip() if isinstance(raw_case_id, str) else None
             catalog = await app.state.registry.catalog_projection()
-            return await analyze_execution(app, workflow_id, graph, display_catalog=catalog)
+            return await analyze_execution(
+                app, workflow_id, graph, display_catalog=catalog, case_id=case_id
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -5650,7 +5658,7 @@ async def _handle_frontend_socket(app: FastAPI, ws: WebSocket) -> None:
                         id=wid,
                         rev=rev,
                         name=document.name,
-                        graph=document.graph.model_dump(mode="json"),
+                        graph=document.graph.model_dump(mode="json", exclude_none=True),
                         rejected=not accepted,
                         error=error,
                         request_id=payload.get("request_id"),

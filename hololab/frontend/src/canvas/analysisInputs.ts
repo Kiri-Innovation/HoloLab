@@ -46,6 +46,7 @@ export function mainJobsSignature(jobs: SnapshotJob[]) {
   }));
 }
 export interface AnalysisContext {
+  caseId?: string | null;
   snapshotId: string | null; snapshotGraph: WorkflowGraph | null;
   jobs: SnapshotJob[]; catalog: CatalogPack[]; devices: ComputeNode[];
   reconnect: number;
@@ -65,7 +66,7 @@ export function analysisSignatures(graph: WorkflowGraph, context?: AnalysisConte
   })).sort((a, b) => a.id.localeCompare(b.id));
   return {
     edit: stable([recipe, relevantCatalog ?? undefined, relevantDevices]),
-    baseline: stable([context?.snapshotId, semanticGraph(context?.snapshotGraph ?? null),
+    baseline: stable([context?.caseId ?? null, context?.snapshotId, semanticGraph(context?.snapshotGraph ?? null),
       mainJobsSignature(context?.jobs ?? []), context?.reconnect]),
   };
 }
