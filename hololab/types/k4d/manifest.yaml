@@ -1,0 +1,22 @@
+kind: Type
+name: k4d
+preview:
+  viewer: k4d
+summary: summary.py:summary
+dispatch:
+  order: 18
+  tags:
+  - k4d
+  suffixes:
+  - .k4d
+  case_sensitive: true
+summary_count:
+  field: gaussian_count
+  kind: gaussians
+preview_rule:
+  order: 15
+  override: text
+  preview:
+    viewer: k4d
+  storage: file
+summary_role: fields
