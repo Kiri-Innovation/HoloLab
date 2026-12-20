@@ -1,5 +1,11 @@
 import {afterEach, expect, test, vi} from 'vitest';
-import {colmap4dRequestUrl, loadColmap4dMetadata, loadColmap4dPayload, streamColmap4dPoints} from './colmap4dPayload';
+import {
+  colmap4dRequestUrl,
+  loadColmap4dFramePoints,
+  loadColmap4dMetadata,
+  loadColmap4dPayload,
+  streamColmap4dPoints,
+} from './colmap4dPayload';
 const base = '/proxy/node/w/workflow/j/job/colmap4d/sparse/0';
 afterEach(() => vi.unstubAllGlobals());
 test('inserts format adapter under the same node and authoritative handle path', () => {
@@ -105,4 +111,54 @@ test('falls back cleanly when an older node returns single JSON for stream=true'
   });
   expect(res).toEqual({total: 5, shown: 5});
   expect(chunks).toEqual([5]);
+});
+
+test('requests per-frame dense points with bounded params and surfaces HTTP 503 diagnostics', async () => {
+  expect(colmap4dRequestUrl(base, 'frame', {image_ids: '150', max_points: 40000}))
+    .toBe('/proxy/node/_format/colmap4d/w/workflow/j/job/colmap4d/sparse/0?part=frame&image_ids=150&max_points=40000');
+
+  const fetchMock = vi.fn(async (_url: string) => Response.json({
+    format: 'colmap4d',
+    part: 'frame',
+    result: {
+      source: 'ray_grid_depth',
+      image_ids: [150],
+      total_pixels: 147456,
+      sampled_pixels: 36864,
+      shown: 36864,
+      timed_points: 36864,
+      has_time: true,
+      stride: 2,
+      color_source: 'images',
+      files: [
+        {name: 'points3D.bin', base64: btoa('pts')},
+        {name: 'points_t.bin', base64: btoa('ts')},
+      ],
+    },
+  }));
+  vi.stubGlobal('fetch', fetchMock);
+  const frame = await loadColmap4dFramePoints(base, {
+    imageIds: [150],
+    maxPoints: 40000,
+    source: 'ray_grid_depth',
+    signal: new AbortController().signal,
+  });
+  expect(frame.source).toBe('ray_grid_depth');
+  expect(frame.shown).toBe(36864);
+  expect(frame.stride).toBe(2);
+  expect(frame.files.map(f => f.name)).toEqual(['points3D.bin', 'points_t.bin']);
+  expect(frame.approxBytes).toBe(5);
+  expect(fetchMock.mock.calls[0][0]).toContain('part=frame');
+  expect(fetchMock.mock.calls[0][0]).toContain('image_ids=150');
+  expect(fetchMock.mock.calls[0][0]).toContain('source=ray_grid_depth');
+
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json(
+    {detail: 'colmap4d.ray_depth SDK is not installed on this compute node'},
+    {status: 503},
+  )));
+  await expect(loadColmap4dFramePoints(base, {
+    imageIds: [1],
+    maxPoints: 40000,
+    signal: new AbortController().signal,
+  })).rejects.toThrow('colmap4d.ray_depth');
 });

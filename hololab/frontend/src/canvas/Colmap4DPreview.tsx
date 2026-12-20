@@ -2,7 +2,26 @@ import { useEffect, useRef, useState } from 'react';
 import { useViewerInteraction, ViewerInteractionShield } from './ViewerInteraction';
 import { useViewerBusFrame } from './ViewerBus';
 import { versionedViewerUrl } from './viewerBuild';
-import { loadColmap4dPayload, streamColmap4dPoints } from './colmap4dPayload';
+import {
+  loadColmap4dFramePoints,
+  loadColmap4dMetadata,
+  loadColmap4dPayload,
+  streamColmap4dPoints,
+  type Colmap4dFramePayload,
+} from './colmap4dPayload';
+import {
+  buildDenseTimelineIndex,
+  DENSE_CACHE_MAX_BYTES,
+  DENSE_CACHE_MAX_ENTRIES,
+  DENSE_COARSE_MAX_POINTS,
+  DENSE_FINE_MAX_POINTS,
+  DENSE_FINE_SETTLE_MS,
+  DenseFrameLruCache,
+  prepareViewerFrameFiles,
+  selectDenseFrameTarget,
+  type DenseFrameTarget,
+  type DenseTimelineIndex,
+} from './colmap4dDenseFrames';
 import {
   colmap4dThumbUrl,
   extractTimedImages,
@@ -128,6 +147,193 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
     let flushTimer: number | null = null;
     let pointsAbort: AbortController | null = null;
 
+    // On-demand per-frame dense point reconstruction state (ray_grid+depth_map / legacy point_map).
+    let denseModeSource: 'ray_grid_depth' | 'point_map' | null = null;
+    let denseIndex: DenseTimelineIndex | null = null;
+    const denseCache = new DenseFrameLruCache<Colmap4dFramePayload>(
+      DENSE_CACHE_MAX_ENTRIES,
+      DENSE_CACHE_MAX_BYTES,
+    );
+    let denseAbort: AbortController | null = null;
+    let prefetchAbort: AbortController | null = null;
+    let fineTimer: number | null = null;
+    let displayedTargetKey: string | null = null;
+    let displayedTier: 'coarse' | 'fine' | null = null;
+    let displayedWithinWindow: boolean | null = null;
+    let displayedPayload: Colmap4dFramePayload | null = null;
+
+    const clearDenseActivity = () => {
+      if (fineTimer !== null) {
+        window.clearTimeout(fineTimer);
+        fineTimer = null;
+      }
+      denseAbort?.abort();
+      denseAbort = null;
+      prefetchAbort?.abort();
+      prefetchAbort = null;
+    };
+
+    const postDenseFrame = (
+      target: DenseFrameTarget,
+      payload: Colmap4dFramePayload,
+      tier: 'coarse' | 'fine',
+    ) => {
+      const files = prepareViewerFrameFiles(payload.files, target.withinWindow);
+      postToViewer({
+        type: 'colmap-append-points',
+        files,
+        reset: true,
+        totalPoints: payload.totalPixels,
+        shownPoints: payload.shown,
+      });
+      displayedTargetKey = target.key;
+      displayedTier = tier;
+      displayedWithinWindow = target.withinWindow;
+      displayedPayload = payload;
+      setPoints({
+        state: 'loaded',
+        shown: payload.shown,
+        total: payload.totalPixels,
+      });
+    };
+
+    const scheduleNextFramePrefetch = (target: DenseFrameTarget) => {
+      if (!alive || abort.signal.aborted || !denseModeSource || !denseIndex?.hasTime) return;
+      const nextIdx = target.groupIndex + 1;
+      if (nextIdx >= denseIndex.groups.length) return;
+      const nextGroup = denseIndex.groups[nextIdx];
+      const nextBaseKey = `t:${nextGroup.tNs}:${nextGroup.imageIds.join(',')}`;
+      if (denseCache.get(`${nextBaseKey}:fine`) || denseCache.get(`${nextBaseKey}:coarse`)) return;
+
+      prefetchAbort?.abort();
+      const ctl = new AbortController();
+      prefetchAbort = ctl;
+      const onParentAbort = () => ctl.abort();
+      abort.signal.addEventListener('abort', onParentAbort, {once: true});
+
+      void loadColmap4dFramePoints(baseUrl, {
+        imageIds: nextGroup.imageIds,
+        maxPoints: DENSE_COARSE_MAX_POINTS,
+        source: denseModeSource,
+        signal: ctl.signal,
+        cache,
+      })
+        .then((payload) => {
+          if (!alive || ctl.signal.aborted) return;
+          denseCache.set(`${nextBaseKey}:coarse`, payload, payload.approxBytes);
+          if (payload.stride <= 1) {
+            denseCache.set(`${nextBaseKey}:fine`, payload, payload.approxBytes);
+          }
+        })
+        .catch(() => {
+          // Idle prefetch is best-effort and never overrides foreground status.
+        })
+        .finally(() => {
+          abort.signal.removeEventListener('abort', onParentAbort);
+        });
+    };
+
+    const requestDenseFrame = (win: TimeWindowState | null, forceReload = false) => {
+      if (!alive || abort.signal.aborted || !denseModeSource || !denseIndex) return;
+      const target = selectDenseFrameTarget(denseIndex, win);
+      if (!target) {
+        setPoints({state: 'loaded', shown: 0, total: 0});
+        return;
+      }
+
+      if (
+        !forceReload &&
+        displayedTargetKey === target.key &&
+        displayedTier === 'fine' &&
+        displayedPayload
+      ) {
+        if (displayedWithinWindow !== target.withinWindow) {
+          postDenseFrame(target, displayedPayload, 'fine');
+        }
+        return;
+      }
+
+      clearDenseActivity();
+
+      const coarseKey = `${target.key}:coarse`;
+      const fineKey = `${target.key}:fine`;
+      const activeSource = denseModeSource;
+      const reqCache = forceReload ? 'reload' : cache;
+
+      const fetchTier = (tier: 'coarse' | 'fine') => {
+        if (!alive || abort.signal.aborted) return;
+        denseAbort?.abort();
+        const ctl = new AbortController();
+        denseAbort = ctl;
+        const onParentAbort = () => ctl.abort();
+        abort.signal.addEventListener('abort', onParentAbort, {once: true});
+
+        const maxPoints = tier === 'fine' ? DENSE_FINE_MAX_POINTS : DENSE_COARSE_MAX_POINTS;
+        void loadColmap4dFramePoints(baseUrl, {
+          imageIds: target.imageIds,
+          maxPoints,
+          source: activeSource,
+          signal: ctl.signal,
+          cache: reqCache,
+        })
+          .then((payload) => {
+            if (!alive || ctl.signal.aborted) return;
+            denseCache.set(tier === 'fine' ? fineKey : coarseKey, payload, payload.approxBytes);
+            if (tier === 'coarse' && payload.stride <= 1) {
+              denseCache.set(fineKey, payload, payload.approxBytes);
+              postDenseFrame(target, payload, 'fine');
+              scheduleNextFramePrefetch(target);
+              return;
+            }
+            postDenseFrame(target, payload, tier);
+            if (tier === 'coarse') {
+              fineTimer = window.setTimeout(() => {
+                fineTimer = null;
+                fetchTier('fine');
+              }, DENSE_FINE_SETTLE_MS);
+            } else {
+              scheduleNextFramePrefetch(target);
+            }
+          })
+          .catch((e) => {
+            if (!alive || ctl.signal.aborted) return;
+            setPoints(prev => ({
+              ...prev,
+              state: 'error',
+              error: (e as Error).message || '帧点云加载失败',
+            }));
+          })
+          .finally(() => {
+            abort.signal.removeEventListener('abort', onParentAbort);
+          });
+      };
+
+      if (!forceReload) {
+        const fineCached = denseCache.get(fineKey);
+        if (fineCached) {
+          postDenseFrame(target, fineCached, 'fine');
+          scheduleNextFramePrefetch(target);
+          return;
+        }
+        const coarseCached = denseCache.get(coarseKey);
+        if (coarseCached) {
+          postDenseFrame(target, coarseCached, coarseCached.stride <= 1 ? 'fine' : 'coarse');
+          if (coarseCached.stride > 1) {
+            fineTimer = window.setTimeout(() => {
+              fineTimer = null;
+              fetchTier('fine');
+            }, DENSE_FINE_SETTLE_MS);
+          } else {
+            scheduleNextFramePrefetch(target);
+          }
+          return;
+        }
+      }
+
+      setPoints(prev => ({state: 'loading', shown: prev.shown, total: prev.total}));
+      fetchTier('coarse');
+    };
+
     const flushThumbs = () => {
       if (flushTimer !== null) {
         window.clearTimeout(flushTimer);
@@ -225,6 +431,9 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
     onTimeWindowRef.current = (win: TimeWindowState) => {
       currentWindow = win;
       pumpThumbs();
+      if (denseModeSource) {
+        requestDenseFrame(win);
+      }
     };
 
     retryThumbsRef.current = () => {
@@ -273,10 +482,23 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
       });
     };
 
-    retryPointsRef.current = startPointsStream;
+    retryPointsRef.current = () => {
+      if (denseModeSource) {
+        requestDenseFrame(currentWindow, true);
+      } else {
+        startPointsStream();
+      }
+    };
 
-    void loadColmap4dPayload(baseUrl, 'cameras', abort.signal, cache)
-      .then(async (p) => {
+    const metadataPromise = camsOnly
+      ? Promise.resolve(null)
+      : loadColmap4dMetadata(baseUrl, abort.signal, cache).catch(() => null);
+
+    void Promise.all([
+      loadColmap4dPayload(baseUrl, 'cameras', abort.signal, cache),
+      metadataPromise,
+    ])
+      .then(async ([p, metadata]) => {
         if (!alive || abort.signal.aborted) return;
         cameraView.current = p.cameraBounds
           ? {
@@ -299,12 +521,24 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
         setCamerasReady(true);
 
         if (!camsOnly) {
-          startPointsStream();
+          const extracted = await extractTimedImages(p.files, p.imageNames);
+          if (!alive || abort.signal.aborted) return;
+          timedItems = extracted.items;
+          if (!currentWindow) currentWindow = extracted.initialWindow;
+
+          const pointSource = metadata?.point_source;
+          if (pointSource === 'ray_grid_depth' || pointSource === 'point_map') {
+            denseModeSource = pointSource;
+            denseIndex = buildDenseTimelineIndex(extracted.records);
+            requestDenseFrame(currentWindow);
+          } else if (pointSource === 'none' && metadata?.dense_diagnostic) {
+            retryPointsRef.current = () => setRetry(n => n + 1);
+            setPoints({state: 'error', shown: 0, total: 0, error: metadata.dense_diagnostic});
+          } else {
+            startPointsStream();
+          }
+
           if (imagesUrl && p.imageNames.length > 0) {
-            const extracted = await extractTimedImages(p.files, p.imageNames);
-            if (!alive || abort.signal.aborted) return;
-            timedItems = extracted.items;
-            if (!currentWindow) currentWindow = extracted.initialWindow;
             pumpThumbs();
           } else {
             setThumbs({state: 'loaded', loaded: 0, windowTotal: 0, windowDone: 0, totalImages: 0});
@@ -320,6 +554,8 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
       alive = false;
       abort.abort();
       pointsAbort?.abort();
+      clearDenseActivity();
+      denseCache.clear();
       if (flushTimer !== null) window.clearTimeout(flushTimer);
     };
   }, [baseUrl, imagesUrl, camsOnly, refreshToken, retry]);

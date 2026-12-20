@@ -16,6 +16,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from types import ModuleType
 
+from hololab.node.colmap4d_dense_preview import dense_library_sources
 from hololab.paths import user_data_dir
 
 log = logging.getLogger(__name__)
@@ -41,6 +42,7 @@ def library_identity(library: ModuleType) -> tuple:
         release,
         sys.version_info[:2],
         tuple((str(p.resolve()), hashlib.sha256(p.read_bytes()).hexdigest()) for p in sources),
+        dense_library_sources(),
     )
 
 
@@ -70,13 +72,21 @@ def _stamp(path: Path) -> tuple:
     return (str(path), fields(link), str(resolved), fields(target))
 
 
-def scan_key(path: Path, part: str, parameters: tuple, implementation: tuple) -> str | None:
+def scan_key(
+    path: Path,
+    part: str,
+    parameters: tuple,
+    implementation: tuple,
+    extra_paths: tuple[Path, ...] = (),
+) -> str | None:
     """Fingerprint dependencies by stat only; never scan point/pixel contents.
 
     Track all candidate table locations, including absent files, so adding a BIN
     that takes precedence over TXT (or a new sparse/0 directory) invalidates too.
     ctime/inode also detect replacement and same-size rewrites with restored mtime.
     Metadata includes the pixel tree because its result contains pixel byte sizes.
+    Per-frame dense previews pass only the targeted image/ray/depth/RGB files in
+    ``extra_paths`` so fingerprinting stays O(1).
     If a tree cannot be statted, bypass caching and let the library handle it.
     """
     try:
@@ -86,6 +96,7 @@ def scan_key(path: Path, part: str, parameters: tuple, implementation: tuple) ->
             "points": ("points3D", "points_t"),
             "cameras": ("cameras", "images", "times"),
             "metadata": ("cameras", "images", "times", "points3D", "points_t"),
+            "frame": ("cameras", "images", "times"),
         }[part]
         for directory in (root, root / "sparse", root / "sparse" / "0"):
             dependencies.append(_stamp(directory))
@@ -109,7 +120,9 @@ def scan_key(path: Path, part: str, parameters: tuple, implementation: tuple) ->
             dependencies.append(_stamp(pixels))
             if not pixels.is_symlink() and pixels.is_dir():
                 dependencies.extend(_stamp(p) for p in sorted(pixels.rglob("*")))
-        identity = ("colmap4d-wire-v1", implementation, part, parameters, dependencies)
+        if extra_paths:
+            dependencies.extend(_stamp(p) for p in extra_paths)
+        identity = ("colmap4d-wire-v2", implementation, part, parameters, dependencies)
         return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
     except (OSError, RuntimeError):
         return None

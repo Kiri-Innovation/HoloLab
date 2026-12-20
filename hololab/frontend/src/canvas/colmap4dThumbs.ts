@@ -15,6 +15,13 @@ export interface TimedImageItem {
   timesNs: number[];
 }
 
+export interface TimedImageRecord {
+  id: number;
+  name: string;
+  /** Exact timestamp in ns from times.{bin,txt}, or null when timeless. */
+  tNs: number | null;
+}
+
 export interface TimeWindowState {
   hasTime: boolean;
   minNs: number;
@@ -107,11 +114,11 @@ function parseImageIdsText(text: string): Array<{id: number; name: string}> {
   return out;
 }
 
-/** Extract unique image names joined with their timestamps + default initial time window. */
+/** Extract unique image names and per-image IDs joined with their timestamps + default initial time window. */
 export async function extractTimedImages(
   files: ReadonlyArray<{name: string; blob: Blob}>,
   fallbackNames: readonly string[],
-): Promise<{items: TimedImageItem[]; initialWindow: TimeWindowState | null}> {
+): Promise<{items: TimedImageItem[]; records: TimedImageRecord[]; initialWindow: TimeWindowState | null}> {
   const imagesFile = files.find(f => f.name.toLowerCase() === 'images.bin')
     ?? files.find(f => f.name.toLowerCase() === 'images.txt');
   const timesFile = files.find(f => f.name.toLowerCase() === 'times.bin')
@@ -130,6 +137,7 @@ export async function extractTimedImages(
     : fallbackNames.map((name, idx) => ({id: idx + 1, name}));
 
   const byName = new Map<string, number[]>();
+  const records: TimedImageRecord[] = [];
   let minNs = Infinity;
   let maxNs = -Infinity;
   for (const entry of entries) {
@@ -141,8 +149,11 @@ export async function extractTimedImages(
     const tNs = timesById.get(entry.id);
     if (tNs !== undefined && Number.isFinite(tNs)) {
       list.push(tNs);
+      records.push({id: entry.id, name: entry.name, tNs});
       if (tNs < minNs) minNs = tNs;
       if (tNs > maxNs) maxNs = tNs;
+    } else {
+      records.push({id: entry.id, name: entry.name, tNs: null});
     }
   }
   for (const name of fallbackNames) {
@@ -164,7 +175,7 @@ export async function extractTimedImages(
       }
     : null;
 
-  return {items, initialWindow};
+  return {items, records, initialWindow};
 }
 
 function minDistanceToCurrent(item: TimedImageItem, currentNs: number): number {

@@ -17,6 +17,13 @@ from typing import Literal
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from hololab.node.colmap4d_dense_preview import (
+    build_dense_frame_preview,
+    dense_frame_extra_paths,
+    dense_metadata_extra_paths,
+    detect_dense_capabilities,
+    parse_image_ids_param,
+)
 from hololab.node.format_preview_cache import (
     FormatPreviewCache,
     SourceChangedError,
@@ -242,17 +249,22 @@ def _iter_streamed_point_chunks(
 
 def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | None]) -> None:
     slots = asyncio.Semaphore(2)
+    frame_slots = asyncio.Semaphore(4)
     cache = FormatPreviewCache()
 
     @app.get("/_format/colmap4d/{sub:path}")
     async def colmap4d_preview(
         sub: str,
-        part: Literal["metadata", "cameras", "points"] = "metadata",
+        part: Literal["metadata", "cameras", "points", "frame"] = "metadata",
         budget: int = Query(default=200_000, ge=1, le=200_000),
         offset: int = Query(default=0, ge=0, le=1_000_000_000),
         limit: int | None = Query(default=None, ge=1, le=200_000),
         stream: bool = Query(default=False),
         chunk: int = Query(default=20_000, ge=1, le=100_000),
+        image_ids: str | None = Query(default=None),
+        max_points: int = Query(default=50_000, ge=1, le=200_000),
+        stride: int | None = Query(default=None, ge=1, le=64),
+        source: Literal["auto", "ray_grid_depth", "point_map"] = Query(default="auto"),
     ):
         if not sub or Path(sub).is_absolute() or ".." in sub.split("/") or "\\" in sub:
             raise HTTPException(403, "path outside workspace")
@@ -263,6 +275,14 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
             raise HTTPException(422, "camera page limit exceeds 100000")
         if stream and part != "points":
             raise HTTPException(422, "stream is only supported for part=points")
+        parsed_frame_ids: list[int] | None = None
+        if part == "frame":
+            if not image_ids:
+                raise HTTPException(422, "image_ids query parameter is required for part=frame")
+            try:
+                parsed_frame_ids = parse_image_ids_param(image_ids)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
         try:
             library = import_module("colmap4d.preview")
         except ImportError as exc:
@@ -397,6 +417,22 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
             def compute():
                 if part == "metadata":
                     result = asdict(library.inspect_components(path))
+                    caps = detect_dense_capabilities(library, path)
+                    result["point_source"] = caps.point_source
+                    result["points3d_count"] = caps.points3d_count
+                    result["dense_sources"] = list(caps.dense_sources)
+                    result["dense_image_count"] = caps.dense_image_count
+                    result["dense_diagnostic"] = caps.dense_diagnostic
+                elif part == "frame":
+                    assert parsed_frame_ids is not None
+                    result = build_dense_frame_preview(
+                        library,
+                        path,
+                        image_ids=parsed_frame_ids,
+                        max_points=max_points,
+                        stride=stride,
+                        source=source,
+                    )
                 else:
                     result = asdict(
                         library.preview_files(
@@ -418,17 +454,48 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
             except OSError:
                 # An unreadable library source must not break a working import.
                 return compute()
-            return cache.render(
-                lambda: scan_key(path, part, (budget, offset, limit), implementation), compute
-            )
 
+            def fingerprint() -> str | None:
+                if part == "frame":
+                    assert parsed_frame_ids is not None
+                    ids_tuple = tuple(parsed_frame_ids)
+                    try:
+                        extra = tuple(dense_frame_extra_paths(library, path, ids_tuple))
+                    except (FileNotFoundError, ValueError, OSError):
+                        return None
+                    return scan_key(
+                        path,
+                        "frame",
+                        (ids_tuple, max_points, stride, source),
+                        implementation,
+                        extra_paths=extra,
+                    )
+                if part == "metadata":
+                    try:
+                        extra = tuple(dense_metadata_extra_paths(library, path))
+                    except (FileNotFoundError, ValueError, OSError):
+                        extra = ()
+                    return scan_key(
+                        path,
+                        "metadata",
+                        (budget, offset, limit),
+                        implementation,
+                        extra_paths=extra,
+                    )
+                return scan_key(path, part, (budget, offset, limit), implementation)
+
+            return cache.render(fingerprint, compute)
+
+        active_slots = frame_slots if part == "frame" else slots
         try:
-            async with slots:
+            async with active_slots:
                 body = await asyncio.to_thread(call)
         except SourceChangedError as exc:
             raise HTTPException(409, str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from exc
         except (ValueError, OSError) as exc:
             raise HTTPException(422, str(exc)) from exc
         return Response(body, media_type="application/json")
