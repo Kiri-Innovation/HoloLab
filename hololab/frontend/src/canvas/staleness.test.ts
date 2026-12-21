@@ -12,7 +12,7 @@ import { describe, expect, it } from "vitest";
 import type { GraphNode, SnapshotJob, WorkflowGraph } from "../wire";
 import type { NodeRuntime } from "./AlgorithmNode";
 import { nodeStatus } from "./nodeStatus";
-import { computeStaleness } from "./staleness";
+import { computeStaleness, earliestDirtyId, staleCount } from "./staleness";
 
 function mkNode(over: Partial<GraphNode> & { id: string }): GraphNode {
   return {
@@ -198,3 +198,46 @@ for (const state of ["interrupted", "orphaned", "cancelled", "failed", "future",
     if (state !== "future" && state !== "running") expect(nodeStatus({state,stale:delta}).reason).toContain("width");
   });
 }
+
+describe("staleCount & earliestDirtyId — exclude untouched never-run nodes when runtimes provided", () => {
+  it("excludes never-run nodes with empty changeReasons so partial runs do not report false staleness", () => {
+    const draft = mkGraph([
+      mkNode({ id: "done_up" }),
+      mkNode({ id: "never_run_1" }),
+      mkNode({ id: "never_run_2" }),
+    ]);
+    const staleness = {
+      done_up: null,
+      never_run_1: { kind: "self_dirty" as const, title: "尚无成功运行结果", changeReasons: [] },
+      never_run_2: { kind: "self_dirty" as const, title: "尚无成功运行结果", changeReasons: [] },
+    };
+    const runtimes: Record<string, NodeRuntime> = {
+      done_up: { state: "done" },
+    };
+    expect(staleCount(staleness, runtimes)).toBe(0);
+    expect(earliestDirtyId(draft, staleness, runtimes)).toBeNull();
+  });
+
+  it("still counts edited never-run nodes, failed/changed ran nodes, and structural errors", () => {
+    const draft = mkGraph([
+      mkNode({ id: "done_up" }),
+      mkNode({ id: "edited_unrun" }),
+      mkNode({ id: "failed_ran" }),
+      mkNode({ id: "bad_pkg" }),
+      mkNode({ id: "untouched_unrun" }),
+    ]);
+    const staleness = {
+      done_up: null,
+      edited_unrun: { kind: "self_dirty" as const, title: "有效配置与上次运行不同", changeReasons: ["有效配置与上次运行不同"] },
+      failed_ran: { kind: "self_dirty" as const, title: "尚无成功运行结果", changeReasons: [] },
+      bad_pkg: { kind: "package_identity" as const, title: "code mismatch" },
+      untouched_unrun: { kind: "self_dirty" as const, title: "尚无成功运行结果", changeReasons: [] },
+    };
+    const runtimes: Record<string, NodeRuntime> = {
+      done_up: { state: "done" },
+      failed_ran: { state: "failed" },
+    };
+    expect(staleCount(staleness, runtimes)).toBe(3);
+    expect(earliestDirtyId(draft, staleness, runtimes)).toBe("edited_unrun");
+  });
+});

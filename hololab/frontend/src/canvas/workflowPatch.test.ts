@@ -56,7 +56,6 @@ describe("workflow element patches", () => {
       code_identity: { manifest_hash: "h" },
     });
     after.graph.variables = { v: { type: "int", default: 1 } };
-    after.graph.variable_values = { v: 4 };
     after.graph.pinned_params = { a: ["z"] };
     after.graph.nodes.push({
       id: "b",

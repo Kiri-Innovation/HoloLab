@@ -148,6 +148,8 @@ export interface JobUpdatePayload {
 export interface JobSummary {
   job_id: string;
   workflow_id: string;
+  snapshot_id?: string | null;
+  case_id?: string | null;
   node_id: string | null;
   graph_node_id: string | null;
   algorithm_name: string;
@@ -241,7 +243,7 @@ export interface HandleSummaryEntry {
 
 export interface HandleSummary {
   handle_id: string;
-  kind: "splatv" | "video" | "image" | "text" | "dir" | "unknown";
+  kind: "k4d" | "splatv" | "video" | "image" | "text" | "dir" | "unknown";
   tags: string[];
   storage: "dir" | "file";
   size_bytes: number | null;
@@ -524,6 +526,7 @@ export interface ComputeNode {
   advertised_url: string | null;
   workspace_root: string | null;
   legacy_workspace_roots: string[];
+  job_workspace_root?: boolean;
   // Cobrowser integration — Flops device id the operator configured on
   // this compute node's config.yaml. Null when unset. The frontend's
   // "Open in Cocoder" button reads this via ``compute nodes[node_id]``
@@ -623,8 +626,40 @@ export interface LatestRun {
   output_handles: Record<string, LatestOutputHandle>;
 }
 
-export interface VariableDeclaration { type: "path" | "int" | "float"; description?: string; default?: unknown; case_value_key?: string; }
+export interface VariableDeclaration { type: "path" | "int" | "float" | "bool" | "string" | "code"; description?: string; default?: unknown; case_value_key?: string; }
 export type VariableDeclarations = Record<string, VariableDeclaration>;
+
+export interface ConditionalDecision {
+  node_id: string;
+  condition: string;
+  status: "resolved" | "error" | "pending";
+  result: boolean | null;
+  selected_port: "true" | "false" | null;
+  unselected_port: "true" | "false" | null;
+  referenced_variables: string[];
+  referenced_values: Record<string, unknown>;
+  resolved_source: { node_id: string; port: string } | null;
+  error: string | null;
+  active?: boolean;
+  cache_state?: "fresh" | "stale" | "uncached";
+}
+
+export interface CachedIfSelection {
+  node_id: string;
+  case_id: string;
+  condition_expr: string;
+  input_signature: string;
+  status: "resolved" | "error" | "pending";
+  decision: ConditionalDecision;
+  updated_ts: number;
+}
+
+export interface ConditionalRouting {
+  decisions: Record<string, ConditionalDecision>;
+  active_nodes: string[];
+  inactive_nodes: string[];
+  inactive_edges: string[];
+}
 
 export interface GraphNode {
   code_identity?: Record<string, unknown> | null;
@@ -634,7 +669,18 @@ export interface GraphNode {
   id: string;
   // Missing means algorithm for graphs saved before view/comment cards shipped.
   kind?: "algorithm" | "view" | "comment" | "intrinsic";
-  operation?: "array-assemble" | "constant-float-array" | "constant-vec3-array";
+  operation?: "array-assemble" | "constant-float-array" | "constant-vec3-array" | "if" | "portal-in" | "portal-out";
+  conditional?: ConditionalDecision | null;
+  portal?: {
+    role: "in" | "out";
+    outputs?: string[];
+    connected?: boolean;
+    portal_id?: string | null;
+    valid?: boolean;
+    error?: string | null;
+    resolved_source?: { node_id: string; port: string } | null;
+    active?: boolean;
+  } | null;
   assembly?: import("./canvas/assembly").AssemblyConfig;
   algorithm_name: string;
   algorithm_version: string;
@@ -816,6 +862,7 @@ export interface SnapshotDetail {
     }[];
   } | null;
   variable_evidence?: {status: string; local_values?: Record<string, unknown>; resolved_values?: Record<string, unknown>; parameter_bindings?: Record<string, Record<string, string>>} | null;
+  conditional_routing?: ConditionalRouting | null;
   published_as?: Record<string, PublicationNote[]>;
   code_evidence?: Record<string, {
     status: "recorded" | "unrecorded";

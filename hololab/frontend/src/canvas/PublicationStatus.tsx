@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { CatalogPack, PublicationNote } from "../wire";
+import { packCertification } from "./packCertification";
 
 export function PublishedAsNotes({ notes }: { notes?: PublicationNote[] }) {
   return <>{notes?.map(note => <div key={`${note.name}@${note.version}`}>
@@ -12,6 +13,15 @@ export function PublicationStatus({ pack, nodeId }: { pack: CatalogPack; nodeId?
   const [result, setResult] = useState<Record<string, unknown> | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  if (packCertification(pack) === "builtin") {
+    return <details className="nodrag" style={{ position: "relative", fontSize: "var(--fs-micro)" }}>
+      <summary>已发布（随 HoloLab 内置）</summary>
+      <div style={{ position: "absolute", zIndex: 20, width: 340, padding: 10,
+        background: "var(--surface-2)", border: "1px solid var(--border)", overflowWrap: "anywhere" }}>
+        <div>来源：随 HoloLab 内置提供，无需查询社区注册表。</div>
+      </div>
+    </details>;
+  }
   async function refresh() {
     if (!nodeId) return;
     setBusy(true); setError("");

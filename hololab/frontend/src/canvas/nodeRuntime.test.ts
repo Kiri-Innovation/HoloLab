@@ -442,7 +442,10 @@ describe("aggregateJobsToRuntime — state priority", () => {
     );
 
     const out = aggregateJobsToRuntime([parent, ...shards]);
-    expect(out.n.state).toBe("pending");
+    // 6 batches (48/100 elements) have already completed while 7 batches remain
+    // queued: execution has started, so the node stays ``running`` instead of
+    // flashing back to the pre-start waiting spinner between batches.
+    expect(out.n.state).toBe("running");
     expect(out.n.progress).toEqual({ current: 48, total: 100 });
   });
 
@@ -629,5 +632,42 @@ describe("aggregateJobsToRuntime — state priority", () => {
     expect(out.n.state).toBe("done");
     expect(out.n.fail_reason).toBeNull();
     expect(out.n.progress).toEqual({ current: 1, total: 5 });
+  });
+
+  it("fan-out preserves waiting spinner before any shard executes, then stays running across inter-shard handoffs", () => {
+    const parent = mkJob({
+      job_id: "p",
+      state: "running",
+      expected_shards: 3,
+      created_ts: 0,
+    });
+    // 1. Coordinator running before shard rows arrive → pending (waiting spinner)
+    expect(aggregateJobsToRuntime([parent]).n.state).toBe("pending");
+
+    // 2. Shards created and first assigned, none started yet → assigned (waiting spinner)
+    const s0Assigned = mkJob({ job_id: "s0", parent_job_id: "p", state: "assigned", created_ts: 1 });
+    const s1Pending = mkJob({ job_id: "s1", parent_job_id: "p", state: "pending", created_ts: 2 });
+    const s2Pending = mkJob({ job_id: "s2", parent_job_id: "p", state: "pending", created_ts: 3 });
+    expect(aggregateJobsToRuntime([parent, s0Assigned, s1Pending, s2Pending]).n.state).toBe("assigned");
+
+    // 3. First shard finishes (progress 0/3 → 1/3) while next shard is still assigned/pending:
+    //    must stay ``running`` (no spinner flicker between shards).
+    const s0Done = mkJob({ job_id: "s0", parent_job_id: "p", state: "done", started_ts: 10, created_ts: 1 });
+    const s1Assigned = mkJob({ job_id: "s1", parent_job_id: "p", state: "assigned", created_ts: 2 });
+    const handoff = aggregateJobsToRuntime([parent, s0Done, s1Assigned, s2Pending]);
+    expect(handoff.n.state).toBe("running");
+    expect(handoff.n.progress).toEqual({ current: 1, total: 3 });
+
+    // 4. All shards done while parent coordinator is briefly still running before finalising:
+    //    must stay ``running`` until parent transitions to ``done``.
+    const s1Done = mkJob({ job_id: "s1", parent_job_id: "p", state: "done", started_ts: 20, created_ts: 2 });
+    const s2Done = mkJob({ job_id: "s2", parent_job_id: "p", state: "done", started_ts: 30, created_ts: 3 });
+    const preFinal = aggregateJobsToRuntime([parent, s0Done, s1Done, s2Done]);
+    expect(preFinal.n.state).toBe("running");
+    expect(preFinal.n.progress).toEqual({ current: 3, total: 3 });
+
+    // 5. Parent orphaned with no running shard → orphaned (not falsely running or pending).
+    const orphanedParent = mkJob({ job_id: "p", state: "orphaned", expected_shards: 3, created_ts: 0 });
+    expect(aggregateJobsToRuntime([orphanedParent, s0Done, s1Pending]).n.state).toBe("orphaned");
   });
 });

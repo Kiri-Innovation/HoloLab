@@ -33,6 +33,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, ImgHTMLAttributes } from "react";
 import { pLimitPriority } from "../net";
+import { waitUntilNoRunDispatch } from "../runPriority";
 import { usePreviewLoadPriority } from "./previewLoadOrder";
 
 /**
@@ -66,12 +67,16 @@ const RETRY_ICON = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'
 // and separate from the browser's HTTP/1.1 connection ceiling. Raising this
 // would make an already saturated tunnel worse; retries below are jittered by
 // their independent visibility timing instead.
-const loadThumbnail = pLimitPriority(THUMBNAIL_CONCURRENCY, (src: string) => new Promise<boolean>((resolve) => {
-  const image = new Image();
-  image.onload = () => resolve(true);
-  image.onerror = () => resolve(false);
-  image.src = src;
-}));
+const loadThumbnail = pLimitPriority(THUMBNAIL_CONCURRENCY, async (src: string) => {
+  await waitUntilNoRunDispatch();
+  return new Promise<boolean>((resolve) => {
+    const image = new Image() as HTMLImageElement & { fetchPriority?: string };
+    image.fetchPriority = "low";
+    image.onload = () => resolve(true);
+    image.onerror = () => resolve(false);
+    image.src = src;
+  });
+});
 
 export interface LazyThumbProps extends Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> {
   /** The thumbnail URL. Only fetched once the tile becomes visible. */

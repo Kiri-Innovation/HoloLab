@@ -1,4 +1,5 @@
 import { useVideoProgress, videoSliderGesture } from "./VideoProgress";
+import { formatVideoDuration } from "./videoDuration";
 import { mediaVariant, PreviewQualityVideo, SourceLoading, SourceUnavailable } from "./PreviewMedia";
 import { usePreviewIsFullscreen } from "./PreviewFullscreenContext";
 import { binaryImageNames, fetchColmapModelFile, firstBinaryCameraDims, type ColmapFileStem } from "./colmapModelFiles";
@@ -237,6 +238,9 @@ export function Preview({
       ? <ArrayedPaginator baseUrl={baseUrl} handleId={handleId} partial={partial} dimLabels={dimLabels} renderScalar={render} />
       : render(baseUrl);
   }
+  if (spec?.viewer === "k4d" && storage === 'file') {
+    return <K4dPreview url={baseUrl} refreshToken={refreshToken} />;
+  }
   if (spec?.viewer === "splatv" && storage === 'file') {
     return <SplatvPreview url={baseUrl} refreshToken={refreshToken} />;
   }
@@ -374,6 +378,8 @@ export function Preview({
       : baseUrl;
 
   switch (spec.viewer) {
+    case "k4d":
+      return <K4dPreview url={url} refreshToken={refreshToken} />;
     case "ftgsply":
       return <GaussianScenePreview url={url} ftgsPly refreshToken={refreshToken} />;
     case "ply-3dgs":
@@ -1019,15 +1025,91 @@ function humanBytes(n: number | null | undefined): string {
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
-function GaussianScenePreview({ url, staticPly = true, ftgsPly = false, refreshToken = 0 }: { url: string; staticPly?: boolean; ftgsPly?: boolean; refreshToken?: number }) {
+function GaussianScenePreview({ url, staticPly = true, ftgsPly = false, k4d = false, refreshToken = 0 }: { url: string; staticPly?: boolean; ftgsPly?: boolean; k4d?: boolean; refreshToken?: number }) {
   const { viewer_view, viewer_view_loaded, viewer_view_managed, setViewerDefault } = useCanvasContext();
+  const embed = k4d ? 'k4d' : ftgsPly ? 'ftgsply' : 'splatv';
+  const id = k4d ? 'k4d_scene' : ftgsPly ? 'ftgsply_scene' : 'splatv_scene';
+  const title = k4d ? 'K4D 4D Gaussian viewer' : ftgsPly ? 'FreeTimeGS PLY 4D viewer' : staticPly ? '3D Gaussian PLY' : 'SplaTV 4D viewer';
   return <NodeViewerFrame key={url}
-    viewer={{ id: ftgsPly ? 'ftgsply_scene' : 'splatv_scene', title: ftgsPly ? 'FreeTimeGS PLY 4D viewer' : staticPly ? '3D Gaussian PLY' : 'SplaTV 4D viewer', renderer: 'iframe', entry: '', default: true }}
+    viewer={{ id, title, renderer: 'iframe', entry: '', default: true }}
     packName="" packVersion="" assignedNodeId={null} frames={[]} running={false}
-    sceneUrl={`/colmaputil/index.html?embed=${ftgsPly ? 'ftgsply' : 'splatv'}${!ftgsPly && staticPly ? '&format=ply-3dgs' : ''}&src=${encodeURIComponent(url)}${refreshToken ? `&reloadModel=${refreshToken}` : ''}`}
+    sceneUrl={`/colmaputil/index.html?embed=${embed}${!k4d && !ftgsPly && staticPly ? '&format=ply-3dgs' : ''}&src=${encodeURIComponent(url)}${refreshToken ? `&reloadModel=${refreshToken}` : ''}`}
     workflowView={viewer_view} workflowViewLoaded={viewer_view_loaded}
     workflowViewManaged={viewer_view_managed} onWorkflowDefaultChange={setViewerDefault}
   />;
+}
+
+async function fetchK4dHeader(url: string, reload: boolean): Promise<{ gaussianCount: number | null; version: string }> {
+  const HEAD_PROBE = 64 * 1024;
+  const r1 = await resilientFetch(url, { cache: reload ? "no-store" : undefined, headers: { Range: `bytes=0-${HEAD_PROBE - 1}` } });
+  if (!r1.ok && r1.status !== 206) throw new Error(`HTTP ${r1.status}`);
+  let buf = new Uint8Array(await r1.arrayBuffer());
+  if (buf.byteLength < 16) throw new Error("K4D header truncated (< 16 bytes)");
+  const dv0 = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const magic = dv0.getUint32(0, true);
+  if (magic !== 0x3144344b) throw new Error(`invalid K4D magic 0x${magic.toString(16)}`);
+  const vMaj = dv0.getUint16(4, true);
+  const vMin = dv0.getUint16(6, true);
+  const flags = dv0.getUint32(8, true);
+  const mlen = dv0.getUint32(12, true);
+  if (vMaj !== 1) throw new Error(`unsupported K4D major version ${vMaj}`);
+  if (flags !== 0) throw new Error(`unsupported K4D flags 0x${flags.toString(16)}`);
+  if (mlen === 0 || mlen > 16 * 1024 * 1024) throw new Error(`invalid K4D manifest length ${mlen}`);
+  if (16 + mlen > buf.byteLength) {
+    const r2 = await resilientFetch(url, { cache: reload ? "no-store" : undefined, headers: { Range: `bytes=0-${16 + mlen - 1}` } });
+    if (!r2.ok && r2.status !== 206) throw new Error(`HTTP ${r2.status}`);
+    buf = new Uint8Array(await r2.arrayBuffer());
+  }
+  const meta = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buf.subarray(16, 16 + mlen)));
+  if (meta?.format !== "k4d" || meta?.schema_version !== 1) throw new Error("invalid K4D manifest");
+  if (Array.isArray(meta.required_extensions) && meta.required_extensions.length > 0) {
+    throw new Error(`unsupported K4D required_extensions: ${meta.required_extensions.join(", ")}`);
+  }
+  return {
+    gaussianCount: typeof meta.gaussian_count === "number" ? meta.gaussian_count : null,
+    version: `${vMaj}.${vMin}`,
+  };
+}
+
+function K4dPreview({ url, refreshToken = 0 }: { url: string; refreshToken?: number }) {
+  const [state, setState] = useState<
+    | { kind: "loading" }
+    | { kind: "ok" }
+    | { kind: "err"; message: string }
+  >({ kind: "loading" });
+  const reconnectTick = useReconnectTick();
+  const retry = useRetryTick();
+
+  useEffect(() => {
+    let cancelled = false;
+    setState({ kind: "loading" });
+    (async () => {
+      try {
+        await fetchK4dHeader(url, refreshToken > 0);
+        if (!cancelled) setState({ kind: "ok" });
+      } catch (e) {
+        if (!cancelled) setState({ kind: "err", message: (e as Error).message });
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [url, refreshToken, reconnectTick, retry.tick]);
+
+  if (state.kind === "loading") return <div style={PREVIEW_SHELL}><Status text="decoding k4d header…" kind="loading" /></div>;
+  if (state.kind === "err") {
+    return (
+      <div style={PREVIEW_SHELL}>
+        <Status text={`load failed: ${state.message}`} kind="error" />
+        <div style={{ textAlign: "center", marginTop: 4 }}>
+          <RetryLink onRetry={retry.bump} />
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div style={PREVIEW_SHELL}>
+      <GaussianScenePreview url={url} staticPly={false} k4d refreshToken={refreshToken} />
+    </div>
+  );
 }
 
 function SplatvPreview({ url, refreshToken = 0 }: { url: string; refreshToken?: number }) {
@@ -1338,6 +1420,7 @@ interface VideoArraySync {
   pause: () => void;
   togglePlay: () => void;
   seek: (t: number) => void;
+  reset: () => void;
 }
 
 function useVideoArraySync(): VideoArraySync {
@@ -1357,9 +1440,37 @@ function useVideoArraySync(): VideoArraySync {
 
   const refs = useRef<Map<string, HTMLVideoElement>>(new Map());
 
+  const reportDuration = useCallback((id: string, d: number) => {
+    if (!Number.isFinite(d) || d <= 0) {
+      setDurations((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      return;
+    }
+    setDurations((prev) => (prev[id] === d ? prev : { ...prev, [id]: d }));
+  }, []);
+
+  const reset = useCallback(() => {
+    playingRef.current = false;
+    currentTimeRef.current = 0;
+    durationRef.current = 0;
+    setPlaying(false);
+    setCurrentTime(0);
+    setDurations({});
+  }, []);
+
   const register = useCallback((id: string, el: HTMLVideoElement | null) => {
     if (el === null) {
       refs.current.delete(id);
+      setDurations((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
       return;
     }
     const prev = refs.current.get(id);
@@ -1375,6 +1486,11 @@ function useVideoArraySync(): VideoArraySync {
     // between two frames." The instrumented diagnostic saw 1583
     // writes in 3 s of "playback" on a single tile.
     if (prev === el) return;
+    if (Number.isFinite(el.duration) && el.duration > 0) {
+      reportDuration(id, el.duration);
+    } else {
+      reportDuration(id, Number.NaN);
+    }
     // Only sync the fresh element's currentTime if it has drifted
     // meaningfully. Autoplay-blocked mounts land with currentTime=0
     // and shared state might already be several seconds in, in
@@ -1393,12 +1509,7 @@ function useVideoArraySync(): VideoArraySync {
     } else {
       el.pause();
     }
-  }, []);
-
-  const reportDuration = useCallback((id: string, d: number) => {
-    if (!Number.isFinite(d) || d <= 0) return;
-    setDurations((prev) => (prev[id] === d ? prev : { ...prev, [id]: d }));
-  }, []);
+  }, [reportDuration]);
 
   const reportMasterTime = useCallback((t: number) => {
     setCurrentTime(t);
@@ -1484,6 +1595,7 @@ function useVideoArraySync(): VideoArraySync {
   }, []);
 
   const duration = useMemo(() => {
+    if (ZOOM_REF_ID in durations) return durations[ZOOM_REF_ID];
     const vals = Object.values(durations);
     return vals.length === 0 ? 0 : Math.max(...vals);
   }, [durations]);
@@ -1501,6 +1613,7 @@ function useVideoArraySync(): VideoArraySync {
     pause,
     togglePlay,
     seek,
+    reset,
   };
 }
 
@@ -1547,13 +1660,15 @@ function VideoGridPreview({
   );
 
   const sync = useVideoArraySync();
+  const { reset: resetSync } = sync;
   const [zoomedIdx, setZoomedIdx] = useState<number | null>(null);
   const [hovered, setHovered] = useState(false);
 
   // Reset zoom + sync when the entry set changes (e.g. handle switch).
   useEffect(() => {
     setZoomedIdx(null);
-  }, [handleId]);
+    resetSync();
+  }, [handleId, baseUrl, resetSync]);
 
   // Esc key exits zoom mode without needing to reach the ← pill.
   useEffect(() => {
@@ -1768,6 +1883,12 @@ function VideoTile({ baseUrl, entry, isMaster, sync, onZoom, label, showResoluti
             const el = e.currentTarget;
             syncRef.current.reportDuration(entry.name, el.duration);
           }}
+          onDurationChange={(e) => {
+            syncRef.current.reportDuration(entry.name, e.currentTarget.duration);
+          }}
+          onEmptied={() => {
+            syncRef.current.reportDuration(entry.name, Number.NaN);
+          }}
           onTimeUpdate={
             isMaster
               ? (e) => syncRef.current.reportMasterTime(e.currentTarget.currentTime)
@@ -1880,6 +2001,8 @@ function ZoomOverlay({
         playsInline
         preload="metadata"
         onLoadedMetadata={(e) => syncRef.current.reportDuration(ZOOM_REF_ID, e.currentTarget.duration)}
+        onDurationChange={(e) => syncRef.current.reportDuration(ZOOM_REF_ID, e.currentTarget.duration)}
+        onEmptied={() => syncRef.current.reportDuration(ZOOM_REF_ID, Number.NaN)}
         // Zoom is master while active — see VideoGridPreview render.
         onTimeUpdate={(e) => syncRef.current.reportMasterTime(e.currentTarget.currentTime)}
         onEnded={() => syncRef.current.reportEnded()}
@@ -2134,12 +2257,17 @@ function VideoArrayControls({ sync }: ControlsProps) {
         style={{
           fontFamily: "var(--font-mono)",
           fontVariantNumeric: "tabular-nums",
-          minWidth: 78,
+          minWidth: 92,
+          whiteSpace: "nowrap",
+          flexShrink: 0,
           textAlign: "right",
           color: "var(--inverse-muted)",
         }}
       >
-        {formatTime(sync.currentTime)} / {formatTime(sync.duration)}
+        {formatTime(sync.currentTime)} /{" "}
+        <span data-hl-video-duration="" aria-label="视频总时长">
+          {formatVideoDuration(sync.duration)}
+        </span>
       </span>
     </div>
   );

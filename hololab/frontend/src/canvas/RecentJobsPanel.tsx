@@ -10,10 +10,13 @@ import type { NodeRuntime } from "./AlgorithmNode";
 import { JobStateMarker } from "../ui/JobStateMarker";
 import { CopyRefButton } from "./CopyRefButton";
 import { JobLogModal } from "./JobLogModal";
+import { ScopeFilter, type PanelScope } from "./ScopeFilter";
 import "./recent-jobs.css";
 
 export interface RecentJobRow {
   job_id: string;
+  snapshot_id?: string | null;
+  case_id?: string | null;
   algorithm_name: string;
   algorithm_version: string;
   state: string;
@@ -45,6 +48,12 @@ export interface RecentJobsPanelProps {
   onSelectGraphNode: (graphNodeId: string) => void;
   currentWorkflowId: string | null;
   scoped?: boolean;
+  scope?: PanelScope;
+  onScopeChange?: (next: PanelScope) => void;
+  selectedCaseId?: string;
+  selectedCaseName?: string;
+  caseNames?: Readonly<Record<string, string>>;
+  loading?: boolean;
 }
 
 function formatElapsed(start: number, end: number): string {
@@ -95,12 +104,24 @@ const STOPPABLE = new Set(["running", "assigned", "pending", "orphaned"]);
 // SnapshotJob[]; extracting a shared helper would force both files to
 // depend on a union type they otherwise don't need. If a third caller
 // shows up, promote to a shared utility.
-function aggregateGroupState(parent: RecentJobRow, shards: RecentJobRow[]): string {
+function hasShardExecutionStarted(
+  job: Pick<RecentJobRow, "state" | "started_ts" | "progress">,
+): boolean {
+  return (
+    job.state === "running" ||
+    job.state === "done" ||
+    (job.started_ts != null && Number.isFinite(job.started_ts) && job.started_ts > 0) ||
+    (job.progress != null && job.progress.current > 0)
+  );
+}
+
+export function aggregateGroupState(parent: RecentJobRow, shards: RecentJobRow[]): string {
   const all = [parent, ...shards];
   let hasFailed = false;
   let hasRunning = false;
   let hasAssigned = false;
   let hasPending = false;
+  let hasStartedExecution = false;
   let firstNonDone: string | null = null;
   let allDone = true;
   for (const j of all) {
@@ -112,6 +133,7 @@ function aggregateGroupState(parent: RecentJobRow, shards: RecentJobRow[]): stri
     if (shard.state === "running") hasRunning = true;
     else if (shard.state === "assigned") hasAssigned = true;
     else if (shard.state === "pending") hasPending = true;
+    if (hasShardExecutionStarted(shard)) hasStartedExecution = true;
   }
   // A regular job is its own execution row; a fan-out parent is only a
   // coordinator, so its RUNNING transition is not proof that a shard has
@@ -120,6 +142,7 @@ function aggregateGroupState(parent: RecentJobRow, shards: RecentJobRow[]): stri
     hasRunning ||= parent.state === "running";
     hasAssigned ||= parent.state === "assigned";
     hasPending ||= parent.state === "pending";
+    if (hasShardExecutionStarted(parent)) hasStartedExecution = true;
   }
   if (hasRunning || hasAssigned || hasPending) {
     // Parent-terminal guard — mirror of
@@ -130,10 +153,17 @@ function aggregateGroupState(parent: RecentJobRow, shards: RecentJobRow[]): stri
     // at t+8m47s with 5 shards stranded PENDING, the panel row read
     // "1h 24m" and rising until refresh.
     if (TERMINAL.has(parent.state)) return parent.state;
-    if (hasRunning) return "running";
+    if (parent.state === "orphaned" && !hasRunning) return "orphaned";
+    // Mirror ``aggregateStates``: once shard execution has begun, keep
+    // ``running`` across inter-shard handoffs so progress updates do not
+    // flash the group marker back to the waiting spinner.
+    if (hasRunning || hasStartedExecution) return "running";
     return hasAssigned ? "assigned" : "pending";
   }
-  if (parent.expected_shards && !TERMINAL.has(parent.state)) return "pending";
+  if (parent.expected_shards && !TERMINAL.has(parent.state)) {
+    if (parent.state === "orphaned") return "orphaned";
+    return hasStartedExecution ? "running" : "pending";
+  }
   if (hasFailed) return "failed";
   if (allDone) return "done";
   return firstNonDone ?? "done";
@@ -215,6 +245,8 @@ function buildEntries(rows: RecentJobRow[]): Entry[] {
       const maxTs = shards.reduce((m, s) => Math.max(m, s.updated_ts), 0);
       const synthetic: RecentJobRow = {
         job_id: parentId,
+        snapshot_id: anyS.snapshot_id ?? null,
+        case_id: anyS.case_id ?? null,
         algorithm_name: anyS.algorithm_name,
         algorithm_version: anyS.algorithm_version,
         state: synthState,
@@ -282,19 +314,29 @@ export function RecentJobsPanel({
   onSelectGraphNode,
   currentWorkflowId,
   scoped = false,
+  scope = "all",
+  onScopeChange,
+  selectedCaseId,
+  selectedCaseName,
+  caseNames,
+  loading = false,
 }: RecentJobsPanelProps) {
+  const activeCaseName =
+    selectedCaseName ?? (selectedCaseId ? caseNames?.[selectedCaseId] ?? selectedCaseId : undefined);
+  const showCaseBadges = Boolean(currentWorkflowId && onScopeChange && scope === "all");
   // Scope to the currently-loaded workflow when one is selected; otherwise
   // just show the newest handful across everything. Memoised so the
   // stable reference lets the auto-expand effect fire only on real changes.
   // Cap by ENTRY count after grouping (25 entries), not by raw row count —
   // otherwise a fan-out with 21 shards would eat the whole panel budget
   // even though it collapses to a single row.
-  const entries = useMemo(() => {
-    const scoped = currentWorkflowId
+  const allEntries = useMemo(() => {
+    const filtered = currentWorkflowId
       ? jobs.filter((j) => j.job_id && jobIsInWorkflow(j, currentWorkflowId))
       : jobs;
-    return buildEntries(scoped).slice(0, 25);
+    return buildEntries(filtered);
   }, [jobs, currentWorkflowId]);
+  const entries = useMemo(() => allEntries.slice(0, 25), [allEntries]);
 
   // Live clock — ticks every second while anything on-screen is running
   // (single rows OR any job inside a group). Interval tears down when
@@ -425,9 +467,19 @@ export function RecentJobsPanel({
     if (!stopAllConfirm) return;
     setStopAllConfirm({ ...stopAllConfirm, running: true, error: null });
     try {
-      if (scoped) {
-        await Promise.all(jobs.filter(job => STOPPABLE.has(job.state) && !job.parent_job_id)
-          .map(job => cancelJob(job.job_id)));
+      if (scoped || currentWorkflowId) {
+        const rootIds = new Set<string>();
+        for (const entry of allEntries) {
+          if (entry.kind === "single") {
+            if (STOPPABLE.has(entry.job.state)) rootIds.add(entry.job.job_id);
+          } else if (
+            STOPPABLE.has(entry.parent.state) ||
+            entry.shards.some((s) => STOPPABLE.has(s.state))
+          ) {
+            rootIds.add(entry.parent.job_id);
+          }
+        }
+        await Promise.all(Array.from(rootIds).map((id) => cancelJob(id)));
       } else await cancelAllJobs();
       setStopAllConfirm(null);
     } catch (err) {
@@ -438,8 +490,12 @@ export function RecentJobsPanel({
     }
   };
 
+  const showHeader = Boolean((currentWorkflowId && onScopeChange) || liveCount > 0);
+
   return (
     <div className="hl-recent-jobs"
+      data-hl-jobs-scope={scope}
+      data-hl-jobs-count={String(allEntries.length)}
       style={{
         overflow: "auto",
         height: "100%",
@@ -447,66 +503,103 @@ export function RecentJobsPanel({
         color: "var(--text-body)",
       }}
     >
-      <div className="hl-jobs-heading">
-        <span>Recent jobs</span>
-        {currentWorkflowId && <span className="hl-jobs-scope">Current workflow</span>}
-        {liveCount > 0 && (
-          <button
-            type="button"
-            data-hl-stop-all=""
-            onClick={() =>
-              setStopAllConfirm({
-                count: liveCount,
-                running: false,
-                error: null,
-              })
-            }
-            data-tooltip="停止全部任务" aria-label="停止全部任务" aria-description={`Stop all live jobs (${liveCount})`}
-            style={{
-              marginLeft: "auto",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 4,
-              padding: "2px 6px",
-              fontSize: 10,
-              fontWeight: 500,
-              whiteSpace: "nowrap",
-              color: "var(--error, #e05a5a)",
-              background: "transparent",
-              border: "1px solid var(--border)",
-              borderRadius: "var(--radius-sm)",
-              cursor: "pointer",
-              transition:
-                "background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease)",
-            }}
-            onMouseEnter={(e) => {
-              e.currentTarget.style.background = "var(--error-soft)";
-              e.currentTarget.style.borderColor = "var(--error, #e05a5a)";
-            }}
-            onMouseLeave={(e) => {
-              e.currentTarget.style.background = "transparent";
-              e.currentTarget.style.borderColor = "var(--border)";
-            }}
-          >
-            <svg
-              width="8"
-              height="8"
-              viewBox="0 0 10 10"
-              fill="currentColor"
-              aria-hidden
+      {showHeader && (
+        <div className="hl-jobs-heading">
+          {currentWorkflowId && onScopeChange && (
+            <ScopeFilter
+              panel="jobs"
+              scope={scope}
+              onChange={onScopeChange}
+              caseName={activeCaseName}
+              caseAvailable={Boolean(selectedCaseId)}
+              ariaLabel="Jobs 筛选范围"
+            />
+          )}
+          {liveCount > 0 && (
+            <button
+              type="button"
+              data-hl-stop-all=""
+              onClick={() =>
+                setStopAllConfirm({
+                  count: liveCount,
+                  running: false,
+                  error: null,
+                })
+              }
+              data-tooltip="停止全部任务" aria-label="停止全部任务" aria-description={`Stop all live jobs (${liveCount})`}
+              style={{
+                marginLeft: "auto",
+                alignSelf: "center",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+                height: "var(--control-h-sm)",
+                padding: "0 6px",
+                fontSize: 10,
+                fontWeight: 500,
+                whiteSpace: "nowrap",
+                color: "var(--error, #e05a5a)",
+                background: "transparent",
+                border: "1px solid var(--border)",
+                borderRadius: "var(--radius-sm)",
+                cursor: "pointer",
+                transition:
+                  "background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease)",
+              }}
+              onMouseEnter={(e) => {
+                e.currentTarget.style.background = "var(--error-soft)";
+                e.currentTarget.style.borderColor = "var(--error, #e05a5a)";
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.background = "transparent";
+                e.currentTarget.style.borderColor = "var(--border)";
+              }}
             >
-              <rect x="1" y="1" width="8" height="8" rx="1" />
-            </svg>
-            {liveCount}
-          </button>
-        )}
-      </div>
-      {entries.length === 0 && (
+              <svg
+                width="8"
+                height="8"
+                viewBox="0 0 10 10"
+                fill="currentColor"
+                aria-hidden
+              >
+                <rect x="1" y="1" width="8" height="8" rx="1" />
+              </svg>
+              {liveCount}
+            </button>
+          )}
+        </div>
+      )}
+      {loading && entries.length === 0 && (
         <div
+          data-hl-jobs-loading=""
           style={{ padding: 16, color: "var(--text-subtle)", fontSize: "var(--fs-sm)" }}
         >
-          No jobs yet.
+          Loading…
         </div>
+      )}
+      {!loading && entries.length === 0 && (
+        scope === "case" && onScopeChange ? (
+          <div
+            data-hl-jobs-empty="case"
+            style={{ padding: 16, color: "var(--text-subtle)", fontSize: "var(--fs-sm)" }}
+          >
+            <div>当前 Case{activeCaseName ? `（${activeCaseName}）` : ""}暂无任务。</div>
+            <button
+              type="button"
+              className="hl-scope-empty-switch"
+              onClick={() => onScopeChange("all")}
+            >
+              查看本工作流全部
+            </button>
+          </div>
+        ) : (
+          <div
+            data-hl-jobs-empty={scope}
+            style={{ padding: 16, color: "var(--text-subtle)", fontSize: "var(--fs-sm)" }}
+          >
+            No jobs yet.
+          </div>
+        )
       )}
       {entries.map((entry) => {
         if (entry.kind === "single") {
@@ -519,6 +612,8 @@ export function RecentJobsPanel({
               onOpenLog={setOpenLog}
               onRequestStop={handleRequestStop}
               pending={pendingStops.has(entry.job.job_id)}
+              showCaseBadge={showCaseBadges}
+              caseNames={caseNames}
             />
           );
         }
@@ -549,6 +644,8 @@ export function RecentJobsPanel({
             onOpenLog={setOpenLog}
             onRequestStop={handleRequestStop}
             pendingIds={pendingStops}
+            showCaseBadge={showCaseBadges}
+            caseNames={caseNames}
           />
         );
       })}
@@ -560,6 +657,13 @@ export function RecentJobsPanel({
       {stopAllConfirm && (
         <StopAllConfirmModal
           count={stopAllConfirm.count}
+          scopeLabel={
+            currentWorkflowId
+              ? scope === "case"
+                ? `当前 Case${activeCaseName ? `（${activeCaseName}）` : ""}`
+                : "本工作流"
+              : "全部"
+          }
           running={stopAllConfirm.running}
           error={stopAllConfirm.error}
           onCancel={() => setStopAllConfirm(null)}
@@ -577,12 +681,14 @@ export function RecentJobsPanel({
 // idle; clicking the backdrop cancels while idle.
 function StopAllConfirmModal({
   count,
+  scopeLabel = "全部",
   running,
   error,
   onCancel,
   onConfirm,
 }: {
   count: number;
+  scopeLabel?: string;
   running: boolean;
   error: string | null;
   onCancel: () => void;
@@ -649,7 +755,7 @@ function StopAllConfirmModal({
                 color: "var(--text)",
               }}
             >
-              停止全部正在跑的 job
+              停止{scopeLabel}正在跑的 job
             </div>
             <div
               style={{
@@ -898,6 +1004,36 @@ type OpenLogState = {
 } | null;
 type SetOpenLog = React.Dispatch<React.SetStateAction<OpenLogState>>;
 
+function JobAttributionBadge({
+  caseId,
+  caseNames,
+}: {
+  caseId?: string | null;
+  caseNames?: Readonly<Record<string, string>>;
+}) {
+  if (caseId) {
+    const label = caseNames?.[caseId] ?? caseId.slice(0, 8);
+    return (
+      <span
+        className="hl-scope-badge hl-scope-badge--case hl-job-case-badge"
+        data-hl-job-case-badge={caseId}
+        title={`Case：${label}`}
+      >
+        {label}
+      </span>
+    );
+  }
+  return (
+    <span
+      className="hl-scope-badge hl-scope-badge--legacy hl-job-case-badge"
+      data-hl-job-legacy=""
+      title="无 Case 归属的历史任务"
+    >
+      无 Case
+    </span>
+  );
+}
+
 // One flat row — used for both stand-alone jobs and, indented, for a
 // group's expanded shard rows. ``indent`` shifts the leading dot column
 // so shard rows read as visually nested under their parent.
@@ -910,6 +1046,8 @@ function SingleJobRow({
   pending,
   label,
   indent,
+  showCaseBadge,
+  caseNames,
 }: {
   job: RecentJobRow;
   now: number;
@@ -919,10 +1057,15 @@ function SingleJobRow({
   pending: boolean;
   label?: string;
   indent?: boolean;
+  showCaseBadge?: boolean;
+  caseNames?: Readonly<Record<string, string>>;
 }) {
   return (
     <div
       className={`hl-job-row${indent ? " hl-job-row--shard" : ""}`}
+      data-hl-job-row=""
+      data-hl-job-id={job.job_id}
+      data-hl-job-case-id={job.case_id ?? ""}
       onClick={() => job.graph_node_id && onSelectGraphNode(job.graph_node_id)}
       aria-description={job.job_id}
       onMouseEnter={(e) => {
@@ -952,6 +1095,9 @@ function SingleJobRow({
           >
             v{job.algorithm_version}
           </span>
+        )}
+        {!indent && showCaseBadge && (
+          <JobAttributionBadge caseId={job.case_id} caseNames={caseNames} />
         )}
       </div>
       <div
@@ -1032,6 +1178,8 @@ function GroupJobRow({
   onOpenLog,
   onRequestStop,
   pendingIds,
+  showCaseBadge,
+  caseNames,
 }: {
   parent: RecentJobRow;
   shards: RecentJobRow[];
@@ -1044,6 +1192,8 @@ function GroupJobRow({
   onOpenLog: SetOpenLog;
   onRequestStop: (job: RecentJobRow, aggregateLabel?: string) => void;
   pendingIds: Set<string>;
+  showCaseBadge?: boolean;
+  caseNames?: Readonly<Record<string, string>>;
 }) {
   const state = aggregateGroupState(parent, shards);
   const elapsed = groupElapsed(parent, shards, state, now);
@@ -1102,6 +1252,10 @@ function GroupJobRow({
     <>
       <div
         className="hl-job-row"
+        data-hl-job-row=""
+        data-hl-job-group="true"
+        data-hl-job-id={parent.job_id}
+        data-hl-job-case-id={parent.case_id ?? ""}
         onClick={onToggleExpand}
         aria-description={parent.job_id}
         onMouseEnter={(e) => {
@@ -1162,6 +1316,9 @@ function GroupJobRow({
           >
             ×{isBatched ? elementsTotal : total}
           </span>
+          {showCaseBadge && (
+            <JobAttributionBadge caseId={parent.case_id} caseNames={caseNames} />
+          )}
         </div>
         <div
           style={{

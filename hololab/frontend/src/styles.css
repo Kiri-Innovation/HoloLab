@@ -720,6 +720,16 @@ a:hover { text-decoration: underline; }
 }
 
 .hl-workflow-devices { display: grid; gap: 10px; padding: 14px; border-bottom: 1px solid var(--border); }
+.hl-workflow-storage { display: grid; gap: 8px; padding: 14px; border-bottom: 1px solid var(--border); }
+.hl-workflow-storage-hint { margin: 0; font-size: 11px; color: var(--text-muted); line-height: 1.4; }
+.hl-workflow-storage-ok { font-size: 11px; color: var(--text-muted); overflow-wrap: anywhere; }
+.hl-storage-node-row { display: grid; gap: 4px; }
+.hl-storage-node-meta { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.hl-storage-node-name { font-weight: 500; }
+.hl-storage-node-badge { font-size: 11px; color: var(--text-muted); padding: 1px 6px; border-radius: 999px; border: 1px solid var(--border); }
+.hl-storage-input-row { display: flex; gap: 6px; align-items: center; }
+.hl-storage-input-row input { flex: 1 1 auto; min-width: 0; font-family: var(--font-mono, monospace); font-size: 12px; }
+.hl-storage-input-row button { flex: 0 0 auto; white-space: nowrap; }
 .hl-device-row { display: grid; grid-template-columns: minmax(60px, 1fr) minmax(0, 2fr); align-items: center; gap: 8px; }
 .hl-device-row select { min-width: 0; width: 100%; }
 .hl-compute-assignment output { overflow-wrap: anywhere; color: var(--text-muted); }

@@ -66,8 +66,24 @@ export function mergeParameterPatch(pack: Pick<CatalogPack, "name" | "version"> 
 }
 
 
+const BINDABLE_TYPES = new Set(["path", "int", "float", "bool", "string", "code"]);
+
+const VARIABLE_TYPE_LABELS: Record<string, string> = {
+  path: "路径",
+  int: "整数",
+  float: "浮点数",
+  bool: "布尔",
+  string: "字符串",
+  code: "代码",
+};
+
 export function matchingVariables(variables: VariableDeclarations, type: string) {
-  return Object.entries(variables).filter(([, declaration]) => declaration.type === type).map(([name]) => name);
+  return Object.entries(variables)
+    .filter(([, declaration]) =>
+      declaration.type === type ||
+      ((type === "string" || type === "code") && (declaration.type === "string" || declaration.type === "code")),
+    )
+    .map(([name]) => name);
 }
 
 /** Binding changes never overwrite params: switching back restores the inline editor. */
@@ -77,7 +93,7 @@ export function PackParameterField(props: Parameters<typeof InlinePackParameterF
 }) {
   const { variables = {}, binding, onBindingChange, effectiveValue } = props;
   const type = props.pack.params[props.name].type;
-  if (!onBindingChange || (type !== "path" && type !== "int" && type !== "float") || props.names.length !== 1) {
+  if (!onBindingChange || !BINDABLE_TYPES.has(type) || props.names.length !== 1) {
     return InlinePackParameterField(props);
   }
   const choices = matchingVariables(variables, type);
@@ -102,7 +118,7 @@ export function PackParameterField(props: Parameters<typeof InlinePackParameterF
           {choices.map(variable => <option key={variable} value={variable}>→ {variable}</option>)}
         </select>
         {!choices.includes(binding ?? "") && <p role="status">{binding ? "声明缺失或类型不匹配；请重新选择。" : "尚未选择变量。"}</p>}
-        {!choices.length && <p>请在工作流变量中添加 {type === "int" ? "整数" : type === "float" ? "浮点数" : "路径"} 变量。</p>}
+        {!choices.length && <p>请在工作流变量中添加 {VARIABLE_TYPE_LABELS[type] ?? type} 变量。</p>}
         <details><summary>解析值{effectiveValue === undefined ? " · 尚未解析" : ""}</summary>{text}</details>
       </div> : <InlinePackParameterField {...props} />}
     </div>

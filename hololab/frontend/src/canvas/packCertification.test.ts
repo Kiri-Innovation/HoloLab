@@ -32,12 +32,21 @@ it.each<[string, CatalogPack["central"]]>([
   expect(packCertification({ name: "community/foo", central })).toBeNull();
 });
 
-it("certifies built-in packs without a registry release", () => {
+it("certifies built-in packs and authentic intrinsics without a registry release", () => {
   expect(packCertification({ name: "builtin/frame-extraction", central: { state: "absent" } }))
     .toBe("builtin");
+  expect(packCertification({ name: "builtin/get-index", manifest_hash: "abc123", central: { state: "absent" } }))
+    .toBe("builtin");
+  expect(packCertification({ name: "@builtin/if", manifest_hash: "if-v1" })).toBe("builtin");
+  expect(packCertification({ name: "@builtin/array-assemble", manifest_hash: "builtin-v1" })).toBe("builtin");
+  expect(packCertification({ name: "@builtin/constant-float-array", manifest_hash: "constant-v1" })).toBe("builtin");
+  // Arbitrary @builtin/* names or missing/mismatched builtin packs must NOT be certified.
+  expect(packCertification({ name: "@builtin/fake-custom" })).toBeNull();
+  expect(packCertification({ name: "builtin/get-index", manifest_hash: "" })).toBeNull();
+  expect(packCertification({ name: "builtin/get-index", manifest_hash: "abc", central: { ...activeRelease, state: "differs" } })).toBeNull();
 });
 
 it("explains why each certified distribution is reproducible", () => {
-  expect(certificationMessage("builtin")).toBe("内置算法：随 HoloLab 提供，结果可复现");
+  expect(certificationMessage("builtin")).toBe("已发布（随 HoloLab 内置）");
   expect(certificationMessage("community")).toBe("社区发行版本：与注册表发布内容一致，结果可复现");
 });

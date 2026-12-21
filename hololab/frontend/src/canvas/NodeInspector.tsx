@@ -1,5 +1,6 @@
 import { InlineInputEditor, unconnectedInputs } from "./InlineInputEditor";
 import { isConstantName } from "./constants";
+import { isIfName } from "./conditional";
 // Compact right-sidebar parameter editor. Changes use the existing draft autosave.
 
 import { useId, useState, useRef, useEffect, useLayoutEffect, type ReactNode, type CSSProperties } from "react";
@@ -12,6 +13,7 @@ import { ParameterPinButton } from "./ParameterPinButton";
 import { parameterPinKey } from "./parameterPins";
 import { parameterDifferences, parameterDifferenceText } from "./parameterDifferences";
 import { NodeCommentField } from "./NodeCommentBanner";
+import { certificationMessage, packCertification } from "./packCertification";
 
 // Capture on page load, like NodeViewerFrame: workflow navigation can rewrite the URL.
 const DEBUG_PARAMETERS = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("debug") === "1";
@@ -114,6 +116,7 @@ export function NodeInspector({
         }
       : { label: "未声明环境", title: "包未声明 runtime.env" };
 
+  const certification = packCertification(pack);
   const pin = (names: string[]) => onTogglePin ? <ParameterPinButton names={names}
     algorithmKey={parameterPinKey(pack)} pinned={pinnedParams} onToggle={onTogglePin} /> : null;
 
@@ -159,6 +162,20 @@ export function NodeInspector({
             >
               {pack.name}
             </div>
+            {certification && (
+              <span
+                data-hl-certified=""
+                role="img"
+                title={certificationMessage(certification)}
+                aria-label={certificationMessage(certification)}
+                style={{ color: "var(--status-success)", display: "inline-flex", flex: "0 0 auto", alignSelf: "center" }}
+              >
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M8 1.5 13 3.25v3.8c0 3.15-1.98 5.9-5 7.28-3.02-1.38-5-4.13-5-7.28v-3.8L8 1.5Z" />
+                  <path d="m5.35 7.85 1.7 1.55 3.6-4.15" />
+                </svg>
+              </span>
+            )}
             <div
               style={{
                 fontFamily: "var(--font-mono)",
@@ -177,7 +194,38 @@ export function NodeInspector({
         value={selected.comment ?? ""}
         onChange={(comment) => onChange({ comment })}
       />
-      {!isConstantName(pack.name) && assignment && <section className="hl-inspector-execution" aria-label="Run on">
+      {isIfName(pack.name) && selected.conditional && (
+        <section className="hl-inspector-execution" aria-label="IF routing" data-hl-inspector-if-routing="">
+          <h3 style={SECTION_TITLE}>Routing</h3>
+          <div style={{ fontSize: "var(--fs-xs)", color: "var(--text-muted)", lineHeight: 1.5 }}>
+            {selected.conditional.status === "error" ? (
+              <div role="alert" style={{ color: "var(--status-failed)" }}>
+                条件错误：{selected.conditional.error || "条件表达式无效"}
+              </div>
+            ) : selected.conditional.status === "pending" ? (
+              <div>
+                当前 Case 选路：<strong>待刷新</strong>
+                <span>（点击节点标题栏 ↻ 刷新选择，或直接执行下游/整图时自动按需解析）</span>
+              </div>
+            ) : (
+              <div>
+                当前 Case 选路：<strong>{selected.conditional.selected_port ?? "待刷新"}</strong>
+                {selected.conditional.resolved_source && (
+                  <span> · 来源 <code>{selected.conditional.resolved_source.node_id.slice(0, 8)}.{selected.conditional.resolved_source.port}</code></span>
+                )}
+              </div>
+            )}
+            {selected.conditional.referenced_variables.length > 0 && (
+              <div style={{ fontFamily: "var(--font-mono)", marginTop: 4 }}>
+                {selected.conditional.referenced_variables
+                  .map(v => `${v}=${JSON.stringify(selected.conditional!.referenced_values[v])}`)
+                  .join(" · ")}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+      {!isConstantName(pack.name) && !isIfName(pack.name) && assignment && <section className="hl-inspector-execution" aria-label="Run on">
         <h3 style={SECTION_TITLE}>Run on</h3>
         {assignment}
         <div className="hl-inspector-environment" data-tooltip={environment.title} data-tooltip-delay="150" data-tooltip-placement="below" data-tooltip-align="left" tabIndex={0}>

@@ -45,6 +45,7 @@ import { isConstantName, constantSignature } from "./constants";
 import type { GraphEdge, GraphNode, SnapshotJob, WorkflowGraph } from "../wire";
 import type { NodeRuntime } from "./AlgorithmNode";
 import { isAlgorithmGraphNode } from "./nodeMeta";
+import { isPortalGraphNode, portalVirtualLinksFromGraph, semanticIncomingEdgeKey } from "./portals";
 
 const IN_FLIGHT = new Set(["pending", "assigned", "running"]);
 
@@ -64,16 +65,17 @@ export interface NodeStaleness {
 }
 
 // Stable inbound-edge fingerprint per target node: sorted set of
-// (source, sourceHandle, targetHandle) so edge id / reorder churn
-// doesn't show up as a diff. Mirrors diffGraphs.ts::edgeKey minus the
-// ``target`` (we're already partitioning by target).
-function inboundKey(e: GraphEdge): string {
-  return `${e.source}\0${e.sourceHandle}\0${e.targetHandle}`;
-}
-
-function inboundSet(edges: readonly GraphEdge[], target: string): string {
+// portal-resolved (source, sourceHandle, targetHandle) so edge id, reorder
+// churn, and equivalent portal rewiring don't show up as a diff.
+function inboundSet(
+  nodes: readonly GraphNode[],
+  edges: readonly GraphEdge[],
+  target: string,
+): string {
   const keys: string[] = [];
-  for (const e of edges) if (e.target === target) keys.push(inboundKey(e));
+  for (const e of edges) {
+    if (e.target === target) keys.push(semanticIncomingEdgeKey(nodes, edges, e));
+  }
   keys.sort();
   return keys.join("|");
 }
@@ -126,7 +128,9 @@ function paramsAndAlgoReasons(
 function selfDirtyReasons(
   dn: GraphNode,
   sn: GraphNode | null,
+  draftNodes: readonly GraphNode[],
   draftEdges: readonly GraphEdge[],
+  snapNodes: readonly GraphNode[],
   snapEdges: readonly GraphEdge[],
   _packDefaults: PackDefaults,
   portDefaults: PackDefaults,
@@ -152,7 +156,7 @@ function selfDirtyReasons(
   if (dPar !== sPar) reasons.push(`并行度: ${sPar} → ${dPar}`);
 
 
-  if (inboundSet(draftEdges, dn.id) !== inboundSet(snapEdges, sn.id)) {
+  if (inboundSet(draftNodes, draftEdges, dn.id) !== inboundSet(snapNodes, snapEdges, sn.id)) {
     reasons.push("输入连线已改");
   }
   return reasons;
@@ -185,6 +189,10 @@ function buildPreds(nodes: readonly GraphNode[], edges: readonly GraphEdge[]): M
     const bucket = preds.get(e.target);
     if (bucket) bucket.push(e.source);
   }
+  for (const link of portalVirtualLinksFromGraph(nodes)) {
+    const bucket = preds.get(link.target);
+    if (bucket) bucket.push(link.source);
+  }
   return preds;
 }
 
@@ -201,6 +209,12 @@ export function topoOrder(nodes: readonly GraphNode[], edges: readonly GraphEdge
   for (const e of edges) {
     indeg.set(e.target, (indeg.get(e.target) ?? 0) + 1);
     succ.get(e.source)?.push(e.target);
+  }
+  for (const link of portalVirtualLinksFromGraph(nodes)) {
+    if (indeg.has(link.target) && succ.has(link.source)) {
+      indeg.set(link.target, (indeg.get(link.target) ?? 0) + 1);
+      succ.get(link.source)?.push(link.target);
+    }
   }
   const q: string[] = [];
   for (const [id, d] of indeg) if (d === 0) q.push(id);
@@ -257,9 +271,20 @@ export function computeStaleness(
   const draftById = new Map<string, GraphNode>(draftNodes.map((n) => [n.id, n]));
 
   const changedConstants = new Set<string>();
+  const dirtyPortals = new Set<string>();
   for (const id of order) {
     const dn = draftById.get(id);
     if (!dn) continue;
+    if (isPortalGraphNode(dn)) {
+      out[id] = null;
+      for (const p of preds.get(id) ?? []) {
+        if (out[p] != null || changedConstants.has(p) || dirtyPortals.has(p)) {
+          dirtyPortals.add(id);
+          break;
+        }
+      }
+      continue;
+    }
     if (isConstantName(dn.algorithm_name)) {
       const frozen = snapById.get(id);
       if (!frozen || constantSignature(dn.algorithm_name, dn.params) !== constantSignature(frozen.algorithm_name, frozen.params)) changedConstants.add(id);
@@ -310,7 +335,7 @@ export function computeStaleness(
     // reset). We still gate on runtime.state === "done" to decide "does
     // this node have any fresh output right now".
     const sn = snap ? (snapById.get(id) ?? null) : null;
-    const selfReasons = selfDirtyReasons(dn, sn, draftEdges, snapEdges, packDefaults, portDefaults);
+    const selfReasons = selfDirtyReasons(dn, sn, draftNodes, draftEdges, snapNodes, snapEdges, packDefaults, portDefaults);
     const changeReasons = [...selfReasons];
     const hasDoneOutput = rt?.state === "done";
     if (!hasDoneOutput && selfReasons.length === 0) {
@@ -333,7 +358,7 @@ export function computeStaleness(
     // before we get here for every predecessor p.
     let upstreamStale = false;
     for (const p of preds.get(id) ?? []) {
-      if (out[p] != null || changedConstants.has(p)) {
+      if (out[p] != null || changedConstants.has(p) || dirtyPortals.has(p)) {
         upstreamStale = true;
         break;
       }
@@ -354,6 +379,28 @@ export function stalenessEqual(a: NodeStaleness | null | undefined, b: NodeStale
   return a.kind === b.kind && a.title === b.title && JSON.stringify(a.changeReasons) === JSON.stringify(b.changeReasons);
 }
 
+// Whether a staleness entry represents an actionable stale result or config
+// diff for toolbar/locator display. Backend staleness deliberately marks empty
+// (never-run) slots as self_dirty with empty changeReasons so rerun planners
+// can discover pending work; without a prior job record or config diff, that
+// node has never run rather than holding a stale result (matches nodeStatus.ts).
+export function isActionablyStale(
+  id: string,
+  entry: NodeStaleness | null | undefined,
+  runtimes?: Readonly<Record<string, NodeRuntime | undefined>>,
+): boolean {
+  if (!entry) return false;
+  if (
+    runtimes &&
+    entry.kind === "self_dirty" &&
+    !runtimes[id] &&
+    (entry.changeReasons?.length ?? 0) === 0
+  ) {
+    return false;
+  }
+  return true;
+}
+
 // Earliest self_dirty node in topological order — the "start rerunning
 // here" jump target for the toolbar. A self_dirty node with no
 // self_dirty ancestor IS topologically-earliest by definition, so we
@@ -363,19 +410,24 @@ export function stalenessEqual(a: NodeStaleness | null | undefined, b: NodeStale
 export function earliestDirtyId(
   draft: WorkflowGraph,
   staleness: Readonly<Record<string, NodeStaleness | null>>,
+  runtimes?: Readonly<Record<string, NodeRuntime | undefined>>,
 ): string | null {
   const order = topoOrder(draft.nodes, draft.edges);
   for (const id of order) {
-    if (staleness[id]?.kind === "self_dirty") return id;
+    if (staleness[id]?.kind === "self_dirty" && isActionablyStale(id, staleness[id], runtimes)) return id;
   }
   return null;
 }
 
 // Count for the toolbar chip — self_dirty + upstream_dirty combined so
 // the operator sees the full "how much of the graph is behind the
-// current edits" number in one glance.
-export function staleCount(staleness: Readonly<Record<string, NodeStaleness | null>>): number {
+// current edits" number in one glance. When runtimes are supplied,
+// untouched never-run nodes (no runtime and no changeReasons) are excluded.
+export function staleCount(
+  staleness: Readonly<Record<string, NodeStaleness | null>>,
+  runtimes?: Readonly<Record<string, NodeRuntime | undefined>>,
+): number {
   let n = 0;
-  for (const id in staleness) if (staleness[id] != null) n += 1;
+  for (const id in staleness) if (isActionablyStale(id, staleness[id], runtimes)) n += 1;
   return n;
 }

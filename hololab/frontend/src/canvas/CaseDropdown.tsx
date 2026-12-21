@@ -1,15 +1,17 @@
 import { useId, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
+import { formatCaseError } from "./caseErrors";
 
 type Entry = { case_id: string; name: string };
 type Editor = { id: string | null; name: string };
 
-export function CaseDropdown({ rows, selected, onSelect, onRename, onCreate }: {
+export function CaseDropdown({ rows, selected, onSelect, onRename, onCreate, connected = true }: {
   rows: Entry[];
   selected: string;
   onSelect: (id: string) => void;
   onRename: (id: string, name: string) => Promise<void>;
   onCreate: (name: string) => Promise<boolean>;
+  connected?: boolean;
 }) {
   const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
@@ -117,7 +119,7 @@ export function CaseDropdown({ rows, selected, onSelect, onRename, onCreate }: {
         closeEditor();
       }
     } catch (err) {
-      setError(String(err));
+      setError(formatCaseError(err, editor.id === null ? "create" : "rename", { connected }));
     } finally {
       setSaving(false);
     }

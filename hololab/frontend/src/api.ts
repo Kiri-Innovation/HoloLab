@@ -1,4 +1,5 @@
 import { linkRunJob, reportRunTiming, runTimingEnabled, trackRunRequest, type RunOperation } from "./runTiming";
+import { beginRunDispatch } from "./runPriority";
 import { readExactJSON } from "./exactIntegers";
 import { preparationBlockerText, scopeNodePreparation } from "./canvas/parameterReadiness";
 import type { EnvironmentReport } from "./canvas/EnvironmentChecks";
@@ -114,6 +115,25 @@ export const getMetricsHistory = (since?: number) => {
 
 export const getRecentJobs = () =>
   resilientFetch("/api/jobs?include_cases=false").then(json<Array<Record<string, unknown>>>);
+
+export const listJobs = (opts?: {
+  workflowId?: string;
+  caseId?: string;
+  includeCases?: boolean;
+  state?: string;
+  limit?: number;
+}) => {
+  const p = new URLSearchParams();
+  if (opts?.workflowId) p.set("workflow_id", opts.workflowId);
+  if (opts?.caseId !== undefined) p.set("case_id", opts.caseId);
+  if (opts?.includeCases !== undefined) p.set("include_cases", String(opts.includeCases));
+  if (opts?.state) p.set("state", opts.state);
+  if (opts?.limit !== undefined) p.set("limit", String(opts.limit));
+  const qs = p.toString();
+  return resilientFetch(`/api/jobs${qs ? `?${qs}` : ""}`).then(
+    json<import("./wire").JobSummary[]>,
+  );
+};
 
 // Job detail — used by the log viewer to enrich the RecentJobRow with the
 // bigger ``fail_message`` blob (the panel row only carries ``fail_reason``).
@@ -492,12 +512,19 @@ export async function submitTimedCaseNode<T>(
   const started = performance.now();
   let outcome = "unknown";
   let gatewayMs: number | undefined;
+  const endRunPriority = beginRunDispatch();
   try {
-    const response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
+    const response = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      priority: "high",
+    } as RequestInit);
     outcome = response.ok ? "accepted" : "error";
     if (operation) gatewayMs = gatewayResponseTiming(response);
     return await json<T>(response);
   } finally {
+    endRunPriority();
     if (operation) {
       const finished = performance.now();
       const resource = runResourceTiming(url, finished, takeResource?.());
@@ -689,8 +716,19 @@ export const runWorkflow = async (workflow_id: string) => {
 
 // -- run history --------------------------------------------------------------
 
-export const listWorkflowRuns = (workflow_id: string, includeCases = false) =>
-  resilientFetch(`/api/workflows/${workflow_id}/runs${includeCases ? "?include_cases=true" : ""}`).then(json<RunSummaryRow[]>);
+export const listWorkflowRuns = (
+  workflow_id: string,
+  includeCases = false,
+  caseId?: string,
+) => {
+  const p = new URLSearchParams();
+  if (includeCases) p.set("include_cases", "true");
+  if (caseId !== undefined) p.set("case_id", caseId);
+  const qs = p.toString();
+  return resilientFetch(`/api/workflows/${workflow_id}/runs${qs ? `?${qs}` : ""}`).then(
+    json<RunSummaryRow[]>,
+  );
+};
 
 export const patchRun = (
   workflow_id: string,

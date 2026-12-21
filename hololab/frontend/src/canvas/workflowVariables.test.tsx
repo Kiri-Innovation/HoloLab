@@ -42,6 +42,30 @@ describe("workflow variable editors", () => {
     expect(current).toContain('value="43.5"');
     expect(html).toContain("请填写浮点数");
   });
+  it("omits standalone per-row restore buttons and keeps restore inside the ellipsis popover", () => {
+    const declarations = {
+      dataset_dir: { type: "path" as const, default: "/shared/default" },
+      iterations: { type: "int" as const, default: 10 },
+    };
+    const rowHtml = renderToStaticMarkup(<WorkflowVariables variables={declarations}
+      values={{ dataset_dir: "/case/override" }} browseNodeFor={() => undefined} onChange={() => {}} />);
+    expect(rowHtml).toContain('aria-label="编辑变量 dataset_dir"');
+    expect(rowHtml).toContain('aria-label="编辑变量 iterations"');
+    expect(rowHtml).not.toContain('aria-label="dataset_dir 使用默认值"');
+    expect(rowHtml).not.toContain('aria-label="iterations 使用默认值"');
+
+    const withOverride = renderToStaticMarkup(<WorkflowVariableFields variable="dataset_dir"
+      declaration={declarations.dataset_dir} variables={declarations}
+      values={{ dataset_dir: "/case/override" }} onChange={() => {}} onFinish={() => {}} />);
+    expect(withOverride).toContain("已提供本地值；清空输入仍保留本地值。");
+    expect(withOverride).toMatch(/<button type="button" title="清除当前 Case 覆盖值并恢复共享默认值">使用默认值<\/button>/);
+
+    const withoutOverride = renderToStaticMarkup(<WorkflowVariableFields variable="iterations"
+      declaration={declarations.iterations} variables={declarations}
+      values={{ dataset_dir: "/case/override" }} onChange={() => {}} onFinish={() => {}} />);
+    expect(withoutOverride).toContain("未提供本地值，执行时使用共享默认值。");
+    expect(withoutOverride).toMatch(/<button type="button" disabled="" title="当前已使用共享默认值">使用默认值<\/button>/);
+  });
 });
 
 describe("scalar variable parameter mode", () => {

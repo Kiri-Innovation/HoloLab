@@ -1,0 +1,142 @@
+.hl-code-editor {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 6px);
+  background: var(--surface-1, #14171f);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow: hidden;
+}
+
+.hl-code-editor:focus-within {
+  border-color: var(--accent, #5b8def);
+  box-shadow: 0 0 0 1px var(--accent, #5b8def);
+}
+
+.hl-code-editor[data-invalid="true"] {
+  border-color: var(--status-failed, #e05252);
+}
+
+.hl-code-editor-highlight,
+.hl-code-editor-input {
+  margin: 0;
+  padding: 6px 8px;
+  border: 0;
+  width: 100%;
+  min-height: 54px;
+  box-sizing: border-box;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  letter-spacing: normal;
+  tab-size: 2;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+
+.hl-code-editor--compact .hl-code-editor-highlight,
+.hl-code-editor--compact .hl-code-editor-input {
+  min-height: 36px;
+  padding: 4px 7px;
+}
+
+.hl-code-editor-highlight {
+  pointer-events: none;
+  overflow: hidden;
+  color: var(--text, #e6ebf5);
+}
+
+.hl-code-editor-placeholder {
+  color: var(--text-subtle, #7f8899);
+}
+
+.hl-code-editor-input {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  resize: vertical;
+  background: transparent;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  caret-color: var(--text, #e6ebf5);
+  outline: none;
+  overflow: auto;
+}
+
+.hl-code-editor-input:disabled,
+.hl-code-editor-input:read-only {
+  cursor: default;
+}
+
+/* Python syntax colors — tuned for dark & light HoloLab themes */
+.hl-py-keyword {
+  color: var(--hl-py-keyword, #c792ea);
+  font-weight: 600;
+}
+
+.hl-py-boolean {
+  color: var(--hl-py-boolean, #f78c6c);
+  font-weight: 600;
+}
+
+.hl-py-number {
+  color: var(--hl-py-number, #f78c6c);
+}
+
+.hl-py-string {
+  color: var(--hl-py-string, #a3d977);
+}
+
+.hl-py-comment {
+  color: var(--hl-py-comment, #6f7c91);
+  font-style: italic;
+}
+
+.hl-py-operator {
+  color: var(--hl-py-operator, #89ddff);
+}
+
+.hl-py-punctuation {
+  color: var(--hl-py-punctuation, #9aa5b8);
+}
+
+.hl-py-identifier {
+  color: var(--hl-py-identifier, #82aaff);
+}
+
+[data-theme="light"] .hl-code-editor {
+  background: var(--surface-1, #f7f8fa);
+}
+
+[data-theme="light"] .hl-py-keyword {
+  color: #7c3aed;
+}
+
+[data-theme="light"] .hl-py-boolean,
+[data-theme="light"] .hl-py-number {
+  color: #c2410c;
+}
+
+[data-theme="light"] .hl-py-string {
+  color: #15803d;
+}
+
+[data-theme="light"] .hl-py-comment {
+  color: #6b7280;
+}
+
+[data-theme="light"] .hl-py-operator {
+  color: #0369a1;
+}
+
+[data-theme="light"] .hl-py-punctuation {
+  color: #4b5563;
+}
+
+[data-theme="light"] .hl-py-identifier {
+  color: #1d4ed8;
+}

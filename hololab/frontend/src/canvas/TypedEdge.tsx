@@ -63,6 +63,8 @@ export interface TypedEdgeData extends Record<string, unknown> {
    *  views. Absent when the source hasn't produced a handle yet — the
    *  chip stays at ``[?]``. */
   handleId?: string | null;
+  branchInactive?: boolean;
+  branchSelected?: boolean;
 }
 
 // EdgeLabelRenderer renders inside the viewport's CSS transform, so the
@@ -379,13 +381,25 @@ function TypedEdgeInner({
     ] = `${popLift}px`;
   }
 
+  const branchInactive = Boolean(d?.branchInactive);
+  const branchSelected = Boolean(d?.branchSelected);
+  if (branchInactive) {
+    chipStyle.opacity = 0.45;
+  }
+
   return (
     <>
       <BaseEdge
         id={id}
         path={path}
         markerEnd={markerEnd}
-        style={{ stroke, strokeWidth, transition: "stroke var(--dur-fast) var(--ease)" }}
+        style={{
+          stroke,
+          strokeWidth,
+          opacity: branchInactive ? 0.35 : undefined,
+          strokeDasharray: branchInactive ? "5 4" : undefined,
+          transition: "stroke var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease)",
+        }}
       />
       {/* Transparent fat path — 20 px hit area so the user can hover the
           wire without pixel-hunting; triggers the dot → chip expansion. */}
@@ -405,6 +419,8 @@ function TypedEdgeInner({
             data-dot={dotCollapsed ? "" : undefined}
             data-pop={showPop ? "" : undefined}
             data-covered={covered ? "" : undefined}
+            data-branch-inactive={branchInactive ? "true" : undefined}
+            data-branch-selected={branchSelected ? "true" : undefined}
             {...tooltip}
             title={d?.invalidReason}
             data-invalid={d?.invalidReason ? "" : undefined}

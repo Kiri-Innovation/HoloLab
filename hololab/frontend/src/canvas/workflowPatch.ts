@@ -64,7 +64,6 @@ const nodeFields = [
 const graphFields = [
   "recipe_dependencies",
   "variables",
-  "variable_values",
   "execution",
   "pinned_params",
   "case_preview_nodes",
@@ -89,8 +88,13 @@ export function diffDocument(
     ops.push({ op: "name.set", value: after.name });
   const old = new Map(before.graph.nodes.map((n) => [n.id, n]));
   const next = new Map(after.graph.nodes.map((n) => [n.id, n]));
-  for (const id of old.keys())
-    if (!next.has(id)) ops.push({ op: "node.remove", id });
+  const removedNodeIds = new Set<string>();
+  for (const id of old.keys()) {
+    if (!next.has(id)) {
+      removedNodeIds.add(id);
+      ops.push({ op: "node.remove", id });
+    }
+  }
   for (const node of after.graph.nodes) {
     const previous = old.get(node.id);
     if (!previous) {
@@ -137,9 +141,11 @@ export function diffDocument(
     if (!nextEdges.has(id)) ops.push({ op: "edge.remove", id });
   for (const edge of after.graph.edges) {
     const previous = edges.get(edge.id);
-    if (!previous) ops.push({ op: "edge.add", edge });
-    else if (!equalEdges(previous, edge))
+    if (!previous || removedNodeIds.has(previous.source) || removedNodeIds.has(previous.target)) {
+      ops.push({ op: "edge.add", edge });
+    } else if (!equalEdges(previous, edge)) {
       ops.push({ op: "edge.set", id: edge.id, value: edge });
+    }
   }
   for (const field of graphFields) {
     const fallback =
@@ -147,7 +153,7 @@ export function diffDocument(
     const a = (before.graph as any)[field] ?? fallback,
       b = (after.graph as any)[field] ?? fallback;
     if (equal(a, b)) continue;
-    if (["variables", "variable_values", "pinned_params", "case_preview_nodes"].includes(field)) {
+    if (["variables", "pinned_params", "case_preview_nodes"].includes(field)) {
       for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
         const same = field === "variables"
           ? equal(canonicalVariableDeclaration(a[key]), canonicalVariableDeclaration(b[key]))
@@ -202,6 +208,13 @@ export function applyOps(
     else if (op.op === "edge.set") {
       const edge = edges.find((e) => e.id === op.id);
       if (edge) Object.assign(edge, op.value);
+      else if (
+        op.value &&
+        nodes.some((n) => n.id === op.value.source) &&
+        nodes.some((n) => n.id === op.value.target)
+      ) {
+        edges.push(op.value);
+      }
     } else if (op.op === "graph.set")
       (result.graph as any)[op.field] = op.value;
     else if (op.op === "graph.map.set") {

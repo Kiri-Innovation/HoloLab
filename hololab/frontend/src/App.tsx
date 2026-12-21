@@ -1,11 +1,14 @@
 import { BottomDock } from "./canvas/BottomDock";
 import { useDockPreference } from "./canvas/useDockPreference";
+import { PANEL_SCOPE_CHOICES } from "./canvas/ScopeFilter";
+import { useScopedJobs } from "./canvas/useScopedJobs";
 import { initRunTiming, linkRunJob, reportRunTiming, reportRunningTiming, startRunTiming } from "./runTiming";
 import { parseExactJSON } from "./exactIntegers";
-import { CasesMatrix, CaseSelector, DEFAULT_CASE, useCases } from "./canvas/Cases";
+import { CasesMatrix, CaseSelector, useCases } from "./canvas/Cases";
 import { listWorkflowRuns } from "./api";
 import { capturePersistedInterface, readInterface, recoverHistoricalInterface } from "./canvas/interfaceSnapshot";
 import { WorkflowDevices, useWorkflowDevices, logicalDevices, deviceRoute } from "./canvas/WorkflowDevices";
+import { WorkflowArtifactRoots, useWorkflowArtifactRoots } from "./canvas/WorkflowArtifactRoots";
 import { PackManager } from "./packs/PackManager";
 import { WorkflowVariables } from "./canvas/WorkflowVariables";
 import type { VariableDeclarations } from "./wire";
@@ -13,9 +16,34 @@ import { canonicalPackageName, packageCatalogIndex } from "./packageIdentity";
 import { AnalysisProfiler } from "./canvas/AnalysisProfiler";
 import { analysisMetrics } from "./canvas/analysisMetrics";
 import { applyStaleness } from "./canvas/applyStaleness";
+import { deriveRoutingFromCache } from "./canvas/ifSelectionCache";
 import { useExecutionAnalysis, type CanvasJob } from "./canvas/executionAnalysis";
 import { reconcileInlineValues } from './canvas/inlineValues';
 import { constantFields, constantPresentation, isConstantName } from "./canvas/constants";
+import { ifFields, ifPresentation, isIfGraphNode, isIfName } from "./canvas/conditional";
+import {
+  PORTAL_ID_PARAM,
+  isPortalGraphNode,
+  isPortalInGraphNode,
+  isPortalInName,
+  isPortalInNodeData,
+  isPortalName,
+  isPortalNodeData,
+  isPortalOutGraphNode,
+  isPortalOutName,
+  isPortalOutNodeData,
+  portalFields,
+  portalInPresentation,
+  portalOutPresentation,
+  portalSourceIdFromParams,
+  referencingPortalOutputs,
+  renamePortalInCanvasState,
+  resolveThroughPortals,
+  suggestPortalInId,
+  suggestPortalOutId,
+} from "./canvas/portals";
+import { PortalInspector } from "./canvas/PortalInspector";
+import { computeUpstreamBlockers, resolveEffectiveEdgeSource } from "./canvas/upstreamBlockers";
 import { mergeParameterPatch } from "./canvas/PackParameterField";
 import { effectiveParameterPins, parameterPinKey, toggleParameterPins } from "./canvas/parameterPins";
 import { ExecutableNode } from "./canvas/AssemblyNode";
@@ -90,7 +118,6 @@ import {
   getWorkflowDraft,
   getWorkflowViewerView,
   rerunFromNode,
-  runWorkflow,
   putWorkflowViewerView,
   invalidateWorkflowPreparations,
   type WorkflowViewerView,
@@ -208,6 +235,17 @@ function runtimeEqual(a: NodeRuntime | undefined, b: NodeRuntime | undefined): b
 // drives the canvas.  The update is deliberately sufficient on its own: a
 // dispatch can broadcast before its HTTP response tells this tab which new
 // (forked) snapshot to display.
+const SNAPSHOT_JOB_STATE_RANK: Record<string, number> = {
+  pending: 1,
+  queued: 1,
+  assigned: 2,
+  running: 3,
+  done: 4,
+  failed: 4,
+  cancelled: 4,
+  interrupted: 4,
+};
+
 function mergeSnapshotJobUpdate(
   prev: readonly SnapshotJob[],
   p: JobUpdatePayload,
@@ -215,15 +253,21 @@ function mergeSnapshotJobUpdate(
   const idx = prev.findIndex((j) => j.job_id === p.job_id);
   const now = Date.now() / 1000;
   if (idx >= 0) {
+    const existing = prev[idx];
+    const existingRank = SNAPSHOT_JOB_STATE_RANK[existing.state] ?? 0;
+    const incomingRank = SNAPSHOT_JOB_STATE_RANK[p.state] ?? 0;
+    if (incomingRank > 0 && existingRank > incomingRank) {
+      return prev as SnapshotJob[];
+    }
     const next = prev.slice();
     next[idx] = {
-      ...next[idx],
+      ...existing,
       state: p.state,
-      progress: p.progress ?? next[idx].progress ?? null,
-      fail_reason: p.fail?.reason ?? next[idx].fail_reason ?? null,
-      output_handles: p.output_handles ?? next[idx].output_handles ?? null,
-      expected_shards: next[idx].expected_shards ?? p.expected_shards ?? null,
-      started_ts: next[idx].started_ts ?? p.started_ts ?? null,
+      progress: p.progress ?? existing.progress ?? null,
+      fail_reason: p.fail?.reason ?? existing.fail_reason ?? null,
+      output_handles: p.output_handles ?? existing.output_handles ?? null,
+      expected_shards: existing.expected_shards ?? p.expected_shards ?? null,
+      started_ts: existing.started_ts ?? p.started_ts ?? null,
       updated_ts: now,
     };
     return next;
@@ -424,6 +468,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   const bottomDock = useResizableSlot("hl-layout-bottom", 400, 160, Number.POSITIVE_INFINITY);
   const [rightTab, setRightTab] = useState<"inspector" | "runs">("runs");
   const [leftTab, setLeftTab] = useDockPreference("hl-layout-left-tab", ["workflow", "packs"] as const, "workflow");
+  const [jobsScope, setJobsScope] = useDockPreference("hl-jobs-scope", PANEL_SCOPE_CHOICES, "case");
   const [minimapOpen, setMinimapOpen] = useState(false);
 
   // Bumped by the WS lifecycle on true reconnects (previously connected →
@@ -451,6 +496,8 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // Run membership stays snapshot-scoped. Draft evidence is selected by the
   // gateway across history after configuration and upstream provenance checks.
   // jobsById is the independent recent activity feed.
+  const caseJobUpdate = useRef<(update: JobUpdatePayload) => void>(() => {});
+  const scopedJobsUpdate = useRef<(update: JobUpdatePayload) => void>(() => {});
   const [latestSnapshotJobs, setLatestSnapshotJobs] = useState<SnapshotJob[]>([]);
   const [ordinaryCanvasJobs, setCanvasJobs] = useState<CanvasJob[]>([]);
   const [previewLoadingByGraphNode, setPreviewLoadingByGraphNode] = useState<Record<string, Record<string, boolean>>>({});
@@ -487,6 +534,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // essential so that one completion cannot blank/re-adopt the whole canvas.
   const previewGenerationByNodeRef = useRef<Record<string, string>>({});
   const previewWorkByKeyRef = useRef<Record<string, string>>({});
+  const previewSettledByKeyRef = useRef<Record<string, string>>({});
   // Incrementing one entry remounts only that node's output preview(s).
   const previewRefreshSequence = useRef(0);
   const [previewRefreshByGraphNode, setPreviewRefreshByGraphNode] = useState<Record<string, number>>({});
@@ -561,7 +609,6 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // the effect's normal fetch.
   const seededSnapshotIdRef = useRef<string | null>(null);
   const [variables, setVariables] = useState<VariableDeclarations>({});
-  const [variableValues, setVariableValues] = useState<Record<string, unknown>>({});
   const [casePreviewNodes, setCasePreviewNodes] = useState<CasePreviewNodes>({});
   const [pinnedParams, setPinnedParams] = useState<Record<string, string[]>>({});
   const [previewOpenByGraphNode, setPreviewOpenByGraphNode] = useState<
@@ -602,7 +649,15 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
           _resetEdgeSummaryCache();
           typeGenerationRef.current = generation;
         }
-        setCatalog([...cat, constantPresentation(false), constantPresentation(true), assemblyPresentation(nodes.filter(n => n.intrinsics?.includes("array-assemble")).map(n => n.node_id))]);
+        setCatalog([
+          ...cat,
+          constantPresentation(false),
+          constantPresentation(true),
+          ifPresentation(),
+          portalInPresentation(),
+          portalOutPresentation(),
+          assemblyPresentation(nodes.filter(n => n.intrinsics?.includes("array-assemble")).map(n => n.node_id)),
+        ]);
         setComputeNodes(nodes);
         catalogRefreshedAtRef.current = performance.now();
       } catch (e) {
@@ -732,12 +787,21 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       } else if (env.kind === "job_update") {
         analysisMetrics.ws++;
         const p = env.payload as JobUpdatePayload;
+        scopedJobsUpdate.current(p);
+        if (
+          p.workflow_id === workflowIdRef.current &&
+          !p.parent_job_id &&
+          (p.state === "done" || p.state === "failed" || p.state === "cancelled" || p.state === "interrupted")
+        ) {
+          setRunsPanelRefreshToken((t) => t + 1);
+        }
         if (p.workflow_id === workflowIdRef.current && p.state === "running" && p.graph_node_id && p.snapshot_id) {
           reportRunningTiming({
             workflowId: p.workflow_id, nodeId: p.graph_node_id, snapshotId: p.snapshot_id, jobId: p.job_id,
           });
         }
         if (p.case_id) {
+          caseJobUpdate.current(p);
           setViewingSnapshot(previous => previous && previous.snapshot_id === p.snapshot_id
             ? { ...previous, jobs: mergeSnapshotJobUpdate(previous.jobs, p) }
             : previous);
@@ -904,6 +968,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // --- workflow model ---------------------------------------------------
   const [workflowId, setWorkflowId] = useState<string | null>(null);
   const workflowDevices = useWorkflowDevices(workflowId, reconnectTick);
+  const workflowArtifactRoots = useWorkflowArtifactRoots(workflowId, reconnectTick);
   const [addedDevices, setAddedDevices] = useState<string[]>([]);
   useEffect(() => { setAddedDevices([]); }, [workflowId]);
   const workflowLoadRef = useRef<{ id: string; abort: AbortController; promise: Promise<void> } | null>(null);
@@ -986,6 +1051,8 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<any>>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge<TypedEdgeData>>([]);
   const [edgeIssues, setEdgeIssues] = useState<NonNullable<import("./canvas/executionAnalysis").ExecutionAnalysis["issues"]>>([]);
+  const [conditionalRouting, setConditionalRouting] = useState<import("./wire").ConditionalRouting | null>(null);
+  useEffect(() => { setConditionalRouting(null); }, [workflowId]);
   // Reconcile every draft edge mutation (connect, keyboard/multi-delete,
   // upstream-node deletion, hydration). Snapshots render through a separate canvas.
   useEffect(() => {
@@ -1033,10 +1100,12 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     },
     [onEdgesChange, onNodesChange],
   );
-  // React Flow's keyboard deletion is internally optimistic. Keep the
-  // controlled arrays authoritative so deleting a selected view sticker (or
-  // any connected node) cannot be reverted by the next render.
-  const onNodesDelete = useCallback(
+  const [portalDeleteGuard, setPortalDeleteGuard] = useState<{
+    pendingDelete: Node[];
+    blockedPortals: Array<{ portalInId: string; outputIds: string[] }>;
+  } | null>(null);
+
+  const commitDeleteNodes = useCallback(
     (deleted: Node[]) => {
       const ids = new Set(deleted.map((node) => node.id));
       // Catalog recovery must not resurrect intentionally deleted draft nodes.
@@ -1053,6 +1122,52 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       setEdges((current) => current.filter((edge) => !ids.has(edge.source) && !ids.has(edge.target)));
     },
     [setNodes, setEdges],
+  );
+
+  const findBlockedPortalDeletes = useCallback(
+    (deleted: readonly Node[]) => {
+      const ids = new Set(deleted.map((node) => node.id));
+      const blocked: Array<{ portalInId: string; outputIds: string[] }> = [];
+      for (const node of deleted) {
+        if (isPortalInNodeData(node.data as AlgorithmNodeData | undefined)) {
+          const outputs = referencingPortalOutputs(nodesRef.current, node.id, ids);
+          if (outputs.length > 0) {
+            blocked.push({ portalInId: node.id, outputIds: outputs.map((o) => o.id) });
+          }
+        }
+      }
+      return blocked;
+    },
+    [],
+  );
+
+  // React Flow's keyboard deletion is internally optimistic. Keep the
+  // controlled arrays authoritative so deleting a selected view sticker (or
+  // any connected node) cannot be reverted by the next render.
+  // Deleting a portal-in that still has referencing portal-out nodes must NEVER
+  // silently cascade-delete those outputs; surface an explicit guard instead.
+  const onNodesDelete = useCallback(
+    (deleted: Node[]) => {
+      const blocked = findBlockedPortalDeletes(deleted);
+      if (blocked.length > 0) {
+        setPortalDeleteGuard({ pendingDelete: deleted, blockedPortals: blocked });
+        return;
+      }
+      commitDeleteNodes(deleted);
+    },
+    [commitDeleteNodes, findBlockedPortalDeletes],
+  );
+
+  const onBeforeDelete = useCallback(
+    async ({ nodes: toDelete }: { nodes: Node[]; edges: Edge[] }) => {
+      const blocked = findBlockedPortalDeletes(toDelete);
+      if (blocked.length > 0) {
+        setPortalDeleteGuard({ pendingDelete: toDelete, blockedPortals: blocked });
+        return false;
+      }
+      return true;
+    },
+    [findBlockedPortalDeletes],
   );
   // Keep keyboard deletion reliable for controlled nodes. In particular a
   // view's preview DOM can own focus after a drag; handle the canvas-level
@@ -1113,25 +1228,113 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // list and shows the new snapshot row without requiring a manual Refresh.
   const [runsPanelRefreshToken, setRunsPanelRefreshToken] = useState(0);
 
-  const cases = useCases(workflowId, reconnectTick + runsPanelRefreshToken);
+  const cases = useCases(workflowId, reconnectTick + runsPanelRefreshToken, connected);
+  useEffect(() => {
+    caseJobUpdate.current = cases.onJobUpdate;
+    return () => { caseJobUpdate.current = () => {}; };
+  }, [cases.onJobUpdate]);
+  const caseNames = useMemo(
+    () => Object.fromEntries(cases.data.cases.map(item => [item.case_id, item.name])),
+    [cases.data.cases],
+  );
+  const selectedCaseName = cases.selected ? (caseNames[cases.selected] ?? cases.selected) : undefined;
+  const caseAttemptsFingerprint = useMemo(
+    () => JSON.stringify(cases.data.attempts.filter(a => a.snapshot_id).map(a => [a.snapshot_id, a.state])),
+    [cases.data.attempts],
+  );
+  const scopedJobs = useScopedJobs(
+    workflowId,
+    jobsScope,
+    cases.selected,
+    `${reconnectTick}:${runsPanelRefreshToken}:${caseAttemptsFingerprint}`,
+  );
+  useEffect(() => {
+    scopedJobsUpdate.current = scopedJobs.onJobUpdate;
+    return () => { scopedJobsUpdate.current = () => {}; };
+  }, [scopedJobs.onJobUpdate]);
   const canvasJobs = cases.caseScoped ? cases.canvasJobs : ordinaryCanvasJobs;
+  const previewsByGraphNodeRef = useRef<Record<string, Record<string, PreviewTarget>>>({});
   const previewsByGraphNode = useMemo(() => {
-    if (!cases.caseScoped && cases.data.cases.length <= 1) return storedPreviewsByGraphNode;
+    if (!cases.caseScoped && cases.data.cases.length <= 1) {
+      previewsByGraphNodeRef.current = storedPreviewsByGraphNode;
+      return storedPreviewsByGraphNode;
+    }
     const visible = new Set(canvasJobs.flatMap(job => Object.values(job.output_handles ?? {})));
-    return Object.fromEntries(Object.entries(storedPreviewsByGraphNode).map(([node, ports]) => [
-      node, Object.fromEntries(Object.entries(ports).filter(([, preview]) => visible.has(preview.handle_id))),
-    ]));
+    const prev = previewsByGraphNodeRef.current;
+    const next: Record<string, Record<string, PreviewTarget>> = {};
+    let changed = Object.keys(prev).length !== Object.keys(storedPreviewsByGraphNode).length;
+    for (const [node, ports] of Object.entries(storedPreviewsByGraphNode)) {
+      const filtered = Object.entries(ports).filter(([, preview]) => visible.has(preview.handle_id));
+      const prevPorts = prev[node];
+      if (
+        prevPorts &&
+        Object.keys(prevPorts).length === filtered.length &&
+        filtered.every(([port, preview]) => prevPorts[port] === preview)
+      ) {
+        next[node] = prevPorts;
+      } else {
+        next[node] = Object.fromEntries(filtered);
+        changed = true;
+      }
+    }
+    if (!changed) return prev;
+    previewsByGraphNodeRef.current = next;
+    return next;
   }, [canvasJobs, cases.caseScoped, cases.data.cases.length, storedPreviewsByGraphNode]);
-  const visibleCaseValues = useMemo(() => Object.fromEntries(
-    Object.entries(variables).flatMap(([name, declaration]) => {
-      const key = declaration.case_value_key || name;
-      return Object.hasOwn(cases.values, key) ? [[name, cases.values[key]]] : [];
-    }),
-  ), [variables, cases.values]);
+  const visibleCaseValuesRef = useRef<Record<string, unknown>>({});
+  const visibleCaseValues = useMemo(() => {
+    const next = Object.fromEntries(
+      Object.entries(variables).flatMap(([name, declaration]) => {
+        const key = declaration.case_value_key || name;
+        return Object.hasOwn(cases.values, key) ? [[name, cases.values[key]]] : [];
+      }),
+    );
+    const prev = visibleCaseValuesRef.current;
+    const nextKeys = Object.keys(next);
+    if (
+      nextKeys.length === Object.keys(prev).length &&
+      nextKeys.every((k) => Object.is(prev[k], next[k]))
+    ) {
+      return prev;
+    }
+    visibleCaseValuesRef.current = next;
+    return next;
+  }, [variables, cases.values]);
   const caseNodeRunnerRef = useRef<typeof cases.runNode | null>(null);
   caseNodeRunnerRef.current = cases.caseScoped ? cases.runNode : null;
   const caseScopeRef = useRef(false);
   caseScopeRef.current = cases.caseScoped;
+
+  const cachedConditionalRouting = useMemo(
+    () =>
+      deriveRoutingFromCache({
+        nodes,
+        edges,
+        variables,
+        caseValues: visibleCaseValues,
+        caseCache: cases.ifSelections,
+      }),
+    [nodes, edges, variables, visibleCaseValues, cases.ifSelections],
+  );
+  const effectiveConditionalRouting = cachedConditionalRouting ?? conditionalRouting;
+
+  const onRefreshIfSelection = useCallback(
+    (nodeId: string) => {
+      if (viewingSnapshot) return;
+      const target = nodes.find((n) => n.id === nodeId);
+      const data = target ? algorithmDataForNode(target) : null;
+      if (!data) return;
+      const rawCond = data.params?.condition;
+      const binding = data.param_bindings?.condition ?? "";
+      void cases.refreshIfSelection(nodeId, {
+        condition: typeof rawCond === "string" ? rawCond : "",
+        condition_binding: binding,
+        variables,
+        variable_values: visibleCaseValues,
+      });
+    },
+    [viewingSnapshot, nodes, cases.refreshIfSelection, variables, visibleCaseValues],
+  );
 
   // Node runtime = aggregate of the visible snapshot's jobs (draft view →
   // validated history; snapshot view → viewingSnapshot). Fan-out aggregation
@@ -1258,7 +1461,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       const remeasure: string[] = [];
       const next = current.map((n) => {
         const data = algorithmDataForNode(n);
-        if (!data) return n;
+        if (!data || isIfName(data.pack.name)) return n;
         const key = `${data.pack.name}@${data.pack.version}`;
         const fresh = catalogByKey.get(key);
         const graphNode = graphNodes.get(n.id);
@@ -1370,12 +1573,14 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
 
   // Node cards are disambiguated relative to this workflow, not the whole
   // catalog: only packs visible together need their scopes shown.
-  const packDisplayName = useMemo(
-    () => packDisplayNames(nodes.flatMap(node => {
-      const pack = (node.data as AlgorithmNodeData).pack;
-      return pack ? [pack.name] : [];
-    })),
+  // Key on pack names so runtime-only setNodes updates never invalidate CanvasContext.
+  const packNamesKey = useMemo(
+    () => nodes.map(node => (node.data as AlgorithmNodeData).pack?.name ?? "").join("\0"),
     [nodes],
+  );
+  const packDisplayName = useMemo(
+    () => packDisplayNames(packNamesKey ? packNamesKey.split("\0").filter(Boolean) : []),
+    [packNamesKey],
   );
 
   // Reject only prerequisites which are already known to be unavailable in
@@ -1386,41 +1591,26 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // Keep this derived from canvasJobs, the same projection that produces
   // runtimeByGraphNode and Recent Jobs.  Using a second jobs cache here would
   // recreate the old "card says one thing, jobs list another" race.
+  const upstreamBlockerRef = useRef<Record<string, string>>({});
   const upstreamBlockerByNode = useMemo<Record<string, string>>(() => {
-    if (hydrating) return {};
-    const kindByNodeId = new Map(nodes.map(node => [node.id, isConstantName((node.data as AlgorithmNodeData).pack?.name ?? "") ? "constant" : node.type]));
-    const jobById = new Map(canvasJobs.map(job => [job.job_id, job]));
-    const blockers: Record<string, string> = {};
-    for (const edge of edges) {
-      // Only algorithm nodes produce dispatchable handles.  View and constant
-      // nodes may be wired inputs, but are not a prerequisite job to run.
-      if (blockers[edge.target] || kindByNodeId.get(edge.source) !== "algorithm") continue;
-      const upstream = runtimeByGraphNode[edge.source];
-      if (!upstream) {
-        blockers[edge.target] = `上游节点 ${edge.source} 尚未运行；请先运行上游。`;
-        continue;
-      }
-      if (["pending", "assigned", "running"].includes(upstream.state)) {
-        const progress = upstream.progress?.total
-          ? `（${upstream.progress.current}/${upstream.progress.total} 分片已完成）`
-          : "";
-        blockers[edge.target] = `上游节点 ${edge.source} 正在运行${progress}；请等待完成后重试。`;
-        continue;
-      }
-      if (upstream.state !== "done") {
-        blockers[edge.target] = `上游节点 ${edge.source} 上次运行未成功；请重新运行上游。`;
-        continue;
-      }
-      // Absence of output_handles means this lightweight projection has not
-      // loaded that evidence yet, not that the output is absent.  Block only
-      // a positively-known missing selected port.
-      const sourceJob = upstream.job_id ? jobById.get(upstream.job_id) : undefined;
-      if (sourceJob?.output_handles && edge.sourceHandle && !sourceJob.output_handles[edge.sourceHandle]) {
-        blockers[edge.target] = `上游节点 ${edge.source} 未生成端口 ${edge.sourceHandle} 的产物；请重新运行上游。`;
-      }
+    const blockers: Record<string, string> = hydrating
+      ? {}
+      : computeUpstreamBlockers({
+          nodes,
+          edges,
+          runtimeByGraphNode,
+          canvasJobs,
+          routing: effectiveConditionalRouting,
+          packDisplayName,
+        });
+    const prev = upstreamBlockerRef.current;
+    const keys = Object.keys(blockers);
+    if (keys.length === Object.keys(prev).length && keys.every(k => prev[k] === blockers[k])) {
+      return prev;
     }
+    upstreamBlockerRef.current = blockers;
     return blockers;
-  }, [canvasJobs, edges, hydrating, nodes, runtimeByGraphNode]);
+  }, [canvasJobs, effectiveConditionalRouting, edges, hydrating, nodes, packDisplayName, runtimeByGraphNode]);
 
   // Explicit, persisted navigation mode shared with local wheel owners.
   const [trackpadNavigation, setTrackpadNavigation] = useState(() => {
@@ -1436,6 +1626,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // workflow DAG. Consumed via ref during handle hydration so cosmetic node
   // drags never re-fetch already-loaded handles, while live graph edits still
   // reprioritize any still-queued handle/summary fetches dynamically.
+  const prevPreviewOrderRef = useRef<ReturnType<typeof computePreviewNodeOrder> | null>(null);
   const previewNodeOrder = useMemo(() => {
     const sourceNodes = nodes.length > 0
       ? nodes.map((n) => ({
@@ -1453,7 +1644,17 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     const sourceEdges = nodes.length > 0
       ? edges
       : (lastHydratedWireRef.current?.edges ?? []);
-    return computePreviewNodeOrder(sourceNodes, sourceEdges);
+    const next = computePreviewNodeOrder(sourceNodes, sourceEdges);
+    const prev = prevPreviewOrderRef.current;
+    if (
+      prev &&
+      prev.rankByNodeId.size === next.rankByNodeId.size &&
+      Array.from(next.rankByNodeId.entries()).every(([id, rank]) => prev.rankByNodeId.get(id) === rank)
+    ) {
+      return prev;
+    }
+    prevPreviewOrderRef.current = next;
+    return next;
   }, [nodes, edges, previewOpenByGraphNode]);
   const previewNodeOrderRef = useRef(previewNodeOrder);
   previewNodeOrderRef.current = previewNodeOrder;
@@ -1486,20 +1687,21 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       hydrating,
       trackpadNavigation,
       dispatch_snapshot_id: viewingSnapshot?.snapshot_id ?? latestSnapshotId,
-      upstreamBlockerByNode,
       pinnedParams, variables,
       onBindingChange: updateParameterBinding,
       onParamsChange: updateNodeParams,
       onInlineValueChange: updateInlineValue,
       onInspectInput: inspectInput,
       onCommentNodeChange: updateCommentNodeText,
+      onRefreshIfSelection: viewingSnapshot ? undefined : onRefreshIfSelection,
+      ifRefreshingByNode: cases.ifRefreshingByNode,
       viewer_view: viewerView,
       viewer_view_loaded: viewerViewLoaded,
       viewer_view_managed: viewerViewManaged,
       setViewerDefault: setWorkflowViewerDefault,
       previewLoadRankByNodeId: previewNodeOrder.rankByNodeId,
     }),
-    [workflowId, workflowName, computeNodesById, workflowDevices.state?.bindings, packDisplayName, hydrating, trackpadNavigation, viewingSnapshot?.snapshot_id, latestSnapshotId, upstreamBlockerByNode, pinnedParams, variables, updateParameterBinding, updateNodeParams, updateInlineValue, inspectInput, updateCommentNodeText, viewerView, viewerViewLoaded, viewerViewManaged, setWorkflowViewerDefault, previewNodeOrder],
+    [workflowId, workflowName, computeNodesById, workflowDevices.state?.bindings, packDisplayName, hydrating, trackpadNavigation, viewingSnapshot, latestSnapshotId, pinnedParams, variables, updateParameterBinding, updateNodeParams, updateInlineValue, inspectInput, updateCommentNodeText, onRefreshIfSelection, cases.ifRefreshingByNode, viewerView, viewerViewLoaded, viewerViewManaged, setWorkflowViewerDefault, previewNodeOrder],
   );
 
   // Push job runtime + resolved previews + previewOpen into each node's
@@ -1534,13 +1736,25 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     .filter(job => job.parent_job_id)
     .flatMap(job => Object.values(job.output_handles ?? {}))), [canvasJobs]);
   useEffect(() => {
-    setNodes((current) =>
-      current.map((n) => {
+    setNodes((current) => {
+      const nodeById = new Map(current.map((item) => [item.id, item]));
+      return current.map((n) => {
         if (commentNodeData(n.data)) return n;
         if ((n.data as ViewNodeData).kind === "view") {
           const edge = edges.find((e) => e.target === n.id && e.targetHandle === "in");
-          const preview = edge ? previewsByGraphNode[edge.source]?.[edge.sourceHandle ?? ""] : undefined;
-          const target = edge && preview && preview.handle_id === outputHandleIdsByGraphNode[edge.source]?.[edge.sourceHandle ?? ""] ? preview : null;
+          const resolved = edge
+            ? resolveEffectiveEdgeSource({
+                source: edge.source,
+                sourceHandle: edge.sourceHandle ?? "",
+                nodeById,
+                edges,
+                routing: effectiveConditionalRouting,
+              })
+            : null;
+          const srcNode = resolved?.status === "resolved" ? resolved.nodeId : edge?.source;
+          const srcPort = resolved?.status === "resolved" ? resolved.port : (edge?.sourceHandle ?? "");
+          const preview = edge && srcNode ? previewsByGraphNode[srcNode]?.[srcPort] : undefined;
+          const target = edge && srcNode && preview && preview.handle_id === outputHandleIdsByGraphNode[srcNode]?.[srcPort] ? preview : null;
           if ((n.data as ViewNodeData).target === target) return n;
           return { ...n, data: { ...n.data, target } };
         }
@@ -1563,6 +1777,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         const nv = cases.caseScoped ? undefined : nodeViewerFramesByGraphNode[n.id];
         const pr = previewRefreshByGraphNode[n.id] ?? 0;
         const po = previewOpenByGraphNode[n.id] ?? null;
+        const ub = upstreamBlockerByNode[n.id];
         // Value-level runtime compare so a WS update that keeps a node's
         // aggregate state unchanged doesn't mint a new node identity —
         // xyflow's adoptUserNodes would otherwise reset handleBounds and
@@ -1571,6 +1786,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         // update so reference equality alone would churn every node.
         if (
           runtimeEqual(rt, d.runtime) &&
+          ub === d.upstreamBlocker &&
           pv === d.previews &&
           outputHandleIds === d.outputHandleIds &&
           ps === d.previewShards &&
@@ -1590,6 +1806,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
           data: {
             ...n.data,
             runtime: rt,
+            upstreamBlocker: ub,
             previews: pv,
             outputHandleIds,
             previewShards: ps,
@@ -1603,10 +1820,12 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             previewOpen: po,
           },
         };
-      }),
-    );
+      });
+    });
   }, [
+    effectiveConditionalRouting,
     runtimeByGraphNode,
+    upstreamBlockerByNode,
     previewsByGraphNode,
     previewShardsByGraphNode,
     visibleShardHandles,
@@ -1961,9 +2180,9 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   const connectionContext = useMemo(() => ({
     nodes: nodes.flatMap(n => {
       const d = algorithmDataForNode(n);
-      return d ? [{ ...assemblyFields(d.assembly), ...constantFields(d.pack.name), id: n.id, algorithm_name: d.pack.name, algorithm_version: d.pack.version,
+      return d ? [{ ...assemblyFields(d.assembly), ...constantFields(d.pack.name), ...ifFields(d.pack.name), ...portalFields(d.pack.name), id: n.id, algorithm_name: d.pack.name, algorithm_version: d.pack.version,
         position: n.position, params: omitEmptyOptionalPaths(d.pack.params, d.params ?? {}), port_values: (d as AlgorithmNodeData).port_values ?? {}, arrayed_toggle: d.arrayed_toggle,
-        assigned_node_id: d.assigned_node_id }] : [];
+        assigned_node_id: d.assigned_node_id, conditional: d.conditionalDecision ?? undefined }] : [];
     }),
     // Prefer on-canvas declarations for nodes with a frozen interface.
     catalogByKey: new Map([...catalogByKey, ...nodes.flatMap(n => {
@@ -2041,6 +2260,95 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   const [nodeMenu, setNodeMenu] = useState<{ nodeId: string; position: NodeMenuPosition } | null>(null);
   const closeCreationMenu = useCallback(() => setCreationAnchor(null), []);
 
+  const focusCanvasNode = useCallback(
+    (targetId: string) => {
+      const target = nodesRef.current.find((n) => n.id === targetId);
+      if (!target) return;
+      setNodes((current) =>
+        current.map((n) => ({
+          ...n,
+          selected: n.id === targetId,
+        })),
+      );
+      if (rfInstance) {
+        const w = (target.measured as { width?: number } | undefined)?.width ?? 200;
+        const h = (target.measured as { height?: number } | undefined)?.height ?? 80;
+        const zoom = Math.max(0.6, Math.min(1.5, rfInstance.getZoom()));
+        rfInstance.setCenter(target.position.x + w / 2, target.position.y + h / 2, {
+          zoom,
+          duration: 240,
+        });
+      }
+    },
+    [rfInstance, setNodes],
+  );
+
+  const renamePortalIn = useCallback(
+    (oldId: string, newId: string): { ok: boolean; error?: string } => {
+      const res = renamePortalInCanvasState(nodesRef.current, edgesRef.current, oldId, newId);
+      if (!res.ok) return res;
+      if (newId === oldId) return { ok: true };
+      const wire = lastHydratedWireRef.current;
+      if (wire) {
+        lastHydratedWireRef.current = {
+          ...wire,
+          nodes: wire.nodes.map((n) => {
+            if (n.id === oldId) return { ...n, id: newId };
+            if (isPortalOutGraphNode(n) && portalSourceIdFromParams(n.params) === oldId) {
+              return { ...n, params: { ...(n.params ?? {}), [PORTAL_ID_PARAM]: newId } };
+            }
+            return n;
+          }),
+          edges: wire.edges.map((e) => ({
+            ...e,
+            source: e.source === oldId ? newId : e.source,
+            target: e.target === oldId ? newId : e.target,
+          })),
+        };
+      }
+      setNodes(res.nodes);
+      setEdges(res.edges);
+      setNodeMenu((menu) => (menu && menu.nodeId === oldId ? { ...menu, nodeId: newId } : menu));
+      requestAnimationFrame(() => updateNodeInternals(newId));
+      return { ok: true };
+    },
+    [setNodes, setEdges, updateNodeInternals],
+  );
+
+  const createPortalOutput = useCallback(
+    (portalInId: string) => {
+      const sourceIn = nodesRef.current.find((n) => n.id === portalInId);
+      if (!sourceIn) return;
+      setFitInitialGraph(false);
+      const existingIds = new Set(nodesRef.current.map((n) => n.id));
+      const existingOutputs = referencingPortalOutputs(nodesRef.current, portalInId);
+      const id = suggestPortalOutId(existingIds, portalInId);
+      const position = {
+        x: sourceIn.position.x + 280,
+        y: sourceIn.position.y + existingOutputs.length * 104,
+      };
+      const pack = portalOutPresentation();
+      const outNode: Node<AlgorithmNodeData> = {
+        id,
+        type: "algorithm",
+        position,
+        selected: true,
+        data: {
+          pack,
+          assigned_node_id: null,
+          params: { [PORTAL_ID_PARAM]: portalInId },
+          ...({ arrayed_toggle: false, parallelism: 1 } as object),
+        },
+      };
+      setNodes((current) =>
+        current
+          .map((n) => (n.selected ? { ...n, selected: false } : n))
+          .concat(outNode),
+      );
+    },
+    [setNodes],
+  );
+
   // --- dynamic minZoom: fit the full node chain horizontally ----------
   const [dynamicMinZoom, setDynamicMinZoom] = useState<number>(0.05);
   const minZoomTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2109,20 +2417,36 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         }));
         return;
       }
-      const pack = choice && catalogByKey.get(`${canonicalPackageName(choice.name)}@${choice.version}`);
+      const pack = choice && (
+        isIfName(choice.name)
+          ? ifPresentation()
+          : isPortalInName(choice.name)
+            ? portalInPresentation()
+            : isPortalOutName(choice.name)
+              ? portalOutPresentation()
+              : catalogByKey.get(`${canonicalPackageName(choice.name)}@${choice.version}`)
+      );
       if (!pack) return;
+      const isBuiltinIf = isIfName(pack.name);
+      const isBuiltinPortal = isPortalName(pack.name);
+      const existingIds = new Set(nodesRef.current.map((n) => n.id));
+      const nodeId = isPortalInName(pack.name)
+        ? suggestPortalInId(existingIds)
+        : isPortalOutName(pack.name)
+          ? suggestPortalOutId(existingIds)
+          : mintId("n");
 
       const node: Node<AlgorithmNodeData> = {
-        id: mintId("n"),
+        id: nodeId,
         type: "algorithm",
         position,
         data: {
           pack,
-          interface_snapshot: capturePersistedInterface(pack),
+          interface_snapshot: (isBuiltinIf || isBuiltinPortal) ? undefined : capturePersistedInterface(pack),
           assembly: pack.name === ASSEMBLE ? newAssembly() : undefined,
-          device: "default",
+          device: (isBuiltinIf || isBuiltinPortal) ? undefined : "default",
           assigned_node_id: null,
-          params: initialParameters(pack),
+          params: isPortalInName(pack.name) ? {} : initialParameters(pack),
           ...({ arrayed_toggle: false, parallelism: pack.parallelism ?? 1 } as object),
         },
       };
@@ -2285,6 +2609,10 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       };
       return {
         id: n.id,
+        ...assemblyFields(d.assembly),
+        ...constantFields(d.pack.name),
+        ...ifFields(d.pack.name),
+        ...portalFields(d.pack.name),
         algorithm_name: data.pack.name,
         algorithm_version: data.pack.version,
         position: n.position,
@@ -2294,6 +2622,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         params: omitEmptyOptionalPaths(d.pack.params, d.params ?? {}), port_values: (d as AlgorithmNodeData).port_values ?? {},
         assigned_node_id: data.assigned_node_id,
         arrayed_toggle: Boolean(d.arrayed_toggle),
+        conditional: d.conditionalDecision ?? undefined,
       };
     });
     const graphEdges = edges.filter((e) => graphNodes.some((n) => n.id === e.source) && graphNodes.some((n) => n.id === e.target)).map((e) => ({
@@ -2329,17 +2658,30 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       const label = formatTypeLabel(t);
       const labelLong = formatTypeLabelLong(t);
       const sourceHandleName = e.sourceHandle ?? "";
+      const resolvedSrc = resolveThroughPortals(graphNodes, graphEdges, e.source, sourceHandleName);
+      const effSrc = resolvedSrc?.nodeId ?? e.source;
+      const effPort = resolvedSrc?.port ?? sourceHandleName;
       const handleId =
-        previewsByGraphNode[e.source]?.[sourceHandleName]?.handle_id
-        ?? outputHandleByGraphNode.get(e.source)?.[sourceHandleName]
+        previewsByGraphNode[effSrc]?.[effPort]?.handle_id
+        ?? outputHandleByGraphNode.get(effSrc)?.[effPort]
         ?? null;
       const prev = e.data as TypedEdgeData | undefined;
+      const inactiveEdgeSet = effectiveConditionalRouting ? new Set(effectiveConditionalRouting.inactive_edges) : null;
+      const branchInactive = inactiveEdgeSet ? inactiveEdgeSet.has(e.id) : false;
+      const targetDecision = effectiveConditionalRouting?.decisions[e.target];
+      const branchSelected = Boolean(
+        !branchInactive &&
+        targetDecision?.status === "resolved" &&
+        targetDecision.selected_port === (e.targetHandle ?? ""),
+      );
       if (
         prev?.invalidReason === invalidReason &&
         prev?.label === label &&
         prev.labelLong === labelLong &&
         prev.handleId === handleId &&
-        prev.edgeType === t
+        prev.edgeType === t &&
+        Boolean(prev.branchInactive) === branchInactive &&
+        Boolean(prev.branchSelected) === branchSelected
       ) {
         return e;
       }
@@ -2352,10 +2694,12 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
           invalidReason,
           edgeType: t,
           handleId,
+          branchInactive,
+          branchSelected,
         },
       };
     });
-  }, [edges, nodes, catalogByKey, previewsByGraphNode, canvasJobs, edgeIssues]);
+  }, [edges, nodes, catalogByKey, previewsByGraphNode, canvasJobs, edgeIssues, effectiveConditionalRouting]);
 
   // Snapshot-mode counterparts. Derived from viewingSnapshot +
   // snapshotSelectedGraphNodeId so the read-only inspector reflects
@@ -2375,6 +2719,9 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       (n) => n.id === snapshotSelectedGraphNodeId,
     );
     if (!gn || isNonExecutingGraphNode(gn)) return null;
+    if (isIfGraphNode(gn)) return ifPresentation();
+    if (isPortalInGraphNode(gn)) return portalInPresentation();
+    if (isPortalOutGraphNode(gn)) return portalOutPresentation();
     return catalogByKey.get(`${gn.algorithm_name}@${gn.algorithm_version}`) ?? null;
   }, [viewingSnapshot, snapshotSelectedGraphNodeId, catalogByKey]);
 
@@ -2410,10 +2757,18 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       });
       // Source handle from the frozen job for this graph node (if any
       // job attributed to this slot produced named outputs).
-      const srcJob = viewingSnapshot.jobs.find(
-        (j) => j.graph_node_id === ge.source,
+      const resolvedSnapSrc = resolveThroughPortals(
+        viewingSnapshot.graph.nodes,
+        viewingSnapshot.graph.edges,
+        ge.source,
+        ge.sourceHandle,
       );
-      const handleId = srcJob?.output_handles?.[ge.sourceHandle] ?? null;
+      const effSnapNodeId = resolvedSnapSrc?.nodeId ?? ge.source;
+      const effSnapPort = resolvedSnapSrc?.port ?? ge.sourceHandle;
+      const srcJob = viewingSnapshot.jobs.find(
+        (j) => j.graph_node_id === effSnapNodeId,
+      );
+      const handleId = srcJob?.output_handles?.[effSnapPort] ?? null;
       // We don't know the producing compute node without a getHandle
       // round-trip; the inspector fetches HandleInfo internally which
       // carries node_id — but the OpenInCocoderButton needs the full
@@ -2467,6 +2822,10 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       };
       return {
         id: n.id,
+        ...assemblyFields(d.assembly),
+        ...constantFields(d.pack.name),
+        ...ifFields(d.pack.name),
+        ...portalFields(d.pack.name),
         algorithm_name: data.pack.name,
         algorithm_version: data.pack.version,
         position: n.position,
@@ -2487,7 +2846,10 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       edges: graphEdges,
       catalogByKey,
     });
-    const target = previewsByGraphNode[selectedEdge.source]?.[sourceHandle];
+    const resolvedDraftSrc = resolveThroughPortals(graphNodes, graphEdges, selectedEdge.source, sourceHandle);
+    const effDraftNodeId = resolvedDraftSrc?.nodeId ?? selectedEdge.source;
+    const effDraftPort = resolvedDraftSrc?.port ?? sourceHandle;
+    const target = previewsByGraphNode[effDraftNodeId]?.[effDraftPort];
     const computeNode =
       target && target.node_id ? computeNodesById[target.node_id] ?? null : null;
     // Build a synthetic GraphNode from the react-flow node so the
@@ -2611,7 +2973,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // --- graph <-> wire ---------------------------------------------------
   const toGraph = useCallback((): WorkflowGraph => {
     return {
-      variables, variable_values: variableValues,
+      variables,
       recipe_dependencies: lastHydratedWireRef.current?.recipe_dependencies ?? [],
       execution: lastHydratedWireRef.current?.execution ?? null,
       pinned_params: pinnedParams,
@@ -2641,21 +3003,25 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
           arrayed_toggle?: boolean;
           parallelism?: number;
         };
+        const isBuiltinIf = isIfName(d.pack.name);
+        const isBuiltinPortal = isPortalName(d.pack.name);
+        const isBuiltinNonDevice = isBuiltinIf || isBuiltinPortal;
         return {
           id: n.id,
-          ...assemblyFields(d.assembly), ...constantFields(d.pack.name),
+          ...assemblyFields(d.assembly), ...constantFields(d.pack.name), ...ifFields(d.pack.name), ...portalFields(d.pack.name),
           algorithm_name: d.pack.name,
           algorithm_version: d.pack.version,
-          ...(d.interface_snapshot ? {interface_snapshot:d.interface_snapshot} : {}),
+          ...(!isBuiltinNonDevice && d.interface_snapshot ? {interface_snapshot:d.interface_snapshot} : {}),
           ...(d.code_identity === null ? {code_identity:null} : {}),
           position: { x: n.position.x, y: n.position.y },
-          local_params: d.local_params ?? [],
-          param_bindings: d.param_bindings ?? {},
-          params: omitEmptyOptionalPaths(d.pack.params, d.params ?? {}), port_values: d.pack.manifest_hash ? reconcileInlineValues(d.pack.inputs, d.port_values, edges.filter(e => e.target === n.id).map(e => e.targetHandle), !!(d.arrayed_toggle && d.pack.arrayable)) : d.port_values,
-          device: d.device ?? "default",
-          assigned_node_id: d.assigned_node_id,
+          local_params: isBuiltinPortal ? [] : (d.local_params ?? []),
+          param_bindings: isBuiltinPortal ? {} : (d.param_bindings ?? {}),
+          params: isPortalInName(d.pack.name) ? {} : omitEmptyOptionalPaths(d.pack.params, d.params ?? {}),
+          port_values: isBuiltinPortal ? {} : (d.pack.manifest_hash ? reconcileInlineValues(d.pack.inputs, d.port_values, edges.filter(e => e.target === n.id).map(e => e.targetHandle), !!(d.arrayed_toggle && d.pack.arrayable)) : d.port_values),
+          ...(isBuiltinNonDevice ? {} : { device: d.device ?? "default" }),
+          assigned_node_id: isBuiltinNonDevice ? null : d.assigned_node_id,
           // Structural — see docs/pack-spec.md#arrayed-and-arrayable.
-          arrayed_toggle: Boolean(d.arrayed_toggle),
+          arrayed_toggle: isBuiltinPortal ? false : Boolean(d.arrayed_toggle),
           // Structural — bounded parallel shard dispatch (default 1).
           parallelism: Math.max(1, Number(d.parallelism ?? 1)),
           // Cosmetic — persisted with the workflow so it survives
@@ -2667,12 +3033,11 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       }),
       edges: edges.map(serializeDraftEdge),
     } as unknown as WorkflowGraph;
-  }, [nodes, edges, previewOpenByGraphNode, pinnedParams, variables, variableValues, casePreviewNodes]);
+  }, [nodes, edges, previewOpenByGraphNode, pinnedParams, variables, casePreviewNodes]);
 
   const fromGraph = useCallback(
     (graph: WorkflowGraph): void => {
       setVariables(graph.variables ?? {});
-      setVariableValues(graph.variable_values ?? {});
       setPinnedParams(graph.pinned_params ?? {});
       setCasePreviewNodes(graph.case_preview_nodes ?? {});
       // Seed the observer-state map from the graph's own cosmetic
@@ -2732,7 +3097,17 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
               data: { kind: "view", title: gn.title ?? "视图", comment: gn.comment ?? null },
             } as Node<any>;
           }
-          const found = latestCatalogByKey.current.get(`${gn.algorithm_name}@${gn.algorithm_version}`);
+          const isBuiltinIf = isIfGraphNode(gn);
+          const isBuiltinPortalIn = isPortalInGraphNode(gn);
+          const isBuiltinPortalOut = isPortalOutGraphNode(gn);
+          const isBuiltinNoReplacement = isBuiltinIf || isBuiltinPortalIn || isBuiltinPortalOut;
+          const found = isBuiltinIf
+            ? ifPresentation()
+            : isBuiltinPortalIn
+              ? portalInPresentation()
+              : isBuiltinPortalOut
+                ? portalOutPresentation()
+                : latestCatalogByKey.current.get(`${gn.algorithm_name}@${gn.algorithm_version}`);
           const pack: CatalogPack = found ?? {
             name: gn.algorithm_name, version: gn.algorithm_version,
             manifest_hash: "", node_ids: [], description: "包未发现（未安装/未发现）",
@@ -2741,12 +3116,12 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             outputs: Object.fromEntries(graph.edges.filter(e => e.source === gn.id).map(e => [e.sourceHandle, {tags: [], storage: "file", preview: null, description: null}])),
           };
           if (!found) missingPacks.push(`${gn.algorithm_name}@${gn.algorithm_version}`);
-          const ownReplacementBaseline = replacementBaselineFromGraph(pack, gn.port_types, gn.arrayed_toggle, found?.arrayable);
+          const ownReplacementBaseline = isBuiltinNoReplacement ? null : replacementBaselineFromGraph(pack, gn.port_types, gn.arrayed_toggle, found?.arrayable);
           // Exact installed versions carry a complete immutable I/O contract.
           // This also covers legacy graph nodes that did not persist
           // ``port_types`` and are currently in fan-out mode.
-          const catalogReplacementBaseline = found?.manifest_hash ? found : null;
-          const connectionInferred = !ownReplacementBaseline && !catalogReplacementBaseline
+          const catalogReplacementBaseline = !isBuiltinNoReplacement && found?.manifest_hash ? found : null;
+          const connectionInferred = !isBuiltinNoReplacement && !ownReplacementBaseline && !catalogReplacementBaseline
             && replacementCandidatesFromConnections(gn.id, graph, catalog).length > 0;
           const node: Node<AlgorithmNodeData> = {
             id: gn.id,
@@ -2754,13 +3129,13 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             position: gn.position,
             data: {
               pack,
-              interface_snapshot: gn.interface_snapshot,
-              replacementBaseline: catalogReplacementBaseline ?? ownReplacementBaseline ?? (connectionInferred ? pack : undefined),
-              replacementBasis: ownReplacementBaseline ? undefined : catalogReplacementBaseline ? `依据本机 ${found!.name}@${found!.version} 的完整 I/O 声明` : connectionInferred ? '基于图上已使用的连线/内联输入推断（弱保证：未使用端口未验证）' : undefined,
-              replacementMode: ownReplacementBaseline || catalogReplacementBaseline ? 'strict' : connectionInferred ? 'connections' : undefined,
+              interface_snapshot: isBuiltinIf ? undefined : gn.interface_snapshot,
+              replacementBaseline: isBuiltinIf ? undefined : (catalogReplacementBaseline ?? ownReplacementBaseline ?? (connectionInferred ? pack : undefined)),
+              replacementBasis: isBuiltinIf ? undefined : (ownReplacementBaseline ? undefined : catalogReplacementBaseline ? `依据本机 ${found!.name}@${found!.version} 的完整 I/O 声明` : connectionInferred ? '基于图上已使用的连线/内联输入推断（弱保证：未使用端口未验证）' : undefined),
+              replacementMode: isBuiltinIf ? undefined : (ownReplacementBaseline || catalogReplacementBaseline ? 'strict' : connectionInferred ? 'connections' : undefined),
               assembly: gn.assembly,
-              device: gn.device ?? "default",
-              assigned_node_id: gn.assigned_node_id,
+              device: isBuiltinIf ? undefined : (gn.device ?? "default"),
+              assigned_node_id: isBuiltinIf ? null : gn.assigned_node_id,
               ...({ local_params: gn.local_params, param_bindings: gn.param_bindings, params: omitEmptyOptionalPaths(pack.params, gn.params ?? {}), port_values: found ? reconcileInlineValues(pack.inputs, gn.port_values, graph.edges.filter(e => e.target === gn.id).map(e => e.targetHandle), !!(gn.arrayed_toggle && pack.arrayable)) : gn.port_values } as object),
               ...({ arrayed_toggle: gn.arrayed_toggle ?? false } as object),
               ...({ parallelism: gn.parallelism ?? 1 } as object),
@@ -2876,10 +3251,8 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // position / preview_open excluded). Passed to RunsPanel to drive both the
   // sentinel row visibility and the "检查" modal content.
   const analysisGraph = useMemo(
-    () => (cases.caseScoped && cases.selected && cases.selected !== DEFAULT_CASE
-      ? { ...toGraph(), variable_values: visibleCaseValues }
-      : toGraph()),
-    [toGraph, cases.caseScoped, cases.selected, visibleCaseValues, lastHydratedWireRef.current],
+    () => ({ ...toGraph(), variable_values: visibleCaseValues }),
+    [toGraph, visibleCaseValues, lastHydratedWireRef.current],
   );
   const capabilityChecks = useCapabilityChecks(analysisGraph, JSON.stringify([catalog.map(p => [p.name, p.version, p.manifest_hash]), computeNodes.map(n => n.node_id), reconnectTick, workflowDevices.state?.revision]), !viewingSnapshot, workflowId);
   const analysisCaseId = cases.caseScoped ? (cases.selected || null) : null;
@@ -2898,14 +3271,24 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     },
   );
   useEffect(() => {
-    if (executionAnalysis.data) setEdgeIssues(executionAnalysis.data.issues ?? []);
+    if (executionAnalysis.data) {
+      setEdgeIssues(executionAnalysis.data.issues ?? []);
+      setConditionalRouting(executionAnalysis.data.routing ?? null);
+    }
   }, [executionAnalysis.data]);
+  const analysisEditMatches = executionAnalysis.isCurrent || (
+    Boolean(executionAnalysis.data) && executionAnalysis.edit === executionAnalysis.resultEdit
+  );
+  const analysisGraphNodes = analysisEditMatches ? executionAnalysis.data?.graph.nodes : undefined;
   const resolvedCanvasContext = useMemo(() => ({
     ...canvasContextValue,
+    onRenamePortalIn: viewingSnapshot ? undefined : renamePortalIn,
+    onCreatePortalOutput: viewingSnapshot ? undefined : createPortalOutput,
+    onFocusNode: viewingSnapshot ? undefined : focusCanvasNode,
     casePreviewNodes,
     effectiveParamsByNode: Object.fromEntries(
-      (executionAnalysis.isCurrent ? executionAnalysis.data?.graph.nodes ?? [] : []).map(node => {
-        if (cases.selected === DEFAULT_CASE) return [node.id, node.params];
+      (viewingSnapshot?.graph.nodes ?? analysisGraphNodes ?? []).map(node => {
+        if (viewingSnapshot) return [node.id, node.params];
         const params = { ...node.params };
         for (const [parameter, variable] of Object.entries(node.param_bindings ?? {})) {
           params[parameter] = Object.hasOwn(visibleCaseValues, variable) ? visibleCaseValues[variable] : variables[variable]?.default;
@@ -2913,7 +3296,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         return [node.id, params];
       }),
     ),
-  }), [canvasContextValue, casePreviewNodes, executionAnalysis.data, executionAnalysis.isCurrent, cases.selected, visibleCaseValues, variables]);
+  }), [canvasContextValue, viewingSnapshot, renamePortalIn, createPortalOutput, focusCanvasNode, casePreviewNodes, analysisGraphNodes, visibleCaseValues, variables]);
   const draftDiff: DiffItem[] = executionAnalysis?.data?.diff ?? [];
   useEffect(() => {
     // Keep the last validated selection while the periodic refresh is in
@@ -2950,6 +3333,14 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       if (!generationByNode[nodeId]) changedGenerations.add(nodeId);
     }
     previewGenerationByNodeRef.current = generationByNode;
+    if (changedGenerations.size > 0) {
+      for (const key of Object.keys(previewSettledByKeyRef.current)) {
+        const nodeId = key.split("\u0000", 1)[0];
+        if (changedGenerations.has(nodeId)) {
+          delete previewSettledByKeyRef.current[key];
+        }
+      }
+    }
     const dropChangedNodes = <T,>(previous: Record<string, T>): Record<string, T> => {
       if (changedGenerations.size === 0) return previous;
       let changed = false;
@@ -3019,6 +3410,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         );
         if (allPreviewWork.length === 0) {
           previewWorkByKeyRef.current = {};
+          previewSettledByKeyRef.current = {};
           setHydrating(false);
           return;
         }
@@ -3028,14 +3420,30 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             previewWorkPriority(item, order),
           ]),
         );
+        const itemKey = (item: (typeof allPreviewWork)[number]) =>
+          `${item.graphNodeId}\u0000${item.portName}\u0000${"elementId" in item ? item.elementId : ""}`;
+        const itemIdentity = (item: (typeof allPreviewWork)[number]) =>
+          `${item.handleId}\u0000${typeGeneration}`;
         const nextWorkByKey: Record<string, string> = {};
-        const newWork = allPreviewWork.filter(item => {
-          const key = `${item.graphNodeId}\u0000${item.portName}\u0000${"elementId" in item ? item.elementId : ""}`;
-          const identity = `${item.handleId}\u0000${typeGeneration}`;
+        const newWork: typeof allPreviewWork = [];
+        const workToFetch: typeof allPreviewWork = [];
+        for (const item of allPreviewWork) {
+          const key = itemKey(item);
+          const identity = itemIdentity(item);
           nextWorkByKey[key] = identity;
-          return previewWorkByKeyRef.current[key] !== identity;
-        });
+          if (previewWorkByKeyRef.current[key] !== identity) {
+            newWork.push(item);
+          }
+          if (previewSettledByKeyRef.current[key] !== identity) {
+            workToFetch.push(item);
+          }
+        }
         previewWorkByKeyRef.current = nextWorkByKey;
+        for (const key of Object.keys(previewSettledByKeyRef.current)) {
+          if (nextWorkByKey[key] !== previewSettledByKeyRef.current[key]) {
+            delete previewSettledByKeyRef.current[key];
+          }
+        }
         // Existing handles are already painted. Mark only newly materialised
         // shard/parent handles loading, preserving every other node's data
         // identity and preventing React Flow from re-adopting the whole graph.
@@ -3051,39 +3459,65 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         // Apply the selected runtime and its port-level loading map together.
         // This prevents the one-render "never ran" flash between them.
         setHydrating(false);
-        const handleIds = [...new Set(allPreviewWork.map(item => item.handleId))];
+        if (workToFetch.length === 0) {
+          return;
+        }
+        const handleIds = [...new Set(workToFetch.map(item => item.handleId))];
+        const fetchedHandleSet = new Set(handleIds);
         const applyFacts = (response: Awaited<ReturnType<typeof getHandleFacts>>) => {
           if (cancelled) return [] as string[];
           const pendingIds = new Set<string>();
           const failedIds = new Map<string, string>();
+          const readyByHandle = new Map<string, Record<string, unknown>>();
           for (const fact of response.facts) {
-            if (fact.status === "ready" && fact.facts) seedEdgeFacts(fact.handle_id, fact.facts);
+            if (fact.status === "ready" && fact.facts) {
+              seedEdgeFacts(fact.handle_id, fact.facts);
+              readyByHandle.set(fact.handle_id, fact.facts);
+            }
             if (fact.status === "pending") pendingIds.add(fact.handle_id);
             if (fact.status === "failed") failedIds.set(fact.handle_id, fact.error || "产物信息不可用");
           }
-          const next: Record<string, Record<string, boolean>> = {};
-          const failed: Record<string, Record<string, string>> = {};
-          const ready: Record<string, Record<string, Record<string, unknown>>> = {};
-          for (const item of allPreviewWork) {
-            if (pendingIds.has(item.handleId)) (next[item.graphNodeId] ??= {})[item.portName] = true;
-            const error = failedIds.get(item.handleId);
-            if (error) (failed[item.graphNodeId] ??= {})[item.portName] = error;
-            const fact = response.facts.find(candidate => candidate.handle_id === item.handleId);
-            if (fact?.status === "ready" && fact.facts) {
-              (ready[item.graphNodeId] ??= {})[item.portName] = fact.facts;
+          const touchedItems = workToFetch.filter((item) => fetchedHandleSet.has(item.handleId));
+          setPreviewFactsPendingByGraphNode((previous) => {
+            let next = previous;
+            for (const item of touchedItems) {
+              const isPending = pendingIds.has(item.handleId);
+              const hadPending = Boolean(next[item.graphNodeId]?.[item.portName]);
+              if (isPending === hadPending) continue;
+              if (next === previous) next = { ...previous };
+              const ports = { ...(next[item.graphNodeId] ?? {}) };
+              if (isPending) ports[item.portName] = true;
+              else delete ports[item.portName];
+              next[item.graphNodeId] = ports;
             }
-          }
-          setPreviewFactsPendingByGraphNode(next);
-          setPreviewFactsFailedByGraphNode(failed);
+            return next;
+          });
+          setPreviewFactsFailedByGraphNode((previous) => {
+            let next = previous;
+            for (const item of touchedItems) {
+              const error = failedIds.get(item.handleId);
+              const prevErr = next[item.graphNodeId]?.[item.portName];
+              if (error === prevErr) continue;
+              if (next === previous) next = { ...previous };
+              const ports = { ...(next[item.graphNodeId] ?? {}) };
+              if (error) ports[item.portName] = error;
+              else delete ports[item.portName];
+              next[item.graphNodeId] = ports;
+            }
+            return next;
+          });
           // A follow-up poll only contains the handles that were pending on
           // the prior pass.  Merge it so ready facts already painted on other
           // ports do not disappear while one slow artifact is still probing.
-          setPreviewFactsByGraphNode(previous => {
-            const merged = { ...previous };
-            for (const [graphNodeId, ports] of Object.entries(ready)) {
-              merged[graphNodeId] = { ...(merged[graphNodeId] ?? {}), ...ports };
+          setPreviewFactsByGraphNode((previous) => {
+            let next = previous;
+            for (const item of touchedItems) {
+              const facts = readyByHandle.get(item.handleId);
+              if (!facts) continue;
+              if (next === previous) next = { ...previous };
+              next[item.graphNodeId] = { ...(next[item.graphNodeId] ?? {}), [item.portName]: facts };
             }
-            return merged;
+            return next;
           });
           return [...pendingIds];
         };
@@ -3106,7 +3540,9 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
           // error state.
           console.warn("batched handle facts lookup failed", error);
         }
-        await Promise.allSettled(allPreviewWork.map(async (item) => {
+        await Promise.allSettled(workToFetch.map(async (item) => {
+          const key = itemKey(item);
+          const identity = itemIdentity(item);
           try {
             const info = await getHandle(
               item.handleId,
@@ -3114,6 +3550,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
               previewWorkPriority(item, order),
             );
             if (cancelled) return;
+            previewSettledByKeyRef.current[key] = identity;
             if ("elementId" in item) {
               setPreviewShardsByGraphNode(prev => {
                 const port = [...(prev[item.graphNodeId]?.[item.portName] ?? [])];
@@ -3127,7 +3564,10 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
           } catch (error) {
             if (!cancelled) setPreviewLoadErrorsByGraphNode(prev => ({ ...prev, [item.graphNodeId]: { ...(prev[item.graphNodeId] ?? {}), [item.portName]: error instanceof Error ? error.message : "handle lookup failed" } }));
           } finally {
-            if (!cancelled) setPreviewLoadingByGraphNode(prev => ({ ...prev, [item.graphNodeId]: { ...(prev[item.graphNodeId] ?? {}), [item.portName]: false } }));
+            if (!cancelled) setPreviewLoadingByGraphNode(prev => {
+              if (!prev[item.graphNodeId]?.[item.portName]) return prev;
+              return { ...prev, [item.graphNodeId]: { ...(prev[item.graphNodeId] ?? {}), [item.portName]: false } };
+            });
           }
         }));
       } finally { /* each metadata request settles its own pending flag */ }
@@ -3135,14 +3575,14 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     return () => { cancelled = true; };
   }, [JSON.stringify(canvasJobs.map(j => [j.job_id, j.output_handles])), typeGeneration]);
 
-  const stalenessByGraphNode = cases.caseScoped ? EMPTY_STALENESS : executionAnalysis.data?.staleness ?? EMPTY_STALENESS;
+  const stalenessByGraphNode = executionAnalysis.data?.staleness ?? EMPTY_STALENESS;
   useEffect(() => {
-    setNodes(current => applyStaleness(current, stalenessByGraphNode));
-  }, [stalenessByGraphNode, setNodes]);
+    setNodes(current => applyStaleness(current, stalenessByGraphNode, effectiveConditionalRouting));
+  }, [stalenessByGraphNode, effectiveConditionalRouting, setNodes]);
 
   const staleTotal = useMemo(
-    () => (viewingSnapshot ? 0 : staleCount(stalenessByGraphNode)),
-    [viewingSnapshot, stalenessByGraphNode],
+    () => (viewingSnapshot ? 0 : staleCount(stalenessByGraphNode, runtimeByGraphNode)),
+    [viewingSnapshot, stalenessByGraphNode, runtimeByGraphNode],
   );
 
   // Pan/zoom to the earliest topologically-dirty node — the "start
@@ -3152,7 +3592,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   // (self_dirty with no self_dirty ancestor).
   const onLocateEarliestStale = useCallback(() => {
     if (!rfInstance) return;
-    const target = earliestDirtyId(toGraph(), stalenessByGraphNode);
+    const target = earliestDirtyId(toGraph(), stalenessByGraphNode, runtimeByGraphNode);
     if (!target) return;
     const nd = rfInstance.getNode(target);
     if (!nd) return;
@@ -3163,7 +3603,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     const zoom = Math.max(0.75, rfInstance.getZoom());
     rfInstance.setCenter(cx, cy, { zoom, duration: 400 });
     setNodes((cur) => cur.map((n) => ({ ...n, selected: n.id === target })));
-  }, [rfInstance, stalenessByGraphNode, toGraph, setNodes]);
+  }, [rfInstance, stalenessByGraphNode, runtimeByGraphNode, toGraph, setNodes]);
 
   const [workflowMissing, setWorkflowMissing] = useState(false);
   const autosave = useWorkflowFile({
@@ -3182,22 +3622,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       await autosave.save();
       const wid = workflowIdRef.current;
       if (!wid) throw Error("保存后缺少工作流 ID");
-      if (cases.caseScoped || cases.data.cases.length > 1) {
-        await cases.run([cases.selected]);
-        return;
-      }
-      const runResult = await runWorkflow(wid);
-      if (!runResult.snapshot_id) return;
-      // The toolbar starts a whole graph; every node may replace its output.
-      // Apply the same dispatch-time rule as the per-node play button.
-      resetAllNodeViewersForWorkflowRun();
-      // Snapshot was just created from the current draft. Fetch the
-      // frozen graph so the draft-modified badge clears immediately
-      // after a successful run.
-      void getSnapshot(runResult.snapshot_id).then((snap) => {
-        setLatestSnapshotGraph(snap.graph);
-        setLatestSnapshotId(runResult.snapshot_id);
-      }).catch(() => {/* best-effort; hydration on next load will fix */});
+      await cases.runSelected(wid);
     } catch (e) {
       if (
         e instanceof ApiError &&
@@ -3216,7 +3641,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     } finally {
       window.setTimeout(() => setRunning(false), 800);
     }
-  }, [autosave.save, resetAllNodeViewersForWorkflowRun, cases]);
+  }, [autosave.save, cases]);
 
   // "New workflow" is now a Gallery affordance; the toolbar navigates
   // back to the Gallery via onExitToGallery instead of clearing state
@@ -3298,6 +3723,10 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             setCanvasJobs([]);
             setEdgeIssues([]);
             resetAllNodeViewersForWorkflowRun();
+            previewGenerationByNodeRef.current = {};
+            previewWorkByKeyRef.current = {};
+            previewSettledByKeyRef.current = {};
+            setPreviewsByGraphNode({});
             setPreviewShardsByGraphNode({});
             setPreviewLoadingByGraphNode({});
             setPreviewFactsPendingByGraphNode({});
@@ -3351,6 +3780,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       name={workflowName}
       nodeCount={nodes.length}
       connected={connected}
+      httpDegraded={cases.httpDegraded}
       running={running}
       summary={workflowId ? runSummary : null}
       onNameChange={setWorkflowName}
@@ -3382,7 +3812,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
 
   const canvasContentSlot = (
     <>
-      {workflowId && !viewingSnapshot && <CaseSelector key={workflowId} cases={cases} beforeRun={async () => { await autosave.save(); }} />}
+      {workflowId && !viewingSnapshot && <CaseSelector key={workflowId} cases={cases} beforeRun={async () => { await autosave.save(); }} onOpenSnapshot={sid => void onOpenSnapshot(sid)} />}
       {workflowId && !viewingSnapshot && cases.matrixOpen && <CasesMatrix key={workflowId} workflowId={workflowId} cases={cases} previewNodes={casePreviewNodes} computeNodesById={computeNodesById}
         beforeRun={async () => { await autosave.save(); }} onOpen={sid => void onOpenSnapshot(sid)} />}
       {workflowFileError && <div role="alert">{workflowFileError}</div>}
@@ -3419,6 +3849,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             edgeTypes={edgeTypes}
             onNodesChange={onNodesChange as (c: NodeChange[]) => void}
             onEdgesChange={onEdgesChange}
+            onBeforeDelete={onBeforeDelete}
             onNodesDelete={onNodesDelete}
             onNodeClick={onNodeClick}
             onNodeContextMenu={onNodeContextMenu}
@@ -3469,18 +3900,36 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             closeCreationMenu();
           }} />
       )}
-      {nodeMenu && contextMenuNode && !viewingSnapshot && (
+      {nodeMenu && contextMenuNode && !viewingSnapshot && (() => {
+        const contextMenuNonJobBuiltin = Boolean(
+          contextMenuAlgorithm && (
+            isConstantName(contextMenuAlgorithm.pack.name)
+            || isIfName(contextMenuAlgorithm.pack.name)
+            || isPortalName(contextMenuAlgorithm.pack.name)
+          ),
+        );
+        const contextMenuIsPortalIn = isPortalInNodeData(contextMenuAlgorithm);
+        const contextMenuPortalTarget = isPortalOutNodeData(contextMenuAlgorithm)
+          ? portalSourceIdFromParams(contextMenuAlgorithm?.params)
+          : null;
+        return (
         <NodeContextMenu
           key={`${nodeMenu.nodeId}:${nodeMenu.position.x},${nodeMenu.position.y}`}
           position={nodeMenu.position}
-          canRun={contextMenuAlgorithm ? (contextMenuRunning ? Boolean(contextMenuAlgorithm.runtime?.job_id) : contextMenuHasPack) : false}
+          canRun={contextMenuAlgorithm && !contextMenuNonJobBuiltin ? (contextMenuRunning ? Boolean(contextMenuAlgorithm.runtime?.job_id) : contextMenuHasPack) : false}
           running={contextMenuRunning}
           hasPack={contextMenuHasPack}
           onClose={() => setNodeMenu(null)}
           onDelete={() => onNodesDelete([contextMenuNode])}
           onDuplicate={() => duplicateNodeAtOffset(contextMenuNode)}
+          onCreatePortalOutput={contextMenuIsPortalIn ? () => createPortalOutput(contextMenuNode.id) : undefined}
+          onLocatePortalInput={
+            contextMenuPortalTarget && nodes.some((n) => n.id === contextMenuPortalTarget)
+              ? () => focusCanvasNode(contextMenuPortalTarget)
+              : undefined
+          }
           casePreviewNodes={casePreviewNodes}
-          onToggleCasePreview={contextMenuAlgorithm && !isConstantName(contextMenuAlgorithm.pack.name) ? role => {
+          onToggleCasePreview={contextMenuAlgorithm && !contextMenuNonJobBuiltin ? role => {
             setCasePreviewNodes(current => {
               const next = { ...current };
               if (next[role] === contextMenuNode.id) delete next[role];
@@ -3489,14 +3938,14 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             });
           } : undefined}
           nodeId={contextMenuNode.id}
-          onReplace={contextMenuAlgorithm ? () => setReplacementNodeId(contextMenuNode.id) : undefined}
-          onRun={contextMenuAlgorithm ? () => {
+          onReplace={contextMenuAlgorithm && !contextMenuNonJobBuiltin ? () => setReplacementNodeId(contextMenuNode.id) : undefined}
+          onRun={contextMenuAlgorithm && !contextMenuNonJobBuiltin ? () => {
             if (contextMenuRunning) requestStopNode(contextMenuNode.id);
             else void dispatchRunNode(contextMenuNode.id).catch(error => {
               showToast({ tone: "error", message: error instanceof Error ? error.message : String(error) });
             });
           } : undefined}
-          onRefreshVisualizations={contextMenuAlgorithm ? async () => {
+          onRefreshVisualizations={contextMenuAlgorithm && !contextMenuNonJobBuiltin ? async () => {
             try {
               await refreshNodeVisualizations(contextMenuNode.id);
             } catch (error) {
@@ -3504,8 +3953,94 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
             }
           } : undefined}
           canRefreshVisualizations={contextMenuHasResultVisualization}
-          packHref={contextMenuAlgorithm ? `/packs?view=local&section=category&pack=${encodeURIComponent(`${contextMenuAlgorithm.pack.name}@${contextMenuAlgorithm.pack.version}`)}` : undefined}
+          packHref={contextMenuAlgorithm && !contextMenuNonJobBuiltin ? `/packs?view=local&section=category&pack=${encodeURIComponent(`${contextMenuAlgorithm.pack.name}@${contextMenuAlgorithm.pack.version}`)}` : undefined}
         />
+        );
+      })()}
+      {portalDeleteGuard && !viewingSnapshot && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="删除传送门入口确认"
+          data-hl-portal-delete-guard=""
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 1000,
+            background: "rgba(0, 0, 0, 0.45)",
+            display: "grid",
+            placeItems: "center",
+            padding: 16,
+          }}
+          onClick={() => setPortalDeleteGuard(null)}
+        >
+          <div
+            style={{
+              width: "min(440px, 100%)",
+              background: "var(--surface-2)",
+              border: "1px solid var(--border-strong)",
+              borderRadius: "var(--radius-md)",
+              boxShadow: "var(--shadow-lg, 0 12px 32px rgba(0,0,0,0.3))",
+              padding: 16,
+              color: "var(--text-body)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ fontWeight: 600, fontSize: "var(--fs-md)", color: "var(--text)" }}>
+              传送门入口仍有关联出口
+            </div>
+            <div style={{ fontSize: "var(--fs-xs)", lineHeight: 1.55, color: "var(--text-muted)" }}>
+              {portalDeleteGuard.blockedPortals.map((item) => (
+                <div key={item.portalInId} style={{ marginBottom: 4 }}>
+                  入口 <code style={{ fontFamily: "var(--font-mono)", color: "var(--text)" }}>{item.portalInId}</code>{" "}
+                  仍被 {item.outputIds.length} 个独立出口引用（
+                  <code style={{ fontFamily: "var(--font-mono)", color: "var(--text)" }}>
+                    {item.outputIds.join(", ")}
+                  </code>
+                  ）。删除入口不会静默级联删除出口，但这些出口会变为无效引用直到重选入口或被单独删除。
+                </div>
+              ))}
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="hl-button"
+                data-hl-portal-delete-cancel=""
+                onClick={() => setPortalDeleteGuard(null)}
+              >
+                取消（保留入口）
+              </button>
+              <button
+                type="button"
+                className="hl-button hl-button--ghost"
+                data-hl-portal-delete-locate=""
+                onClick={() => {
+                  const firstOut = portalDeleteGuard.blockedPortals[0]?.outputIds[0];
+                  setPortalDeleteGuard(null);
+                  if (firstOut) focusCanvasNode(firstOut);
+                }}
+              >
+                定位关联出口
+              </button>
+              <button
+                type="button"
+                className="hl-button"
+                data-hl-portal-delete-confirm=""
+                style={{ color: "var(--status-failed)", borderColor: "var(--status-failed)" }}
+                onClick={() => {
+                  const pending = portalDeleteGuard.pendingDelete;
+                  setPortalDeleteGuard(null);
+                  commitDeleteNodes(pending);
+                }}
+              >
+                仅删除入口（保留出口）
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {replacementNode && replacementData && !viewingSnapshot && <AlgorithmReplacementDialog
         current={replacementData.pack}
@@ -3555,8 +4090,17 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
 
   const packsSlot = <PackPalette catalog={catalog} onRefresh={refreshCatalog} />;
   const onWorkflowVariablesChange = (declarations: VariableDeclarations, values: Record<string, unknown>, rename?: { from: string; to: string }) => {
-    setVariables(declarations);
-    setVariableValues(values);
+    if (declarations !== variables) setVariables(declarations);
+    const next = { ...cases.values };
+    for (const [name, declaration] of Object.entries(declarations)) {
+      const key = declaration.case_value_key || name;
+      if (Object.hasOwn(values, name)) next[key] = values[name];
+      else delete next[key];
+    }
+    if (Object.keys(next).length !== Object.keys(cases.values).length ||
+        Object.entries(next).some(([key, value]) => !Object.is(value, cases.values[key]))) {
+      cases.edit(next);
+    }
     if (rename) setNodes(current => current.map(node => {
       const data = node.data as AlgorithmNodeData;
       if (!data.param_bindings) return node;
@@ -3567,7 +4111,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   };
   const deviceNames = logicalDevices(nodes.flatMap(n => {
     const data = algorithmNodeData(n.data);
-    return data && !isConstantName(data.pack.name) ? [data.device ?? "default"] : [];
+    return data && !isConstantName(data.pack.name) && !isIfName(data.pack.name) ? [data.device ?? "default"] : [];
   }), workflowDevices.state?.bindings, addedDevices);
   const browseNodeForVariable = (variable: string) => {
     const bindings = workflowDevices.state?.bindings;
@@ -3599,29 +4143,18 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     }
     return targets.size === 1 ? computeNodesById[[...targets][0]] : undefined;
   };
-  const workflowVariablesSlot = !viewingSnapshot && <>
-    <WorkflowVariables variables={variables} values={cases.selected === DEFAULT_CASE ? variableValues : visibleCaseValues}
-      valuesOnly={cases.selected !== DEFAULT_CASE} browseNodeFor={browseNodeForVariable}
-      onChange={cases.selected === DEFAULT_CASE ? onWorkflowVariablesChange : (_declarations, values) => {
-        const next = { ...cases.values };
-        for (const [name, declaration] of Object.entries(variables)) {
-          const key = declaration.case_value_key || name;
-          if (Object.hasOwn(values, name)) next[key] = values[name];
-          else delete next[key];
-        }
-        cases.edit(next);
-      }} />
-    {cases.dirty && <>
-      <button type="button" onClick={() => {
-        void cases.save(cases.selected).catch(err => cases.setError(String(err)));
-      }}>保存 Case 值</button>
-      <button type="button" onClick={() => void cases.reloadValues()}>重新载入已保存的值</button>
-    </>}
-  </>;
+  const workflowVariablesSlot = !viewingSnapshot && <WorkflowVariables variables={variables} values={visibleCaseValues}
+    browseNodeFor={browseNodeForVariable} onChange={onWorkflowVariablesChange}
+    caseActions={cases.dirty ? {
+      save: () => { void cases.save(cases.selected).catch(err => cases.reportActionError(err, "save")); },
+      reload: () => { void cases.reloadValues(); },
+    } : undefined} />;
   const workflowSlot = (
     <div className="hl-workflow-sidebar">
       {!viewingSnapshot && <WorkflowDevices key={workflowId} names={deviceNames} nodes={computeNodes} devices={workflowDevices}
         onAdd={name => setAddedDevices(current => [...current, name])} />}
+      {!viewingSnapshot && workflowId && <WorkflowArtifactRoots key={`storage-${workflowId}`} nodes={computeNodes}
+        bindings={workflowDevices.state?.bindings} artifactRoots={workflowArtifactRoots} />}
       {workflowVariablesSlot}
       <div className="hl-workflow-checks"><EnvironmentChecks checks={capabilityChecks} /></div>
       <section className="hl-workflow-analysis" role="status" data-analysis-state={executionAnalysis.status}>
@@ -3648,8 +4181,11 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       draftDiff={draftDiff}
       refreshSignal={runsPanelRefreshToken}
       caseRuns={cases.data.attempts}
-      caseNames={Object.fromEntries(cases.data.cases.map(item => [item.case_id, item.name]))}
+      caseNames={caseNames}
+      selectedCaseId={cases.selected}
+      selectedCaseName={selectedCaseName}
       onSnapshotDeleted={(sid) => {
+        setRunsPanelRefreshToken((t) => t + 1);
         if (viewingSnapshot?.snapshot_id === sid) {
           onExitSnapshot();
         }
@@ -3658,9 +4194,15 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
   ) : null;
   const jobsSlot = (
     <RecentJobsPanel
-      key={`${workflowId}:${cases.selected}:${viewingSnapshot?.snapshot_id ?? ""}`}
-      scoped={cases.caseScoped || cases.data.cases.length > 1}
-      jobs={workflowJobs}
+      key={`${workflowId}:${jobsScope}:${jobsScope === "case" ? cases.selected : "*"}`}
+      scoped={Boolean(workflowId) || cases.caseScoped || cases.data.cases.length > 1}
+      scope={jobsScope}
+      onScopeChange={setJobsScope}
+      selectedCaseId={cases.selected}
+      selectedCaseName={selectedCaseName}
+      caseNames={caseNames}
+      loading={workflowId ? scopedJobs.loading : false}
+      jobs={workflowId ? scopedJobs.jobs : workflowJobs}
       onSelectGraphNode={onSelectGraphNode}
       currentWorkflowId={workflowId}
     />
@@ -3750,6 +4292,46 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         {normalizeNodeComment(snapshotSelectedNode.comment) ?? "（空注释）"}
       </div>
     </div>
+  ) : viewingSnapshot && snapshotSelectedNode && isPortalGraphNode(snapshotSelectedNode) ? (
+    <PortalInspector
+      readOnly
+      node={{
+        id: snapshotSelectedNode.id,
+        position: snapshotSelectedNode.position,
+        data: {
+          pack: isPortalInGraphNode(snapshotSelectedNode) ? portalInPresentation() : portalOutPresentation(),
+          params: snapshotSelectedNode.params ?? {},
+          comment: snapshotSelectedNode.comment ?? null,
+        },
+      }}
+      nodes={viewingSnapshot.graph.nodes.map((gn) => ({
+        id: gn.id,
+        position: gn.position,
+        data: {
+          pack: isPortalInGraphNode(gn)
+            ? portalInPresentation()
+            : isPortalOutGraphNode(gn)
+              ? portalOutPresentation()
+              : undefined,
+          kind: gn.kind,
+          operation: gn.operation,
+          params: gn.params ?? {},
+        },
+      }))}
+      edges={viewingSnapshot.graph.edges.map((ge) => ({
+        id: ge.id,
+        source: ge.source,
+        sourceHandle: ge.sourceHandle,
+        target: ge.target,
+        targetHandle: ge.targetHandle,
+      }))}
+      edgeTypeCtx={{
+        nodes: viewingSnapshot.graph.nodes,
+        edges: viewingSnapshot.graph.edges,
+        catalogByKey,
+      }}
+      onFocusNode={(nid) => setSnapshotSelectedGraphNodeId(nid)}
+    />
   ) : viewingSnapshot ? (
     <SnapshotNodeInspector
       graphNodeId={snapshotSelectedGraphNodeId}
@@ -3758,6 +4340,11 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
       frozenParams={snapshotSelectedNode?.params}
       frozenPortValues={snapshotSelectedNode?.port_values}
       frozenComment={snapshotSelectedNode?.comment ?? null}
+      frozenConditional={
+        snapshotSelectedGraphNodeId
+          ? (viewingSnapshot.conditional_routing?.decisions[snapshotSelectedGraphNodeId] ?? snapshotSelectedNode?.conditional ?? null)
+          : null
+      }
       onRerunFromHere={viewingSnapshot.case_id ? undefined : onRerunFromHere}
       preview={snapshotPreviewData?.snapshotId === viewingSnapshot.snapshot_id && snapshotPreviewData.nodeId === snapshotSelectedGraphNodeId ?
         <CanvasContext.Provider value={resolvedCanvasContext}>
@@ -3866,6 +4453,19 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
         onChange={(comment) => onInspectorChange({ comment })}
       />
     </div>
+  ) : selectedNode && selectedAlgorithmData && isPortalNodeData(selectedAlgorithmData) ? (
+    <PortalInspector
+      node={selectedNode}
+      nodes={nodes}
+      edges={edges}
+      edgeTypeCtx={connectionContext}
+      onRenamePortalIn={renamePortalIn}
+      onCreatePortalOutput={createPortalOutput}
+      onDeletePortalOutput={(outNode) => onNodesDelete([outNode])}
+      onParamsChange={updateNodeParams}
+      onCommentChange={(comment) => onInspectorChange({ comment })}
+      onFocusNode={focusCanvasNode}
+    />
   ) : !selectedNode || !selectedAlgorithmData ? (
     <p className="hl-dock-empty">Select a node or connection to inspect it.</p>
   ) : (
@@ -3921,6 +4521,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
                 ),
               ),
               comment: selectedAlgorithmData.comment ?? null,
+              conditional: selectedAlgorithmData.conditionalDecision ?? undefined,
             }
           : null
       }
@@ -4092,6 +4693,8 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
 function jobToRow(j: JobSummary): RecentJobRow {
   const row: RecentJobRow = {
     job_id: j.job_id,
+    snapshot_id: j.snapshot_id ?? null,
+    case_id: j.case_id ?? null,
     algorithm_name: j.algorithm_name,
     algorithm_version: j.algorithm_version,
     state: j.state,

@@ -58,11 +58,23 @@ import type { NodeRuntime } from "./AlgorithmNode";
 
 const TERMINAL_STATES = new Set(["done", "failed", "cancelled", "interrupted"]);
 
+function hasExecutionStarted(
+  job: Pick<SnapshotJob, "state" | "started_ts" | "progress">,
+): boolean {
+  return (
+    job.state === "running" ||
+    job.state === "done" ||
+    (job.started_ts != null && Number.isFinite(job.started_ts) && job.started_ts > 0) ||
+    (job.progress != null && job.progress.current > 0)
+  );
+}
+
 function aggregateStates(jobs: readonly SnapshotJob[], parent: SnapshotJob): string {
   let hasFailed = false;
   let hasRunning = false;
   let hasAssigned = false;
   let hasPending = false;
+  let hasStartedExecution = false;
   let firstNonDone: string | null = null;
   let allDone = true;
   // A fan-out parent is a coordinator, not its algorithm process. It moves
@@ -82,6 +94,7 @@ function aggregateStates(jobs: readonly SnapshotJob[], parent: SnapshotJob): str
     if (j.state === "running") hasRunning = true;
     else if (j.state === "assigned") hasAssigned = true;
     else if (j.state === "pending") hasPending = true;
+    if (hasExecutionStarted(j)) hasStartedExecution = true;
   }
   if (hasRunning || hasAssigned || hasPending) {
     // Normal path: in-flight beats failed so a fresh dispatch with a
@@ -95,13 +108,23 @@ function aggregateStates(jobs: readonly SnapshotJob[], parent: SnapshotJob): str
     // the parent only reaches a terminal state after every shard is
     // terminal, so this branch is a no-op.
     if (TERMINAL_STATES.has(parent.state)) return parent.state;
-    if (hasRunning) return "running";
+    if (parent.state === "orphaned" && !hasRunning) return "orphaned";
+    // Once at least one shard has executed (or made progress), the fan-out
+    // is actively running: inter-shard handoff gaps where the next shard is
+    // still ``assigned`` / ``pending`` must not flash the dot back to the
+    // pre-start waiting spinner.
+    if (hasRunning || hasStartedExecution) return "running";
     return hasAssigned ? "assigned" : "pending";
   }
-  // The coordinator can announce RUNNING before the bulk shard rows arrive.
-  // It is still scheduling, not executing user code, so retain the waiting
-  // marker until a shard provides actual running evidence.
-  if (fanout && !TERMINAL_STATES.has(parent.state)) return "pending";
+  // The coordinator can announce RUNNING before the bulk shard rows arrive,
+  // or stay RUNNING briefly after the last shard finishes while assembling
+  // the parent output. Retain the waiting spinner only before any shard has
+  // executed; once execution has begun, keep ``running`` until the parent
+  // finalises.
+  if (fanout && !TERMINAL_STATES.has(parent.state)) {
+    if (parent.state === "orphaned") return "orphaned";
+    return hasStartedExecution ? "running" : "pending";
+  }
   if (hasFailed) return "failed";
   if (allDone) return "done";
   return firstNonDone ?? "done";

@@ -34,6 +34,7 @@ import type { CatalogPack, GraphEdge, GraphNode } from "../wire";
 
 import { isAlgorithmGraphNode } from "./nodeMeta";
 import { logicalArrayOutput } from "./logicalArrayConnections";
+import { isPortalGraphNode, resolveThroughPortals } from "./portals";
 
 export interface EdgeType {
   runtimeShape?: import("../types/portTypeIR").RuntimeShape;
@@ -65,6 +66,8 @@ function walkTags(
   const node = ctx.nodes.find((n) => n.id === nodeId);
   if (!node || !isAlgorithmGraphNode(node)) return [];
   if (node.kind === 'intrinsic' && node.operation === 'array-assemble') return effectiveOutputType(nodeId, portName, ctx).tags;
+  if (node.kind === 'intrinsic' && node.operation === 'if') return effectiveOutputType(nodeId, portName, ctx).tags;
+  if (isPortalGraphNode(node)) return effectiveOutputType(nodeId, portName, ctx).tags;
   const pack = ctx.catalogByKey.get(
     `${node.algorithm_name}@${node.algorithm_version}`,
   );
@@ -131,6 +134,8 @@ function walkDimLabels(nodeId: string, portName: string, ctx: EdgeTypeCtx, visit
   const node = ctx.nodes.find(n => n.id === nodeId);
   if (!node || !isAlgorithmGraphNode(node)) return null;
   if (node.kind === 'intrinsic' && node.operation === 'array-assemble') return effectiveOutputType(nodeId, portName, ctx).dimLabels;
+  if (node.kind === 'intrinsic' && node.operation === 'if') return effectiveOutputType(nodeId, portName, ctx).dimLabels;
+  if (isPortalGraphNode(node)) return effectiveOutputType(nodeId, portName, ctx).dimLabels;
   const pack = ctx.catalogByKey.get(`${node.algorithm_name}@${node.algorithm_version}`);
   const dims = invocationDimLabels(nodeId, portName, ctx, new Set(visited));
   if (dims === null || !pack || !pack.arrayable || !node.arrayed_toggle) return dims;
@@ -171,6 +176,37 @@ export function effectiveOutputType(
     if (!anchor || portName !== 'out') return {tags: [], arrayed:true, dimLabels:[a.axis_label]};
     const element = effectiveOutputType(anchor.source, anchor.sourceHandle, {...ctx, edges:ctx.edges.filter(e => e.target !== nodeId)});
     return {...element, arrayed:true, dimLabels:[a.axis_label, ...(element.arrayed ? element.dimLabels : [])]};
+  }
+  if (isPortalGraphNode(node)) {
+    if (node.operation !== 'portal-out' || portName !== 'out') {
+      return { tags: [], arrayed: false, dimLabels: [] };
+    }
+    const resolved = resolveThroughPortals(ctx.nodes, ctx.edges, nodeId, portName);
+    if (!resolved) {
+      return { tags: ['any'], arrayed: false, dimLabels: [] };
+    }
+    return effectiveOutputType(resolved.nodeId, resolved.port, {
+      ...ctx,
+      nodes: ctx.nodes.filter((n) => n.id !== nodeId),
+      edges: ctx.edges.filter((e) => e.source !== nodeId),
+    });
+  }
+  if (node.kind === 'intrinsic' && node.operation === 'if') {
+    const resolved = node.resolved_outputs?.[portName];
+    if (resolved && resolved.tags.length > 0 && !resolved.tags.includes('any')) {
+      return { tags: [...resolved.tags], arrayed: resolved.arrayed, dimLabels: [...resolved.dim_labels] };
+    }
+    const inbound = ctx.edges.filter(e => e.target === nodeId);
+    const preferredPort = node.conditional?.status === 'resolved' ? node.conditional.selected_port : null;
+    const feeder =
+      (preferredPort ? inbound.find(e => e.targetHandle === preferredPort) : undefined)
+      ?? inbound.find(e => e.targetHandle === 'true')
+      ?? inbound.find(e => e.targetHandle === 'false');
+    if (!feeder || portName !== 'out') return { tags: ['any'], arrayed: false, dimLabels: [] };
+    return effectiveOutputType(feeder.source, feeder.sourceHandle, {
+      ...ctx,
+      edges: ctx.edges.filter(e => e.target !== nodeId),
+    });
   }
   const pack = ctx.catalogByKey.get(
     `${node.algorithm_name}@${node.algorithm_version}`,

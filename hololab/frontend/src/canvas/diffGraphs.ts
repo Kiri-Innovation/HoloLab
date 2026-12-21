@@ -9,6 +9,7 @@ import { inlineIdentity } from "./inlineValues";
 import type { WorkflowGraph, GraphNode, GraphEdge } from "../wire";
 import type { PackDefaults } from "./staleness";
 import { graphNodeLabel, isAlgorithmGraphNode } from "./nodeMeta";
+import { isPortalGraphNode, resolveThroughPortals } from "./portals";
 
 export interface DiffItem {
   description: string;
@@ -38,14 +39,35 @@ export function diffGraphs(
 ): DiffItem[] {
   const items: DiffItem[] = [];
 
-  // Views are observation-only: changing one must not make the execution
-  // graph structurally dirty.
-  const snapNodes = snap.nodes.filter(isAlgorithmGraphNode);
-  const draftNodes = draft.nodes.filter(isAlgorithmGraphNode);
+  // Views and portals are excluded from compared executable nodes; edges are
+  // normalized through portals so equivalent direct/portal rewiring and portal
+  // ID renames produce no spurious structural diff.
+  const allSnapAlgo = snap.nodes.filter(isAlgorithmGraphNode);
+  const allDraftAlgo = draft.nodes.filter(isAlgorithmGraphNode);
+  const snapNodes = allSnapAlgo.filter((n) => !isPortalGraphNode(n));
+  const draftNodes = allDraftAlgo.filter((n) => !isPortalGraphNode(n));
   const snapIds = new Set(snapNodes.map((n) => n.id));
   const draftIds = new Set(draftNodes.map((n) => n.id));
-  const snapEdges = snap.edges.filter((e) => snapIds.has(e.source) && snapIds.has(e.target));
-  const draftEdges = draft.edges.filter((e) => draftIds.has(e.source) && draftIds.has(e.target));
+  const normalizeEdges = (allNodes: GraphNode[], validIds: Set<string>, rawEdges: GraphEdge[]) => {
+    const out: GraphEdge[] = [];
+    for (const e of rawEdges) {
+      if (!validIds.has(e.target)) continue;
+      const srcNode = allNodes.find((n) => n.id === e.source);
+      if (srcNode && isPortalGraphNode(srcNode)) {
+        const resolved = resolveThroughPortals(allNodes, rawEdges, e.source, e.sourceHandle);
+        if (resolved && validIds.has(resolved.nodeId)) {
+          out.push({ ...e, source: resolved.nodeId, sourceHandle: resolved.port });
+        } else {
+          out.push({ ...e, source: `__unresolved_portal__:${e.source}` });
+        }
+      } else if (validIds.has(e.source)) {
+        out.push(e);
+      }
+    }
+    return out;
+  };
+  const snapEdges = normalizeEdges(allSnapAlgo, snapIds, snap.edges);
+  const draftEdges = normalizeEdges(allDraftAlgo, draftIds, draft.edges);
   const snapById = new Map<string, GraphNode>(snapNodes.map((n) => [n.id, n]));
   const draftById = new Map<string, GraphNode>(draftNodes.map((n) => [n.id, n]));
 

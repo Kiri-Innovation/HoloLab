@@ -1,6 +1,7 @@
 import { readExactJSON } from "../exactIntegers";
+import { isRunDispatchActive, onRunDispatchChange, waitUntilNoRunDispatch } from "../runPriority";
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { SnapshotJob, WorkflowGraph } from '../wire';
+import type { ConditionalRouting, SnapshotJob, WorkflowGraph } from '../wire';
 import type { NodeStaleness } from './staleness';
 import { analysisSignatures, type AnalysisContext } from './analysisInputs';
 import { analysisMetrics } from './analysisMetrics';
@@ -16,6 +17,7 @@ export interface ExecutionAnalysis {
   staleness: Record<string, NodeStaleness | null>;
   diff: { description: string }[];
   environment_params: Record<string, string[]>;
+  routing?: ConditionalRouting | null;
 }
 
 /** Request generations, not response arrival order, decide which result is current. */
@@ -45,10 +47,27 @@ export function useExecutionAnalysis(workflow: string | null, graph: WorkflowGra
   const [result, setResult] = useState<Result>();
   const [lastSuccess, setLastSuccess] = useState<Result>();
   // Schedule after completion: slow analysis must not be aborted by a timer.
+  // Pause periodic polling while the tab is hidden or a manual run click is
+  // in flight so background tabs and run clicks do not contend for HTTP/1.1
+  // slots or Gateway worker threads.
   useEffect(() => {
     if (!workflow || !result || result.key !== key) return;
-    const timer = setTimeout(() => setRefresh(n => n + 1), 5000);
-    return () => clearTimeout(timer);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (isRunDispatchActive()) return;
+      timer = setTimeout(() => setRefresh(n => n + 1), 5000);
+    };
+    schedule();
+    const onVisibility = () => schedule();
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
+    const stopPriority = onRunDispatchChange(schedule);
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
+      stopPriority();
+    };
   }, [workflow, result, key]);
   useEffect(() => { setResult(undefined); setLastSuccess(undefined); }, [workflow, caseId]);
   useEffect(() => {
@@ -57,26 +76,30 @@ export function useExecutionAnalysis(workflow: string | null, graph: WorkflowGra
     const abort = new AbortController();
     let pending = false;
     const timer = setTimeout(() => {
-      pending = true;
-      analysisMetrics.sent++;
-      void fetch(`/api/workflows/${encodeURIComponent(workflow)}/analyze`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(analyzeRequestBody(graph, caseId)), signal: abort.signal,
-      }).then(async response => {
-        const data = await readExactJSON<ExecutionAnalysis & { detail?: unknown }>(response);
-        if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '无法解析当前配置');
-        if (!data.graph || !data.staleness || !Array.isArray(data.diff)) throw new Error('Gateway 尚未提供有效配置检查');
-        if (generation.current.current(id)) {
-          analysisMetrics.completed++;
-          const next = {workflow,key,edit:signatures.edit,baseline:signatures.baseline,data};
-          setResult(next); setLastSuccess(next);
-        }
-      }).catch(error => {
-        if (!abort.signal.aborted && generation.current.current(id)) {
-          analysisMetrics.failed++;
-          setResult({workflow,key,edit:signatures.edit,baseline:signatures.baseline,error:String(error.message)});
-        }
-      }).finally(() => {pending=false;});
+      void waitUntilNoRunDispatch().then(() => {
+        if (abort.signal.aborted || !generation.current.current(id)) return;
+        pending = true;
+        analysisMetrics.sent++;
+        void fetch(`/api/workflows/${encodeURIComponent(workflow)}/analyze`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(analyzeRequestBody(graph, caseId)), signal: abort.signal,
+          priority: 'low',
+        } as RequestInit).then(async response => {
+          const data = await readExactJSON<ExecutionAnalysis & { detail?: unknown }>(response);
+          if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : '无法解析当前配置');
+          if (!data.graph || !data.staleness || !Array.isArray(data.diff)) throw new Error('Gateway 尚未提供有效配置检查');
+          if (generation.current.current(id)) {
+            analysisMetrics.completed++;
+            const next = {workflow,key,edit:signatures.edit,baseline:signatures.baseline,data};
+            setResult(next); setLastSuccess(next);
+          }
+        }).catch(error => {
+          if (!abort.signal.aborted && generation.current.current(id)) {
+            analysisMetrics.failed++;
+            setResult({workflow,key,edit:signatures.edit,baseline:signatures.baseline,error:String(error.message)});
+          }
+        }).finally(() => {pending=false;});
+      });
     }, 200);
     return () => { clearTimeout(timer); if(pending) analysisMetrics.cancelled++; abort.abort(); generation.current.next(); };
   // Semantic edits, baseline changes, and completed-request polling refresh evidence.

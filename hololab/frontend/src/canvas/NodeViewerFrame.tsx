@@ -343,6 +343,16 @@ export function NodeViewerFrame({
       return out;
     }, [])
     .sort((a, b) => (a.iteration ?? -1) - (b.iteration ?? -1));
+  const allFramesRef = useRef(allFrames);
+  allFramesRef.current = allFrames;
+  const viewerStateKey = JSON.stringify([
+    viewer.id,
+    historyTarget?.proxy_url ?? null,
+    running,
+    viewerProgress?.current ?? null,
+    viewerProgress?.total ?? null,
+    allFrames.map((f) => [f.proxy_url, f.iteration, f.node_id]),
+  ]);
 
   useEffect(() => {
     const target = iframeRef.current?.contentWindow;
@@ -351,7 +361,7 @@ export function NodeViewerFrame({
       {
         type: "hololab-viewer-state",
         viewer_id: viewer.id,
-        frames: allFrames,
+        frames: allFramesRef.current,
         // A node-owned viewer can consume its declared history output even
         // when it is a scalar file rather than a frame sequence.
         history_url: historyTarget?.proxy_url ?? null,
@@ -360,7 +370,7 @@ export function NodeViewerFrame({
       },
       window.location.origin,
     );
-  }, [allFrames, loaded, running, viewerProgress?.current, viewerProgress?.total, viewer.id]);
+  }, [loaded, viewerStateKey]);
 
   // A workflow default is an opening preference, not a live camera bus:
   // viewers already open must retain their own interactive orbit/zoom.

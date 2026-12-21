@@ -107,7 +107,7 @@ export function SnapshotBanner({ snapshot, onBack, onRestored, onOpenSource }: S
         只读快照
       </span>
       {snapshot.case_evidence && <span title={snapshot.case_evidence.version_id}>
-        Case 版本 {snapshot.case_evidence.version_id.slice(0, 8)}
+        画布快照 {snapshot.case_evidence.version_id.slice(0, 8)}
       </span>}
       {!!snapshot.case_evidence?.inherited_nodes?.length && <details className="hl-case-lineage">
         <summary>继承来源（{snapshot.case_evidence.inherited_nodes.length}）</summary>

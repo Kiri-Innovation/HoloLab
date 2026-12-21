@@ -1,4 +1,6 @@
 import { ASSEMBLE } from "./assembly";
+import { IF_DISPLAY_NAME, isIfName } from "./conditional";
+import { PORTAL_IN_DISPLAY_NAME, PORTAL_OUT_DISPLAY_NAME, isPortalInName, isPortalOutName } from "./portals";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { CatalogPack } from "../wire";
@@ -103,7 +105,7 @@ export function NodeCreationMenu({ catalog, anchor, onCreate, onClose }: {
             style={{ paddingLeft: 20 + node.depth * 12 }}
             onMouseMove={() => setSelected(node.path)} onClick={() => onCreate(node)}
             title={node.kind === "leaf" ? node.pack.description ?? undefined : node.kind === "comment" ? "Standalone canvas comment card" : "Preview an input artifact"}>
-            <span>{node.kind === "leaf" ? (node.pack.name === ASSEMBLE ? "array-assemble" : node.pack.name.replace("@builtin/constant-", "")) : node.label}</span>
+            <span>{node.kind === "leaf" ? (node.pack.name === ASSEMBLE ? "array-assemble" : isIfName(node.pack.name) ? IF_DISPLAY_NAME : isPortalInName(node.pack.name) ? PORTAL_IN_DISPLAY_NAME : isPortalOutName(node.pack.name) ? PORTAL_OUT_DISPLAY_NAME : node.pack.name.replace("@builtin/constant-", "")) : node.label}</span>
             {node.kind === "leaf" && <small>v{node.pack.version}</small>}
           </div>
         ))}

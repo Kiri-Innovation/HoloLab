@@ -26,6 +26,7 @@ export interface WorkflowToolbarProps {
   name: string;
   nodeCount: number;
   connected: boolean;
+  httpDegraded?: boolean;
   running: boolean;
   summary: RunSummary | null;
   onNameChange: (name: string) => void;
@@ -51,6 +52,7 @@ export function WorkflowToolbar({
   name,
   nodeCount,
   connected,
+  httpDegraded = false,
   running,
   summary,
   onNameChange,
@@ -143,13 +145,21 @@ export function WorkflowToolbar({
         </span>
       )}
       <span
+        data-connection-state={!connected ? "connecting" : httpDegraded ? "degraded" : "connected"}
+        title={
+          !connected
+            ? "正在重新连接网关实时通道"
+            : httpDegraded
+              ? "实时通道已连接，但 HTTP 接口请求失败，部分数据可能未同步"
+              : "已连接到网关"
+        }
         style={{
           display: "inline-flex",
           alignItems: "center",
           gap: 5,
           height: "var(--control-h-sm)",
           fontSize: "var(--fs-xs)",
-          color: connected ? "var(--success)" : "var(--error)",
+          color: !connected ? "var(--error)" : httpDegraded ? "var(--warning)" : "var(--success)",
         }}
       >
         <span
@@ -157,10 +167,10 @@ export function WorkflowToolbar({
             width: 6,
             height: 6,
             borderRadius: "var(--radius-pill)",
-            background: connected ? "var(--success)" : "var(--error)",
+            background: !connected ? "var(--error)" : httpDegraded ? "var(--warning)" : "var(--success)",
           }}
         />
-        {connected ? "connected" : "connecting…"}
+        {!connected ? "connecting…" : httpDegraded ? "HTTP 异常" : "connected"}
       </span>
       {summary && summary.total > 0 && (
         <span

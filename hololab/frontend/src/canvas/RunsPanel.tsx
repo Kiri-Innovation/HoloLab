@@ -10,6 +10,8 @@ import { createPortal } from "react-dom";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CopyRefButton } from "./CopyRefButton";
 import { RunFocusBubble } from "./RunFocusBubble";
+import { PANEL_SCOPE_CHOICES, ScopeFilter, type PanelScope } from "./ScopeFilter";
+import { useDockPreference } from "./useDockPreference";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import type {
@@ -49,6 +51,8 @@ export interface RunsPanelProps {
   refreshSignal?: number;
   caseRuns?: readonly { snapshot_id: string | null; state: string }[];
   caseNames?: Readonly<Record<string, string>>;
+  selectedCaseId?: string;
+  selectedCaseName?: string;
   focusRequest?: { snapshotId: string; nonce: number } | null;
 }
 
@@ -64,10 +68,35 @@ export function RunsPanel({
   refreshSignal,
   caseRuns,
   caseNames,
+  selectedCaseId,
+  selectedCaseName,
   focusRequest,
 }: RunsPanelProps) {
   const includeCases = caseRuns !== undefined;
+  const [preferredScope, setPreferredScope] = useDockPreference(
+    "hl-runs-scope",
+    PANEL_SCOPE_CHOICES,
+    "all",
+  );
+  // Programmatic jump to a run outside the current Case reveals it in "all"
+  // without clobbering the user's persisted localStorage preference.
+  const [temporaryAll, setTemporaryAll] = useState(false);
+  const scope: PanelScope = includeCases ? (temporaryAll ? "all" : preferredScope) : "all";
+  const chooseScope = useCallback(
+    (next: PanelScope) => {
+      setTemporaryAll(false);
+      setPreferredScope(next);
+    },
+    [setPreferredScope],
+  );
+  useEffect(() => {
+    setTemporaryAll(false);
+  }, [workflowId, selectedCaseId]);
+  const activeCaseName =
+    selectedCaseName ?? (selectedCaseId ? caseNames?.[selectedCaseId] ?? selectedCaseId : undefined);
+  const caseAvailable = Boolean(selectedCaseId);
   const root = useRef<HTMLDivElement>(null);
+  const fetchGeneration = useRef(0);
   const [focusMessage, setFocusMessage] = useState<string | null>(null);
   const [runs, setRuns] = useState<RunSummaryRow[] | null>(null);
   const [focusTarget, setFocusTarget] = useState<HTMLElement | null>(null);
@@ -124,13 +153,26 @@ export function RunsPanel({
   useEffect(() => {
     if (!focusRequest) return;
     let cancelled = false;
-    void listWorkflowRuns(workflowId, includeCases).then(rows => {
-      if (cancelled) return;
-      setRuns(rows);
-      if (!rows.some(row => row.snapshot_id === focusRequest.snapshotId)) {
-        closeFocus();
-        setFocusMessage(`Run ${focusRequest.snapshotId.slice(0, 8)} is not in this workflow's current list. It may have been removed.`);
+    const gen = ++fetchGeneration.current;
+    const activeCaseFilter = scope === "case" && selectedCaseId ? selectedCaseId : undefined;
+    void listWorkflowRuns(workflowId, includeCases, activeCaseFilter).then(async rows => {
+      if (cancelled || fetchGeneration.current !== gen) return;
+      if (rows.some(row => row.snapshot_id === focusRequest.snapshotId)) {
+        setRuns(rows);
+        return;
       }
+      if (activeCaseFilter !== undefined) {
+        const allRows = await listWorkflowRuns(workflowId, includeCases);
+        if (cancelled || fetchGeneration.current !== gen) return;
+        if (allRows.some(row => row.snapshot_id === focusRequest.snapshotId)) {
+          setTemporaryAll(true);
+          setRuns(allRows);
+          return;
+        }
+      }
+      setRuns(rows);
+      closeFocus();
+      setFocusMessage(`Run ${focusRequest.snapshotId.slice(0, 8)} is not in this workflow's current list. It may have been removed.`);
     }).catch(() => {
       if (!cancelled && pendingFocus.current) {
         closeFocus();
@@ -138,19 +180,34 @@ export function RunsPanel({
       }
     });
     return () => { cancelled = true; };
-  }, [focusRequest, workflowId, closeFocus, includeCases]);
+  }, [focusRequest, workflowId, closeFocus, includeCases, scope, selectedCaseId]);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
+    if (scope === "case" && !selectedCaseId) {
+      setRuns(null);
+      return;
+    }
+    const gen = ++fetchGeneration.current;
     try {
-      const rows = await listWorkflowRuns(workflowId, includeCases);
+      const rows = await listWorkflowRuns(
+        workflowId,
+        includeCases,
+        scope === "case" ? selectedCaseId : undefined,
+      );
+      if (fetchGeneration.current !== gen) return;
       setRuns(rows);
       setError(null);
     } catch (e) {
+      if (fetchGeneration.current !== gen) return;
       const msg = e instanceof ApiError ? `HTTP ${e.status}` : (e as Error).message;
       setError(`could not load runs: ${msg}`);
     }
-  }, [workflowId, includeCases]);
+  }, [workflowId, includeCases, scope, selectedCaseId]);
+
+  useEffect(() => {
+    setRuns(null);
+  }, [workflowId]);
 
   useEffect(() => {
     void refresh();
@@ -212,6 +269,7 @@ export function RunsPanel({
     <div
       ref={root}
       className="hl-runs-panel"
+      data-hl-runs-count={runs !== null ? String(runs.length) : undefined}
       style={{
         flex: 1,
         minHeight: 0,
@@ -222,7 +280,14 @@ export function RunsPanel({
         background: "var(--surface)",
       }}
     >
-      <Header onRefresh={refresh} />
+      <Header
+        onRefresh={refresh}
+        includeCases={includeCases}
+        scope={scope}
+        onScopeChange={chooseScope}
+        caseName={activeCaseName}
+        caseAvailable={caseAvailable}
+      />
       {focusTarget && <RunFocusBubble target={focusTarget} onClose={closeFocus} onBack={returnToInspector} />}
       {focusMessage && <p role="status" style={{ margin: 0, padding: 12, color: "var(--text-muted)" }}>{focusMessage}</p>}
       {error && (
@@ -239,6 +304,9 @@ export function RunsPanel({
       )}
       <RunListView
         runs={runs}
+        scope={scope}
+        activeCaseName={activeCaseName}
+        onSwitchToAll={includeCases ? () => chooseScope("all") : undefined}
         caseNames={caseNames}
         currentSnapshotId={currentSnapshotId}
         onOpen={onOpenSnapshot}
@@ -258,34 +326,56 @@ export function RunsPanel({
 // Header
 // ---------------------------------------------------------------------------
 
-function Header({ onRefresh }: { onRefresh: () => void }) {
+function Header({
+  onRefresh,
+  includeCases,
+  scope,
+  onScopeChange,
+  caseName,
+  caseAvailable,
+}: {
+  onRefresh: () => void;
+  includeCases: boolean;
+  scope: PanelScope;
+  onScopeChange: (next: PanelScope) => void;
+  caseName?: string;
+  caseAvailable: boolean;
+}) {
   return (
-    <div
-      className="hl-panel-header"
-      style={{
-        display: "flex",
-        alignItems: "center",
-        gap: 8,
-        padding: "12px 16px",
-        borderBottom: "1px solid var(--border)",
-        background: "var(--surface-2)",
-      }}
-    >
-      <div style={{ flex: 1 }}>
-        <div
-          style={{
-            fontSize: 10,
-            fontWeight: 600,
-            letterSpacing: "0.08em",
-            textTransform: "uppercase",
-            color: "var(--text-subtle)",
-          }}
+    <div className="hl-panel-header hl-runs-header">
+      {includeCases && (
+        <ScopeFilter
+          panel="runs"
+          scope={scope}
+          onChange={onScopeChange}
+          caseName={caseName}
+          caseAvailable={caseAvailable}
+          ariaLabel="Runs 筛选范围"
+        />
+      )}
+      <button
+        type="button"
+        className="hl-icon-button hl-button--ghost hl-runs-refresh"
+        onClick={onRefresh}
+        data-hl-runs-refresh=""
+        data-tooltip="刷新"
+        title="刷新"
+        aria-label="刷新"
+        aria-description="refresh"
+      >
+        <svg
+          aria-hidden="true"
+          width="14"
+          height="14"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
         >
-          Run history
-        </div>
-      </div>
-      <button type="button" onClick={onRefresh} data-tooltip="刷新" aria-label="刷新" aria-description="refresh" style={{ ...CONTROL_STYLE }}>
-        Refresh
+          <path d="M13 8a5 5 0 1 1-1.35-3.42M13 2.75v2.75h-2.75" />
+        </svg>
       </button>
     </div>
   );
@@ -297,6 +387,9 @@ function Header({ onRefresh }: { onRefresh: () => void }) {
 
 function RunListView({
   runs,
+  scope,
+  activeCaseName,
+  onSwitchToAll,
   caseNames,
   currentSnapshotId,
   onOpen,
@@ -306,6 +399,9 @@ function RunListView({
   onSaveNote,
 }: {
   runs: RunSummaryRow[] | null;
+  scope: PanelScope;
+  activeCaseName?: string;
+  onSwitchToAll?: () => void;
   caseNames?: Readonly<Record<string, string>>;
   currentSnapshotId: string | null;
   onOpen: (snapshotId: string) => void;
@@ -488,8 +584,29 @@ function RunListView({
     );
   }
   if (runs.length === 0) {
+    if (scope === "case") {
+      return (
+        <div
+          data-hl-runs-empty="case"
+          style={{
+            padding: 14,
+            color: "var(--text-muted)",
+            fontSize: "var(--fs-sm)",
+            lineHeight: 1.5,
+          }}
+        >
+          <div>当前 Case{activeCaseName ? `（${activeCaseName}）` : ""}暂无运行记录。</div>
+          {onSwitchToAll && (
+            <button type="button" className="hl-scope-empty-switch" onClick={onSwitchToAll}>
+              查看本工作流全部
+            </button>
+          )}
+        </div>
+      );
+    }
     return (
       <div
+        data-hl-runs-empty="all"
         style={{
           padding: 14,
           color: "var(--text-muted)",
@@ -628,6 +745,7 @@ function RunListView({
             key={r.snapshot_id}
             data-hl-run-row=""
             data-hl-run-id={r.snapshot_id}
+            data-hl-run-case-id={r.case_id ?? ""}
             data-hl-run-selected={selected ? "true" : undefined}
             style={{
               borderBottom: "1px solid var(--border-subtle)",
@@ -703,7 +821,23 @@ function RunListView({
                   }}
                 >
                   {formatTs(r.created_ts)}
-                  {r.case_id && <small>{caseNames?.[r.case_id] ?? r.case_id}</small>}
+                  {scope === "all" && (r.case_id ? (
+                    <span
+                      className="hl-scope-badge hl-scope-badge--case"
+                      data-hl-run-case-badge={r.case_id}
+                      title={`Case：${caseNames?.[r.case_id] ?? r.case_id}`}
+                    >
+                      {caseNames?.[r.case_id] ?? r.case_id.slice(0, 8)}
+                    </span>
+                  ) : (
+                    <span
+                      className="hl-scope-badge hl-scope-badge--legacy"
+                      data-hl-run-legacy=""
+                      title="无 Case 归属的历史运行"
+                    >
+                      无 Case
+                    </span>
+                  ))}
                   {r.target_node_id && <small title={r.target_node_id}>单节点 · {r.state === "partial" ? "完成" : r.state}</small>}
                   {active && (
                     <span

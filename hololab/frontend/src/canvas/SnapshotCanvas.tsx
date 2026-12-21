@@ -1,6 +1,8 @@
 import { packageCatalogIndex } from "../packageIdentity";
 import { packDisplayNames } from "../packs/packDisplayName";
 import { isConstantName, constantPresentation } from "./constants";
+import { isIfGraphNode, ifPresentation } from "./conditional";
+import { isPortalInGraphNode, isPortalOutGraphNode, portalInPresentation, portalOutPresentation, resolveThroughPortals } from "./portals";
 import { ExecutableNode } from "./AssemblyNode";
 import { ASSEMBLE, assemblyPresentation } from "./assembly";
 import { FrameSelectedShortcut } from "./FrameSelectedShortcut";
@@ -327,7 +329,12 @@ export function SnapshotCanvas({
       }
       if (isViewGraphNode(gn)) {
         const edge = snapshot.graph.edges.find((e) => e.target === gn.id && e.targetHandle === "in");
-        const target = edge ? previewsByGraphNode[edge.source]?.[edge.sourceHandle] ?? null : null;
+        const resolved = edge
+          ? resolveThroughPortals(snapshot.graph.nodes, snapshot.graph.edges, edge.source, edge.sourceHandle)
+          : null;
+        const srcId = resolved?.nodeId ?? edge?.source;
+        const srcPort = resolved?.port ?? edge?.sourceHandle ?? "";
+        const target = edge && srcId ? previewsByGraphNode[srcId]?.[srcPort] ?? null : null;
         return {
           id: gn.id,
           type: "view",
@@ -337,13 +344,29 @@ export function SnapshotCanvas({
           data: { kind: "view", title: gn.title ?? "视图", comment: gn.comment ?? null, target } as ViewNodeData,
         };
       }
-      const declaration =
-        catalogByKey.get(`${gn.algorithm_name}@${gn.algorithm_version}`) ??
-        (isConstantName(gn.algorithm_name) ? constantPresentation(gn.algorithm_name.endsWith("vec3-array")) : gn.algorithm_name === ASSEMBLE ? assemblyPresentation() : stubPack(gn.algorithm_name, gn.algorithm_version));
-      // Historical parameter labels may use today's schema, never its defaults.
-      const pack = { ...declaration, params: Object.fromEntries(
-        Object.entries(declaration.params).map(([name, spec]) => [name, { ...spec, default: undefined }]),
-      ) };
+      const declaration = isIfGraphNode(gn)
+        ? ifPresentation()
+        : isPortalInGraphNode(gn)
+          ? portalInPresentation()
+          : isPortalOutGraphNode(gn)
+            ? portalOutPresentation()
+            : catalogByKey.get(`${gn.algorithm_name}@${gn.algorithm_version}`) ??
+              (isConstantName(gn.algorithm_name)
+                ? constantPresentation(gn.algorithm_name.endsWith("vec3-array"))
+                : gn.algorithm_name === ASSEMBLE
+                  ? assemblyPresentation()
+                  : stubPack(gn.algorithm_name, gn.algorithm_version));
+      const snapRouting = snapshot.conditional_routing ?? null;
+      const snapInactiveNodes = snapRouting ? new Set(snapRouting.inactive_nodes) : null;
+      // Historical parameter labels may use today's schema, never its defaults,
+      // and always retain the frozen snapshot's exact algorithm version.
+      const pack = {
+        ...declaration,
+        version: gn.algorithm_version || declaration.version,
+        params: Object.fromEntries(
+          Object.entries(declaration.params).map(([name, spec]) => [name, { ...spec, default: undefined }]),
+        ),
+      };
       const runtime: NodeRuntime | undefined = runtimeByGraphNodeId[gn.id];
       return {
         id: gn.id,
@@ -357,11 +380,14 @@ export function SnapshotCanvas({
           device: gn.device,
           assigned_node_id: gn.assigned_node_id,
           params: gn.params,
+          param_bindings: gn.param_bindings,
           port_values: gn.port_values,
           runtime,
           previews: previewsByGraphNode[gn.id],
           previewOpen: previewOpenByGraphNode[gn.id] ?? null,
           comment: gn.comment ?? null,
+          branchInactive: snapInactiveNodes ? snapInactiveNodes.has(gn.id) : false,
+          conditionalDecision: snapRouting?.decisions[gn.id] ?? gn.conditional ?? null,
           onPreviewToggle: (portName: string | null) =>
             togglePreview(gn.id, portName),
           // Snapshot view is read-only — "run this node" from a frozen
@@ -373,6 +399,8 @@ export function SnapshotCanvas({
         },
       };
     });
+    const snapRouting = snapshot.conditional_routing ?? null;
+    const snapInactiveEdges = snapRouting ? new Set(snapRouting.inactive_edges) : null;
     const rfEdges: Edge<TypedEdgeData>[] = snapshot.graph.edges.map((e) => {
       const type = effectiveOutputType(e.source, e.sourceHandle, {
         nodes: snapshot.graph.nodes,
@@ -383,8 +411,23 @@ export function SnapshotCanvas({
       // output_handles map (null when the source job didn't run or
       // didn't emit an output). TypedEdge uses this to lazy-load
       // summary facts on hover.
-      const srcJob = snapshot.jobs.find((j) => j.graph_node_id === e.source);
-      const handleId = srcJob?.output_handles?.[e.sourceHandle] ?? null;
+      const resolvedSrc = resolveThroughPortals(
+        snapshot.graph.nodes,
+        snapshot.graph.edges,
+        e.source,
+        e.sourceHandle,
+      );
+      const srcNodeId = resolvedSrc?.nodeId ?? e.source;
+      const srcPort = resolvedSrc?.port ?? e.sourceHandle;
+      const srcJob = snapshot.jobs.find((j) => j.graph_node_id === srcNodeId);
+      const handleId = srcJob?.output_handles?.[srcPort] ?? null;
+      const branchInactive = snapInactiveEdges ? snapInactiveEdges.has(e.id) : false;
+      const targetDec = snapRouting?.decisions[e.target];
+      const branchSelected = Boolean(
+        !branchInactive &&
+        targetDec?.status === "resolved" &&
+        targetDec.selected_port === e.targetHandle,
+      );
       return {
         id: e.id,
         source: e.source,
@@ -398,6 +441,8 @@ export function SnapshotCanvas({
           labelLong: formatTypeLabelLong(type),
           edgeType: type,
           handleId,
+          branchInactive,
+          branchSelected,
         },
       };
     });

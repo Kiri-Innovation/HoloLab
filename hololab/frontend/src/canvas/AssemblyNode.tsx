@@ -5,7 +5,12 @@ import { deviceRoute } from "./WorkflowDevices";
 import { nodeStatus } from "./nodeStatus";
 import { ConstantNode } from "./ConstantNode";
 import { isConstantName } from "./constants";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { IfNode } from "./IfNode";
+import { isIfNodeData } from "./conditional";
+import { PortalNode } from "./PortalNode";
+import { isPortalNodeData } from "./portals";
+import { packCertification } from "./packCertification";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Handle, Position, useReactFlow, useUpdateNodeInternals,
   useNodes, useEdges, type NodeProps,
@@ -15,31 +20,82 @@ import { ASSEMBLE, assemblyFields, newAssembly, type AssemblyConfig } from "./as
 import { effectiveOutputType, formatTypeLabel } from "./edgeLabels";
 import type { GraphNode } from "../wire";
 import { NodeRunControl, canStopNode } from "./NodeRunControl";
+import {
+  NODE_RUN_ERROR_DURATION_MS,
+  subscribeNodeRunError,
+} from "./nodeRunErrors";
 import { WatchResultButton } from "./WatchResultButton";
 import { newId } from "../newId";
 
 /** Share the existing executable-node plumbing, not pack execution semantics. */
-export function ExecutableNode(props: NodeProps) {
-  if (isConstantName((props.data as AlgorithmNodeData).pack?.name ?? "")) return <ConstantNode {...props} />;
-  return (props.data as AlgorithmNodeData).pack?.name === ASSEMBLE
-    ? <AssemblyNode {...props} /> : <AlgorithmNode {...props} />;
-}
+export const ExecutableNode = memo(function ExecutableNode(props: NodeProps) {
+  const data = props.data as AlgorithmNodeData;
+  const name = data.pack?.name ?? "";
+  if (isConstantName(name)) return <ConstantNode {...props} />;
+  if (isIfNodeData(data)) return <IfNode {...props} />;
+  if (isPortalNodeData(data)) return <PortalNode {...props} />;
+  return name === ASSEMBLE ? <AssemblyNode {...props} /> : <AlgorithmNode {...props} />;
+});
 
 export function AssemblyNode({ id, data }: NodeProps) {
   const d = data as AlgorithmNodeData & { assembly?: AssemblyConfig; readOnly?: boolean };
-  const { computeNodesById, deviceBindings } = useCanvasContext();
+  const { workflow_id: canvasWorkflowId, computeNodesById, deviceBindings } = useCanvasContext();
   const device = d.device ?? "default";
   const route = deviceRoute(device, deviceBindings, d.assigned_node_id, computeNodesById, d.readOnly);
   const [runPending, setRunPending] = useState(false);
   const [runError, setRunError] = useState<string | null>(null);
+  const runErrorTimerRef = useRef<number | null>(null);
   const runLock = useRef(false);
+
+  const clearRunError = () => {
+    if (runErrorTimerRef.current !== null) {
+      window.clearTimeout(runErrorTimerRef.current);
+      runErrorTimerRef.current = null;
+    }
+    setRunError(null);
+  };
+
+  const showTransientRunError = (msg: string) => {
+    if (runErrorTimerRef.current !== null) {
+      window.clearTimeout(runErrorTimerRef.current);
+    }
+    setRunError(msg);
+    runErrorTimerRef.current = window.setTimeout(() => {
+      runErrorTimerRef.current = null;
+      setRunError(null);
+    }, NODE_RUN_ERROR_DURATION_MS);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (runErrorTimerRef.current !== null) {
+        window.clearTimeout(runErrorTimerRef.current);
+        runErrorTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (canStopNode(d.runtime?.state)) clearRunError();
+  }, [d.runtime?.state]);
+
+  useEffect(() => {
+    if (d.readOnly) return;
+    return subscribeNodeRunError(
+      id,
+      canvasWorkflowId ?? null,
+      (message) => showTransientRunError(message),
+      () => clearRunError(),
+    );
+  }, [id, canvasWorkflowId, d.readOnly]);
+
   async function run() {
     if (d.readOnly || runLock.current || canStopNode(d.runtime?.state)) return;
     runLock.current = true;
     setRunPending(true);
-    setRunError(null);
+    clearRunError();
     try { await dispatchRunNode(id); }
-    catch (error) { setRunError(error instanceof Error ? error.message : String(error)); }
+    catch (error) { showTransientRunError(error instanceof Error ? error.message : String(error)); }
     finally { runLock.current = false; setRunPending(false); }
   }
   const a = d.assembly ?? newAssembly();
@@ -106,13 +162,16 @@ export function AssemblyNode({ id, data }: NodeProps) {
   }
 
   return (
-    <div className="hololab-node" data-hl-intrinsic="array-assemble" style={{
+    <div className="hololab-node" data-hl-intrinsic="array-assemble" data-hl-branch-inactive={d.branchInactive ? "true" : undefined} style={{
       position: "relative",
       width: 320, background: "var(--surface-2)", color: "var(--text-body)",
       border: "1px solid var(--border)", borderRadius: 8,
+      opacity: d.branchInactive ? 0.45 : undefined,
+      transition: "opacity var(--dur-fast) var(--ease)",
     }}>
       <NodeCommentBanner comment={d.comment} />
-      <NodeCardHeader id={id} name="array-assemble" version={d.pack?.version ?? "1"} subtitle={`${device} · ${route.label}`}
+      <NodeCardHeader id={id} name="array-assemble" version={d.pack?.version ?? "1"} device={`${device} · ${route.label}`} subtitle={`v${d.pack?.version ?? "1"}`}
+        certification={d.pack ? packCertification(d.pack) : null}
         state={d.runtime?.state} status={nodeStatus({ state: d.runtime?.state, stale: d.staleness, failReason: d.runtime?.fail_reason, readOnly: d.readOnly })}
         actions={!d.readOnly && <>
           <WatchResultButton
@@ -126,9 +185,35 @@ export function AssemblyNode({ id, data }: NodeProps) {
             computeNodeId={d.runtime?.node_id ?? d.assigned_node_id}
           />
           <NodeRunControl id={id} pending={runPending} state={d.runtime?.state}
-            jobId={d.runtime?.job_id} stale={!!d.staleness} onRun={run} />
-        </>} />
-      {runError && <div role="alert" className="nodrag nopan" style={{ padding: "6px 12px", color: "var(--status-failed)", overflowWrap: "anywhere" }}>运行失败：{runError}</div>}
+            jobId={d.runtime?.job_id} stale={!!d.staleness}
+            blockedReason={typeof d.upstreamBlockedReason === "string" ? d.upstreamBlockedReason : undefined} onRun={run} />
+        </>}>
+        {runError && (
+          <div
+            role="alert"
+            data-node-run-error={id}
+            style={{
+              position: "absolute",
+              top: "100%",
+              right: "var(--space-2)",
+              zIndex: 10,
+              marginTop: 2,
+              background: "var(--status-failed)",
+              color: "#fff",
+              fontSize: "var(--fs-xs)",
+              lineHeight: 1.4,
+              padding: "4px 8px",
+              borderRadius: "var(--radius-sm)",
+              boxShadow: "var(--shadow-1)",
+              maxWidth: 280,
+              wordBreak: "break-word",
+              pointerEvents: "none",
+            }}
+          >
+            {runError}
+          </div>
+        )}
+      </NodeCardHeader>
       <div style={{ position: "relative", padding: "8px 16px", textAlign: "right" }}>
         {typeLabel}<Handle id="out" type="source" position={Position.Right} style={{ right: 6, background: "var(--text-muted)" }} />
       </div>

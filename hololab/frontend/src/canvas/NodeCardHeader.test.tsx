@@ -53,7 +53,7 @@ it("does not invent an execution action for constants or viewers", () => {
 });
 
 it.each([
-  ["builtin", "内置算法：随 HoloLab 提供，结果可复现"],
+  ["builtin", "已发布（随 HoloLab 内置）"],
   ["community", "社区发行版本：与注册表发布内容一致，结果可复现"],
 ] as const)("shows an accessible %s shield", (certification, message) => {
   const html = renderToStaticMarkup(

@@ -71,6 +71,16 @@ export interface CanvasContextValue {
   viewer_view_managed: boolean;
   /** Called only by an explicit “set/reset default view” action. */
   setViewerDefault?: (view: WorkflowViewerView | null) => void;
+  /** Lightweight single-IF refresh action (no Job/Run/Snapshot). */
+  onRefreshIfSelection?: (nodeId: string) => void;
+  /** Per-IF-node in-flight refresh state. */
+  ifRefreshingByNode?: Record<string, boolean>;
+  /** Atomically rename a portal-in node's real ID in the current draft. */
+  onRenamePortalIn?: (oldId: string, newId: string) => { ok: boolean; error?: string };
+  /** Create an independent portal-out node referencing ``portalInId``. */
+  onCreatePortalOutput?: (portalInId: string) => void;
+  /** Pan and select a canvas node by ID (used to locate linked portal ends). */
+  onFocusNode?: (nodeId: string) => void;
   /** Downstream-to-upstream preview load rank per graph node (0 = highest priority). */
   previewLoadRankByNodeId?: ReadonlyMap<string, number>;
 }

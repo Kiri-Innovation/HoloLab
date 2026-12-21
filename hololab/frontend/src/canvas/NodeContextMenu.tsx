@@ -13,6 +13,8 @@ export function NodeContextMenu({
   onClose,
   onDelete,
   onDuplicate,
+  onCreatePortalOutput,
+  onLocatePortalInput,
   onReplace,
   onRun,
   onRefreshVisualizations,
@@ -29,6 +31,8 @@ export function NodeContextMenu({
   onClose: () => void;
   onDelete: () => void;
   onDuplicate: () => void;
+  onCreatePortalOutput?: () => void;
+  onLocatePortalInput?: () => void;
   onReplace?: () => void;
   onRun?: () => void;
   onRefreshVisualizations?: () => Promise<void>;
@@ -93,6 +97,8 @@ export function NodeContextMenu({
   };
   return createPortal(
     <div ref={menu} id={id} role="menu" aria-label="节点操作" className="hl-node-context-menu" style={{ left, top }} onContextMenu={event => event.preventDefault()}>
+      {onCreatePortalOutput && <button role="menuitem" type="button" onClick={action(onCreatePortalOutput)}>创建传送门出口</button>}
+      {onLocatePortalInput && <button role="menuitem" type="button" onClick={action(onLocatePortalInput)}>定位到传送门入口</button>}
       <button role="menuitem" type="button" onClick={action(onDuplicate)}>创建副本</button>
       {onReplace && <button role="menuitem" type="button" onClick={action(onReplace)}>替换为算法…</button>}
       {onRun && <button role="menuitem" type="button" disabled={!canRun} title={hasPack ? undefined : "算法未安装，无法运行"} onClick={action(onRun)}>{running ? "停止运行" : "运行"}</button>}

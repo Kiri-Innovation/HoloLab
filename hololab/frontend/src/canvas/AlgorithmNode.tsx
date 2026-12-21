@@ -21,6 +21,10 @@ import { PortHandle } from "./PortHandle";
 
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { NodeRunControl } from "./NodeRunControl";
+import {
+  NODE_RUN_ERROR_DURATION_MS,
+  subscribeNodeRunError,
+} from "./nodeRunErrors";
 import { WatchResultButton } from "./WatchResultButton";
 import { nodeStatus } from "./nodeStatus";
 import { NodeProgressLine } from "./NodeProgressLine";
@@ -29,6 +33,7 @@ import { NodeCommentBanner } from "./NodeCommentBanner";
 import { Position, useStore, type NodeProps } from "@xyflow/react";
 import type {
   CatalogPack,
+  ConditionalDecision,
   OutputPreviewSpec,
 } from "../wire";
 import { effectivePortArrayed, effectivePortDimLabels, firstTagColour } from "../tags";
@@ -130,6 +135,8 @@ export interface PreviewTarget {
 export interface AlgorithmNodeData extends Record<string, unknown> {
   assembly?: import("./assembly").AssemblyConfig;
   pack: CatalogPack;
+  /** Per-node upstream blocker pushed by App's runtime-sync effect. */
+  upstreamBlocker?: string;
   /** Read-only replacement contract reconstructed from graph port_types. */
   replacementBaseline?: CatalogPack;
   interface_snapshot?: import("./interfaceSnapshot").InterfaceSnapshot;
@@ -193,6 +200,10 @@ export interface AlgorithmNodeData extends Record<string, unknown> {
   // amber badge is drawn. Only ever populated on the draft canvas; the
   // snapshot canvas leaves this undefined so history mode stays quiet.
   staleness?: NodeStaleness | null;
+  /** True when this node is exclusively on an unselected IF branch for the active Case. */
+  branchInactive?: boolean;
+  /** Evaluated IF routing decision for ``@builtin/if`` nodes. */
+  conditionalDecision?: ConditionalDecision | null;
 }
 
 // NOTE: ``workflow_id`` and ``computeNodesById`` are NOT on the node data.
@@ -432,6 +443,7 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
     arrayed_toggle,
   } = data as AlgorithmNodeData;
   const {
+    workflow_id: canvasWorkflowId,
     computeNodesById,
     deviceBindings,
     packDisplayName,
@@ -448,7 +460,7 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
   const wiredInputs: (string | null)[] = JSON.parse(connectedInputs);
   const missingInputs = inputValueProblems(pack.inputs, (data as AlgorithmNodeData).port_values ?? {}, wiredInputs, arrayedOn);
   const inputProblem = missingInputs.length ? `输入未就绪：${missingInputs.join("、")}。运行会被拒绝，请检查输入来源和值。` : undefined;
-  const upstreamProblem = upstreamBlockerByNode?.[id];
+  const upstreamProblem = (data as AlgorithmNodeData).upstreamBlocker ?? upstreamBlockerByNode?.[id];
   const environmentProblem = environment?.status === "missing"
     ? "本地能力检查失败。处理环境问题后重新检查；当前配置不能启动新任务。"
     : undefined;
@@ -477,38 +489,90 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
 
   const [runClickPending, setRunClickPending] = useState(false);
   const [runErrorMsg, setRunErrorMsg] = useState<string | null>(null);
+  const runErrorTimerRef = useRef<number | null>(null);
   // React state is committed after this click handler returns.  A ref closes
   // the small same-task window where a rapid double-click can observe the old
   // ``runClickPending === false`` twice.
   const runClickLock = useRef(false);
+  const preClickJobId = useRef<string | undefined>(undefined);
 
-  useEffect(() => { if (!runBlockReason) setRunErrorMsg(null); }, [runBlockReason]);
+  const clearRunError = () => {
+    if (runErrorTimerRef.current !== null) {
+      window.clearTimeout(runErrorTimerRef.current);
+      runErrorTimerRef.current = null;
+    }
+    setRunErrorMsg(null);
+  };
+
+  const showTransientRunError = (msg: string) => {
+    if (runErrorTimerRef.current !== null) {
+      window.clearTimeout(runErrorTimerRef.current);
+    }
+    setRunErrorMsg(msg);
+    // 8 s so longer Chinese preflight messages ("上游节点 ... 没有可用结果...")
+    // stay long enough for a user to actually read and act on, then clear on
+    // their own without lingering permanently on the canvas.
+    runErrorTimerRef.current = window.setTimeout(() => {
+      runErrorTimerRef.current = null;
+      setRunErrorMsg(null);
+    }, NODE_RUN_ERROR_DURATION_MS);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (runErrorTimerRef.current !== null) {
+        window.clearTimeout(runErrorTimerRef.current);
+        runErrorTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => { if (!runBlockReason && runErrorMsg === inputProblem) clearRunError(); }, [runBlockReason, runErrorMsg, inputProblem]);
+  useEffect(() => { if (runInFlight) clearRunError(); }, [runInFlight]);
+
+  useEffect(() => {
+    if (readOnly) return;
+    return subscribeNodeRunError(
+      id,
+      canvasWorkflowId ?? null,
+      (message) => {
+        showTransientRunError(message);
+      },
+      () => {
+        clearRunError();
+      },
+    );
+  }, [id, canvasWorkflowId, readOnly]);
 
   const handleRunClick = async (inputAt?: number) => {
     if (runInFlight || runClickPending || runClickLock.current) return;
-    if (runBlockReason) { setRunErrorMsg(runBlockReason); return; }
+    if (runBlockReason) { showTransientRunError(runBlockReason); return; }
     runClickLock.current = true;
+    preClickJobId.current = runtime?.job_id;
     setRunClickPending(true);
     // This is deliberately optimistic: the request is now owned by the
     // dispatcher, while a later failure clears it and shows the reason.
-    setRunErrorMsg(null);
+    clearRunError();
     try {
       await dispatchRunNode(id, undefined, pack, inputAt);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setRunErrorMsg(msg);
-      // 8 s so the longer messages ("dispatch timed out after 20s",
-      // "no run handler registered — reload the page") stay long enough
-      // for a user to actually read and act on. Short 4-word errors
-      // still clear on their own — this is a maximum, not a minimum.
-      setTimeout(() => setRunErrorMsg(null), 8000);
+      showTransientRunError(msg);
     } finally {
       runClickLock.current = false;
+      preClickJobId.current = undefined;
       setRunClickPending(false);
     }
   };
-  const displayedState = hydrating && !runtime ? "loading" : runClickPending ? "assigned" : runState;
-  const runColour = stateColour(runClickPending ? "assigned" : runState);
+  // If a real backend WS update for a newly launched job already arrived while
+  // the dispatch promise is still settling, show the real state immediately
+  // instead of masking "running" behind the optimistic "assigned" click lock.
+  const liveArrived = Boolean(
+    runClickPending && runtime?.job_id && runtime.job_id !== preClickJobId.current && runInFlight,
+  );
+  const effectiveClickPending = runClickPending && !liveArrived;
+  const displayedState = hydrating && !runtime ? "loading" : effectiveClickPending ? "assigned" : runState;
+  const runColour = stateColour(effectiveClickPending ? "assigned" : runState);
   const jobId = runtime?.job_id;
   const snapshotId = runtime?.snapshot_id;
   const workflowId = runtime?.workflow_id;
@@ -559,6 +623,23 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
     </div>
   );
 
+  const branchInactive = Boolean((data as AlgorithmNodeData).branchInactive);
+  const baseCardStatus = nodeStatus({
+    environment,
+    state: displayedState,
+    stale: staleness,
+    failReason: runtime?.fail_reason,
+    upstreamBlocked: !!upstreamProblem,
+    missingAlgorithm: pack.manifest_hash ? null : { name: pack.name, version: pack.version },
+    missingInputs,
+    readOnly,
+  });
+  const cardStatus = branchInactive
+    ? {
+        ...baseCardStatus,
+        reason: `${baseCardStatus.reason}（当前 Case 未选中此 IF 分支，整图调度将跳过，可手动单跑）`,
+      }
+    : baseCardStatus;
   const card = (
     <div
       className="hololab-node"
@@ -571,19 +652,21 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
         fontFamily: "var(--font-sans)",
         color: "var(--text-body)",
         position: "relative",
-        transition: "width 120ms ease-out, box-shadow var(--dur-fast) var(--ease)",
+        opacity: !arrayedOn && branchInactive ? 0.45 : undefined,
+        transition: "width 120ms ease-out, box-shadow var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease)",
       }}
       data-hololab-node="algorithm"
       data-graph-node-id={id}
       data-state={displayedState || ""}
       data-preview-open={expanded || ""}
+      data-hl-branch-inactive={branchInactive ? "true" : undefined}
     >
       {!arrayedOn && <NodeCommentBanner comment={(data as AlgorithmNodeData).comment} />}
       {/* HEADER — status dot + pack name (ellipsis) + action icons */}
       <NodeCardHeader id={id} name={pack.name} displayName={packDisplayName?.(pack.name) ?? pack.name} version={pack.version} device={assignedLabel}
         certification={certification}
-        subtitle={`${assignedLabel} · v${pack.version}${pack.version.endsWith("+") ? " · dev" : ""}`}
-        state={displayedState} status={nodeStatus({ environment, state: displayedState, stale: staleness, failReason: runtime?.fail_reason, upstreamBlocked: !!upstreamProblem, missingAlgorithm: pack.manifest_hash ? null : {name: pack.name, version: pack.version}, missingInputs, readOnly })}
+        subtitle={pack.version ? `v${pack.version}` : ""}
+        state={displayedState} status={cardStatus}
         actions={!readOnly && <>
           <WatchResultButton
             graphNodeId={id}
@@ -596,10 +679,12 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
             computeNodeId={runtime?.node_id ?? assigned_node_id}
           />
           <NodeRunControl id={id} pending={runClickPending} state={runState} jobId={runtime?.job_id}
-            stale={staleness?.kind === "self_dirty"} blockedReason={runBlockReason} onRun={handleRunClick} />
+            stale={Boolean(runState) && staleness?.kind === "self_dirty"} blockedReason={runBlockReason} onRun={handleRunClick} />
         </>}>
         {runErrorMsg && !runBlockReason && (
           <div
+            role="alert"
+            data-node-run-error={id}
             style={{
               position: "absolute",
               top: "100%",
@@ -609,9 +694,11 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
               background: "var(--status-failed)",
               color: "#fff",
               fontSize: "var(--fs-xs)",
-              padding: "2px var(--space-2)",
+              lineHeight: 1.4,
+              padding: "4px 8px",
               borderRadius: "var(--radius-sm)",
-              maxWidth: 200,
+              boxShadow: "var(--shadow-1)",
+              maxWidth: 280,
               wordBreak: "break-word",
               pointerEvents: "none",
             }}
@@ -869,7 +956,8 @@ export function AlgorithmNode({ id, data, selected }: NodeProps) {
         boxShadow: "var(--rf-node-shadow)",
         fontFamily: "var(--font-sans)",
         color: "var(--text-body)",
-        transition: "width 120ms ease-out",
+        opacity: branchInactive ? 0.45 : undefined,
+        transition: "width 120ms ease-out, opacity var(--dur-fast) var(--ease)",
       }}
     >
       <NodeCommentBanner comment={(data as AlgorithmNodeData).comment} />

@@ -2,6 +2,7 @@ import { int64Value, integerInputValue } from "../exactIntegers";
 import type { ParamSpec } from "../wire";
 import { EnumSelect } from "./EnumSelect";
 import { PathInput } from "./PathInput";
+import { CodeEditor } from "./CodeEditor";
 
 export interface ParameterInputProps {
   name: string;
@@ -16,6 +17,7 @@ export interface ParameterInputProps {
 export function ParameterInput({ name, spec, value, nodeId, initialDirectory, onChange }: ParameterInputProps) {
   if (spec.type === "path") return <PathInput name={name} value={String(value ?? "")}
     nodeId={nodeId} optional={spec.optional} pathKind={spec.path_kind} initialDirectory={initialDirectory} onChange={onChange} />;
+  if (spec.type === "code") return <CodeEditor name={name} value={String(value ?? "")} onChange={onChange} />;
   if (spec.type === "enum") {
     const values = spec.values ?? [];
     const index = values.findIndex(option => option === value);

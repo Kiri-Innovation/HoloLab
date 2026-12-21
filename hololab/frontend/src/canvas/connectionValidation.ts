@@ -2,6 +2,7 @@ import { acceptsLogicalArray } from './logicalArrayConnections';
 import type { Connection } from '@xyflow/react';
 import { portsCompatible, effectivePortArrayed, effectivePortDimLabels, tagsCompatible } from '../tags';
 import { effectiveOutputType, formatTypeLabelLong, type EdgeTypeCtx } from './edgeLabels';
+import { isPortalGraphNode, isPortalInGraphNode, isPortalOutGraphNode, wouldCreateGraphCycle } from './portals';
 
 export interface ConnectionVerdict {
   ok: boolean;
@@ -20,12 +21,30 @@ export function validateConnection(conn: Connection, ctx: EdgeTypeCtx,
   if (ctx.edges.some(e => e.source === conn.source && e.sourceHandle === conn.sourceHandle
     && e.target === conn.target && e.targetHandle === conn.targetHandle)) return reject('这两个端口已经连接。');
   if (viewIds.has(conn.target)) {
+    const srcNode = ctx.nodes.find(n => n.id === conn.source);
+    if (srcNode && isPortalInGraphNode(srcNode)) return reject('传送门入口没有输出端口，请使用传送门出口引用此入口。');
     if (conn.targetHandle !== 'in') return reject('请选择预览卡片的输入端口。');
     return { ok: true };
   }
   const src = ctx.nodes.find(n => n.id === conn.source);
   const tgt = ctx.nodes.find(n => n.id === conn.target);
   if (!src || !tgt) return reject('节点信息尚未加载。');
+  if (isPortalInGraphNode(src)) {
+    return reject('传送门入口没有输出端口，请使用传送门出口引用此入口。');
+  }
+  if (isPortalOutGraphNode(tgt)) {
+    return reject('传送门出口没有输入端口，请通过选择入口节点建立引用。');
+  }
+  if ((isPortalGraphNode(src) || isPortalGraphNode(tgt)) && wouldCreateGraphCycle(ctx.nodes, ctx.edges, conn.source, conn.target)) {
+    return reject('连线会形成传送门循环依赖，不能连接。');
+  }
+  if (isPortalInGraphNode(tgt)) {
+    if (conn.targetHandle !== 'in') return reject("传送门入口仅支持 'in' 输入端口。");
+    if (ctx.edges.some(e => e.target === conn.target && e.targetHandle === 'in')) {
+      return reject('传送门入口已有输入连接。');
+    }
+    return { ok: true };
+  }
   if (tgt.kind === 'intrinsic' && tgt.assembly) {
     const a = tgt.assembly;
     if (!a.slots.includes(conn.targetHandle)) return reject('组装输入槽不存在。');
@@ -41,11 +60,26 @@ export function validateConnection(conn: Connection, ctx: EdgeTypeCtx,
     }
     return {ok:true};
   }
+  if (tgt.kind === 'intrinsic' && tgt.operation === 'if') {
+    if (conn.targetHandle !== 'true' && conn.targetHandle !== 'false') {
+      return reject("IF 节点仅支持 'true' 或 'false' 输入端口。");
+    }
+    if (ctx.edges.some(e => e.target === conn.target && e.targetHandle === conn.targetHandle)) {
+      return reject(`IF 节点的 ${conn.targetHandle} 分支已有输入连接。`);
+    }
+    return { ok: true };
+  }
   const srcPack = ctx.catalogByKey.get(`${src.algorithm_name}@${src.algorithm_version}`);
   const pack = ctx.catalogByKey.get(`${tgt.algorithm_name}@${tgt.algorithm_version}`);
   const input = pack?.inputs[conn.targetHandle];
   if (!srcPack?.outputs[conn.sourceHandle] || !pack || !input) return reject('端口声明不可用，请检查算法版本。');
   const source = effectiveOutputType(conn.source, conn.sourceHandle, ctx);
+  if (src.kind === 'intrinsic' && src.operation === 'if' && (!source.tags.length || source.tags.includes('any'))) {
+    return { ok: true };
+  }
+  if (isPortalOutGraphNode(src) && (!source.tags.length || source.tags.includes('any'))) {
+    return { ok: true };
+  }
   if (srcPack.outputs[conn.sourceHandle].tags_from && source.tags.includes('any')) {
     return reject('源端口类型尚未确定，请先连接上游数据。');
   }

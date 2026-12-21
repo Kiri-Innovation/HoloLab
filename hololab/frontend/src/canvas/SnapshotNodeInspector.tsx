@@ -1,5 +1,6 @@
 import { parameterEvidence } from "./parameterEvidence";
 import { isConstantName } from "./constants";
+import { isIfName } from "./conditional";
 // Read-only variant of NodeInspector for the snapshot canvas view.
 //
 // Shares the Inspector dock with the draft editor. Here every field
@@ -11,7 +12,7 @@ import { isConstantName } from "./constants";
 // an ABOUT button for the full documentation.
 
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import type { CatalogPack, SnapshotJob } from "../wire";
+import type { CatalogPack, ConditionalDecision, SnapshotJob } from "../wire";
 import { stateColour } from "./AlgorithmNode";
 import { normalizeNodeComment } from "./NodeCommentBanner";
 import { MarkdownView } from "../ui/MarkdownView";
@@ -32,6 +33,7 @@ export interface SnapshotNodeInspectorProps {
   frozenParams?: Record<string, unknown>;
   frozenPortValues?: Record<string, unknown>;
   frozenComment?: string | null;
+  frozenConditional?: ConditionalDecision | null;
   // Rerun-from action. Fired when the user clicks "Re-run from here" —
   // creates a new snapshot with reused upstream and re-executed
   // downstream, then navigates the App to view it.
@@ -75,6 +77,7 @@ export function SnapshotNodeInspector({
   frozenParams,
   frozenPortValues,
   frozenComment,
+  frozenConditional,
 }: SnapshotNodeInspectorProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const [narrow, setNarrow] = useState(false);
@@ -143,6 +146,21 @@ export function SnapshotNodeInspector({
       <div className="hl-snapshot-comment-box" data-hl-snapshot-node-comment="">{displayComment}</div>
     </>}
     <pre>{JSON.stringify(frozenParams ?? {}, null, 2)}</pre>
+  </div>;
+
+  if (pack && isIfName(pack.name)) return <div ref={rootRef} style={{padding: 20}} data-hl-snapshot-if="">
+    <strong>IF</strong>
+    <p style={{ color: "var(--text-muted)" }}>builtin intrinsic · 调度前按 Case 变量选路，无需独立 Job</p>
+    {displayComment !== null && <>
+      <div style={LABEL}>Comment</div>
+      <div className="hl-snapshot-comment-box" data-hl-snapshot-node-comment="">{displayComment}</div>
+    </>}
+    <div style={LABEL}>Condition</div>
+    <pre style={CODE}>{String(frozenParams?.condition ?? "") || "（空条件）"}</pre>
+    {frozenConditional && <>
+      <div style={{ ...LABEL, marginTop: 12 }}>Frozen Routing</div>
+      <pre style={CODE}>{JSON.stringify(frozenConditional, null, 2)}</pre>
+    </>}
   </div>;
 
   const hasDocs = !!pack?.docs && pack.docs.trim().length > 0;

@@ -1,4 +1,6 @@
 import type { CatalogPack } from "../wire";
+import { isIfName } from "./conditional";
+import { isPortalInName, isPortalOutName } from "./portals";
 
 export type TreePack = Pick<CatalogPack, "name" | "version" | "category"> & Partial<Pick<CatalogPack, "description">>;
 
@@ -104,7 +106,7 @@ export function computeMatches<T extends TreePack>(root: FolderNode<T>, query: s
           ? `${node.label} ${node.path}`
           : node.kind === "comment"
             ? `${node.label} ${node.path} note 注释 备注`
-            : `${node.pack.name} ${node.pack.description ?? ""} ${node.path}`
+            : `${node.pack.name} ${isIfName(node.pack.name) ? "if conditional branch 条件 分支 " : ""}${isPortalInName(node.pack.name) ? "portal-in portal input 传送门 入口 跳转 " : ""}${isPortalOutName(node.pack.name) ? "portal-out portal output 传送门 出口 跳转 " : ""}${node.pack.description ?? ""} ${node.path}`
       ).toLowerCase();
       if (hay.includes(q)) {
         matched.add(node.path);

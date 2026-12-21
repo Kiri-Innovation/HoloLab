@@ -1,4 +1,6 @@
 import { ASSEMBLE } from "./assembly";
+import { IF_DISPLAY_NAME, isIfName } from "./conditional";
+import { PORTAL_IN_DISPLAY_NAME, PORTAL_OUT_DISPLAY_NAME, isPortalInName, isPortalOutName } from "./portals";
 import { PackReload } from '../packs/PackReload';
 // Left sidebar: hierarchical, searchable palette of available packs.
 //
@@ -193,7 +195,7 @@ function PackLeaf({
           fontWeight: 500,
         }}
       >
-        <Highlight text={pack.name === ASSEMBLE ? "array-assemble" : pack.name.replace("@builtin/constant-", "")} query={query} />
+        <Highlight text={pack.name === ASSEMBLE ? "array-assemble" : isIfName(pack.name) ? IF_DISPLAY_NAME : isPortalInName(pack.name) ? PORTAL_IN_DISPLAY_NAME : isPortalOutName(pack.name) ? PORTAL_OUT_DISPLAY_NAME : pack.name.replace("@builtin/constant-", "")} query={query} />
       </span>
       <span
         style={{

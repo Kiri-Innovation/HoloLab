@@ -24,9 +24,14 @@ button.hl-evidence-delete { background: var(--surface-alt); color: var(--text-mu
 .hl-variable-list-row strong, .hl-variable-popover header strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .hl-variable-list-row button { width: var(--control-h-sm); height: var(--control-h-sm); padding: 0; }
 .hl-variable-inline-value { min-width: 0; }
-.hl-variable-inline-value input { box-sizing: border-box; min-width: 0; width: 100%; height: var(--control-h-sm); font-size: var(--fs-xs); text-overflow: ellipsis; }
-.hl-variable-inline-value input:focus { text-overflow: clip; }
-.hl-variable-inline-value[data-value-source="default"] input:not(:focus) { color: var(--text-muted); }
+.hl-variable-inline-value input:not([type="checkbox"]) { box-sizing: border-box; min-width: 0; width: 100%; height: var(--control-h-sm); font-size: var(--fs-xs); text-overflow: ellipsis; }
+.hl-variable-inline-value input:not([type="checkbox"]):focus { text-overflow: clip; }
+.hl-variable-inline-value[data-value-source="default"] input:not([type="checkbox"]):not(:focus) { color: var(--text-muted); }
+.hl-variable-bool-control { display: inline-flex; align-items: center; gap: var(--space-1); min-height: var(--control-h-sm); cursor: pointer; user-select: none; color: var(--text-body); }
+.hl-variable-bool-control input[type="checkbox"] { width: 14px; height: 14px; margin: 0; accent-color: var(--accent, var(--text)); cursor: pointer; flex: 0 0 auto; }
+.hl-variable-bool-control[data-readonly="true"], .hl-variable-bool-control[data-readonly="true"] input[type="checkbox"] { cursor: not-allowed; opacity: 0.7; }
+.hl-variable-inline-value[data-value-source="default"] .hl-variable-bool-control { color: var(--text-muted); }
+.hl-variable-bool-state { font-family: var(--font-mono); font-size: var(--fs-xs); }
 .hl-variable-inline-value .hl-path-field { gap: var(--space-1); }
 .hl-variable-inline-value .hl-path-field button { flex: 0 0 var(--control-h-sm); }
 .hl-variable-inline-value .hl-path-input > small { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
@@ -35,10 +40,15 @@ button.hl-evidence-delete { background: var(--surface-alt); color: var(--text-mu
 .hl-variable-popover > button, .hl-variable-popover > form { margin-bottom: var(--space-2); }
 .hl-variable-row { display: grid; grid-template-columns: minmax(0, 32%) minmax(0, 1fr); align-items: center; gap: var(--space-2); margin-bottom: var(--space-1); }
 .hl-variable-row > span { color: var(--text-muted); }
-.hl-variable-row input, .hl-variable-row select { min-width: 0; width: 100%; height: var(--control-h-sm); font-size: var(--fs-xs) !important; background: var(--surface-alt); border-color: var(--border-subtle); }
-.hl-workflow-variables-panel { position: relative; }
+.hl-variable-row input:not([type="checkbox"]), .hl-variable-row select { min-width: 0; width: 100%; height: var(--control-h-sm); font-size: var(--fs-xs) !important; background: var(--surface-alt); border-color: var(--border-subtle); }
+.hl-workflow-variables-panel { position: relative; container-type: inline-size; }
 .hl-workflow-variables > summary { box-sizing: border-box; min-height: var(--control-h-sm); padding-inline-end: calc(var(--control-h-sm) + var(--space-2)); }
-.hl-workflow-variables-panel > .hl-workflow-add-button { position: absolute; inset-block-start: var(--space-3); inset-inline-end: var(--space-3); }
+.hl-workflow-variables-panel > .hl-variable-actions { position: absolute; inset-block-start: var(--space-3); inset-inline-end: var(--space-3); }
+.hl-workflow-variables-panel[data-case-dirty="true"] > details > summary { padding-inline-end: calc(3 * (var(--control-h-sm) + var(--space-1)) + var(--space-2)); }
+@container (max-width: 240px) {
+  .hl-variable-list-row { grid-template-columns: minmax(0, 1fr) auto auto; }
+  .hl-variable-inline-value { grid-row: 2; grid-column: 1 / -1; }
+}
 .hl-workflow-devices-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
 button.hl-workflow-add-button { display: grid; place-items: center; flex-shrink: 0; box-sizing: border-box; width: var(--control-h-sm); height: var(--control-h-sm); min-width: 0; padding: 0; font-size: var(--fs-md); line-height: 1; }
 .hl-workflow-add-form { display: grid; gap: var(--space-2); }
@@ -77,3 +87,5 @@ button.hl-variable-mode-toggle:hover:not(:disabled), button.hl-variable-mode-tog
 .hl-recipe-menu > div { position: absolute; top: calc(100% + var(--space-1)); left: 0; width: min(320px, calc(100vw - var(--space-6))); z-index: 50; background: var(--overlay); border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: var(--shadow-2); padding: var(--space-3); }
 .hl-recipe-menu .hl-recipe-actions { display: flex; flex-direction: column; align-items: stretch; }
 .hl-recipe-menu button { width: 100%; }
+
+.hl-variable-actions { display: flex; align-items: center; gap: var(--space-1); }
