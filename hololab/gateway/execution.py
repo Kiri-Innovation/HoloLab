@@ -95,6 +95,8 @@ async def run_snapshot(
     seed_outputs: dict[str, dict[str, str]] | None = None,
     case_reuse: CaseReuse | None = None,
     on_job=None,
+    explicit_target_node_id: str | None = None,
+    include_inactive_nodes: set[str] | None = None,
 ) -> list[str]:
     """Execute a snapshot end-to-end. Returns the list of job ids in order.
 
@@ -108,6 +110,21 @@ async def run_snapshot(
     map so downstream ``_wire_inputs`` finds its inputs immediately.
     """
 
+    from hololab.gateway.conditional import (
+        is_unselected_if_input_edge,
+        resolve_effective_source,
+        resolve_graph_routing,
+        resolve_target_routing,
+    )
+
+    routing = resolve_graph_routing(graph, use_frozen=True)
+    explicit_targets: set[str] = set(include_inactive_nodes or ())
+    if explicit_target_node_id is not None:
+        explicit_targets.add(explicit_target_node_id)
+    effective_routing = routing
+    for tid in explicit_targets:
+        if tid in routing.inactive_nodes:
+            effective_routing = resolve_target_routing(graph, tid, base_routing=effective_routing)
     order = execution_topological_order(graph)
     node_by_id = {n.id: n for n in graph.nodes}
 
@@ -129,7 +146,7 @@ async def run_snapshot(
         )
     }
 
-    skip = set(skip_graph_nodes or ())
+    skip = set(skip_graph_nodes or ()) | (set(routing.inactive_nodes) - explicit_targets)
     outputs_by_graph_node: dict[str, dict[str, str]] = dict(seed_outputs or {})
     job_ids: list[str] = []
 
@@ -142,15 +159,24 @@ async def run_snapshot(
         from hololab.gateway.constants import ensure_input
 
         for edge in graph.edges:
-            source = node_by_id.get(edge.source)
-            if edge.target == graph_node_id and source and is_constant(source):
+            if edge.target != graph_node_id or is_unselected_if_input_edge(
+                graph, effective_routing, edge, node_by_id=node_by_id
+            ):
+                continue
+            resolved = resolve_effective_source(
+                graph, effective_routing, edge.source, edge.sourceHandle
+            )
+            source = node_by_id.get(resolved[0]) if resolved is not None else None
+            if source and is_constant(source):
                 outputs_by_graph_node[source.id] = {
                     OPERATIONS[source.operation][2]: await ensure_input(
                         app, snapshot_id, source, gnode
                     )
                 }
         try:
-            input_handles = _wire_inputs(gnode, graph, outputs_by_graph_node)
+            input_handles = _wire_inputs(
+                gnode, graph, outputs_by_graph_node, routing=effective_routing
+            )
         except WorkflowRunError:
             raise
 
@@ -198,6 +224,7 @@ async def run_snapshot(
             input_handles=input_handles,
             pack_entry=pack_entry,
             snapshot_jobs=snapshot_jobs,
+            db=app.state.db,
         )
         if on_job is not None:
             on_job(job_id)
@@ -244,6 +271,7 @@ class _FanoutPlan:
     input_handles: dict[str, str]
     session_node_id: str
     input_paths_by_port: dict[str, list[str]]
+    workspace_root_override: str | None = None
 
 
 def _mapped_union_branch(
@@ -330,7 +358,15 @@ async def _prepare_fanout(
         raise WorkflowRunError(
             f"assigned compute node {gnode.assigned_node_id!r} is no longer connected"
         )
-    if session.workspace_root is None:
+    from hololab.gateway.artifact_roots import resolve_job_workspace_root
+
+    try:
+        effective_ws, ws_override = await resolve_job_workspace_root(
+            app.state.db, workflow_id, session
+        )
+    except ValueError as exc:
+        raise WorkflowRunError(str(exc)) from exc
+    if effective_ws is None:
         raise WorkflowRunError(
             f"compute node {gnode.assigned_node_id!r} has no known workspace_root — "
             "cannot compute shard output prefix for fan-out"
@@ -425,7 +461,7 @@ async def _prepare_fanout(
     await snapshot_jobs_store.attribute(snapshot_id, parent_job.job_id, gnode.id)
     _push_update(hub, parent_job)
 
-    parent_ws = str(Path(session.workspace_root) / "w" / workflow_id / "j" / parent_job.job_id)
+    parent_ws = str(Path(effective_ws) / "w" / workflow_id / "j" / parent_job.job_id)
     log.info(
         "fanout begin",
         parent_job_id=parent_job.job_id,
@@ -443,6 +479,7 @@ async def _prepare_fanout(
         input_handles=input_handles,
         session_node_id=session.node_id,
         input_paths_by_port=input_paths_by_port,
+        workspace_root_override=ws_override,
     )
 
 
@@ -589,6 +626,7 @@ async def _execute_fanout_body(
                     shard_input_paths=batch_input_paths[0] if len(batch_element_ids) == 1 else {},
                     batch_element_ids=batch_element_ids,
                     batch_input_paths=batch_input_paths,
+                    workspace_root=plan.workspace_root_override,
                 )
             except Exception as exc:
                 # Log before re-raising into ``gather(return_exceptions=True)``
@@ -1128,6 +1166,7 @@ async def _dispatch_prepared_shard(
     shard_input_paths: dict[str, str] | None = None,
     batch_element_ids: list[str] | None = None,
     batch_input_paths: list[dict[str, str]] | None = None,
+    workspace_root: str | None = None,
 ) -> None:
     """Transition an already-created shard PENDING → ASSIGNED and send its
     :class:`JobAssign` frame to the compute node. The compute-node session
@@ -1194,6 +1233,7 @@ async def _dispatch_prepared_shard(
         graph_node_id=assigned.graph_node_id,
         shard_element_id=shard_element_id,
         shard_output_prefix=shard_output_prefix,
+        workspace_root=workspace_root,
         input_paths=({} if is_batched else (dict(shard_input_paths) if shard_input_paths else {})),
         shard_element_ids=list(batch_element_ids) if is_batched else [],
         shard_input_paths=[dict(m) for m in batch_input_paths] if is_batched else [],
@@ -1395,23 +1435,38 @@ def _wire_inputs(
     gnode: GraphNode,
     graph: WorkflowGraph,
     outputs_by_graph_node: dict[str, dict[str, str]],
+    *,
+    routing=None,
 ) -> dict[str, str]:
     """Build ``{input_port -> handle_id}`` for one node from its incoming edges."""
+    from hololab.gateway.conditional import (
+        is_unselected_if_input_edge,
+        resolve_effective_source,
+        resolve_graph_routing,
+    )
 
+    plan = routing if routing is not None else resolve_graph_routing(graph, use_frozen=True)
+    node_by_id = {n.id: n for n in graph.nodes}
     wired: dict[str, str] = {}
     for edge in graph.edges:
-        if edge.target != gnode.id:
+        if edge.target != gnode.id or is_unselected_if_input_edge(
+            graph, plan, edge, node_by_id=node_by_id
+        ):
             continue
-        upstream_outputs = outputs_by_graph_node.get(edge.source)
+        resolved = resolve_effective_source(graph, plan, edge.source, edge.sourceHandle)
+        if resolved is None:
+            raise WorkflowRunError(
+                f"internal: upstream {edge.source!r}.{edge.sourceHandle!r} did not resolve through portal/IF"
+            )
+        src_node_id, src_port = resolved
+        upstream_outputs = outputs_by_graph_node.get(src_node_id)
         if upstream_outputs is None:
             raise WorkflowRunError(
-                f"internal: upstream {edge.source!r} finished without registered outputs"
+                f"internal: upstream {src_node_id!r} finished without registered outputs"
             )
-        handle_id = upstream_outputs.get(edge.sourceHandle)
+        handle_id = upstream_outputs.get(src_port)
         if handle_id is None:
-            raise WorkflowRunError(
-                f"upstream job produced no output for port {edge.sourceHandle!r}"
-            )
+            raise WorkflowRunError(f"upstream job produced no output for port {src_port!r}")
         wired[edge.targetHandle] = handle_id
     return wired
 
@@ -1427,6 +1482,7 @@ async def _dispatch_job(
     input_handles: dict[str, str],
     pack_entry: dict[str, Any] | None = None,
     snapshot_jobs: SnapshotJobsStore | None = None,
+    db: Any | None = None,
 ) -> str:
     """Create + assign + send job_assign. Returns the newly minted job id.
 
@@ -1473,6 +1529,15 @@ async def _dispatch_job(
     require_check_support(session, gnode)
     if gnode.code_identity and not getattr(session, "content_identity", False):
         raise WorkflowRunError("Compute node must support recorded content identity")
+    ws_override: str | None = None
+    if db is not None:
+        from hololab.gateway.artifact_roots import resolve_job_workspace_root
+
+        try:
+            _, ws_override = await resolve_job_workspace_root(db, workflow_id, session)
+        except ValueError as exc:
+            raise WorkflowRunError(str(exc)) from exc
+
     job = Job(
         job_id=str(uuid.uuid4()),
         workflow_id=workflow_id,
@@ -1502,6 +1567,7 @@ async def _dispatch_job(
         params=assigned.params,
         input_handles=assigned.input_handles,
         graph_node_id=assigned.graph_node_id,
+        workspace_root=ws_override,
         intrinsic={"operation": gnode.operation, "assembly": gnode.assembly.model_dump()}
         if gnode.kind == "intrinsic"
         else None,
@@ -1676,7 +1742,7 @@ async def _dispatch_graph_node(
 
     started = time.monotonic()
     spans: dict[str, float] = {}
-    from hololab.gateway.workflows import WorkflowStore, downstream_closure, downstream_closures
+    from hololab.gateway.workflows import WorkflowStore, downstream_closure
 
     snapshot_jobs: SnapshotJobsStore = app.state.snapshot_jobs
     workflows_store: WorkflowStore = app.state.workflows
@@ -1688,10 +1754,14 @@ async def _dispatch_graph_node(
     if graph_node_id not in node_by_id:
         raise DispatchError(f"graph node {graph_node_id!r} not in current graph")
     gnode = node_by_id[graph_node_id]
-    from hololab.constants import is_constant
+    from hololab.constants import is_conditional, is_constant, is_portal
 
     if is_constant(gnode):
         raise DispatchError("常量无需运行, 请运行消费节点")
+    if is_conditional(gnode):
+        raise DispatchError("IF 节点在调度前自动选路，无需单独运行")  # noqa: RUF001
+    if is_portal(gnode):
+        raise DispatchError("传送门节点仅负责透传连线，无需单独运行")  # noqa: RUF001
     if gnode.kind not in ("algorithm", "intrinsic"):
         raise DispatchError(
             f"graph node {graph_node_id!r} is a {gnode.kind} and cannot be dispatched"
@@ -1782,7 +1852,9 @@ async def _dispatch_graph_node(
     )
     finish_decision_step("protected_membership")
     if frozen_base:
-        changed |= downstream_closures(frozen_base, changed) | downstream_closures(
+        from hololab.gateway.conditional import active_downstream_closures
+
+        changed |= active_downstream_closures(frozen_base, changed) | active_downstream_closures(
             prepared, changed
         )
     finish_decision_step("downstream_changes")
@@ -2184,6 +2256,7 @@ async def _dispatch_graph_node(
             input_handles=input_handles,
             pack_entry=pack_entry,
             snapshot_jobs=snapshot_jobs,
+            db=app.state.db,
         )
     spans["job_create_db_ws"] = time.monotonic() - started - sum(spans.values())
 
@@ -2270,14 +2343,37 @@ async def _resolve_inputs_from_snapshot(
     consumer = node_by_id[graph_node_id]
     from hololab.constants import is_constant
     from hololab.gateway.artifact_lifecycle import resolve_job_origin
+    from hololab.gateway.conditional import (
+        is_unselected_if_input_edge,
+        resolve_effective_source,
+        resolve_graph_routing,
+        resolve_target_routing,
+    )
     from hololab.gateway.constants import ensure_input
 
+    routing = resolve_graph_routing(graph, use_frozen=True)
+    target_routing = (
+        resolve_target_routing(graph, graph_node_id, base_routing=routing)
+        if graph_node_id in routing.inactive_nodes
+        else routing
+    )
     constant_edges = []
     upstream_edges = []
     for edge in graph.edges:
-        if edge.target != graph_node_id:
+        if edge.target != graph_node_id or is_unselected_if_input_edge(
+            graph, target_routing, edge, node_by_id=node_by_id
+        ):
             continue
-        (constant_edges if is_constant(node_by_id[edge.source]) else upstream_edges).append(edge)
+        resolved = resolve_effective_source(graph, target_routing, edge.source, edge.sourceHandle)
+        if resolved is None:
+            raise DispatchError(
+                f"IF 节点 {edge.source!r} 未能解析有效上游输入，请检查条件或选中分支连线"  # noqa: RUF001
+            )
+        real_src, real_port = resolved
+        if is_constant(node_by_id[real_src]):
+            constant_edges.append((edge, real_src))
+        else:
+            upstream_edges.append((edge, real_src, real_port))
 
     # The old path opened three independent read transactions for every
     # upstream edge (snapshot membership -> job -> handles). Under writer
@@ -2286,8 +2382,7 @@ async def _resolve_inputs_from_snapshot(
     # but resolve the complete direct-upstream set through one read connection.
     upstream_read = app.state.db.read() if upstream_edges else contextlib.nullcontext()
     async with upstream_read as conn:
-        for edge in upstream_edges:
-            source_gnode = edge.source
+        for edge, source_gnode, source_port in upstream_edges:
             async with conn.execute(
                 """
                 WITH candidates AS (
@@ -2396,16 +2491,16 @@ async def _resolve_inputs_from_snapshot(
                 (upstream_job_id,),
             ) as cur:
                 by_port = {row[0]: row[1] for row in await cur.fetchall() if row[0]}
-            handle_id = by_port.get(edge.sourceHandle)
+            handle_id = by_port.get(source_port)
             if handle_id is None:
                 raise DispatchError(
                     f"upstream graph node {source_gnode!r} produced no output for port "
-                    f"{edge.sourceHandle!r}"
+                    f"{source_port!r}"
                 )
             wired[edge.targetHandle] = handle_id
 
-    for edge in constant_edges:
-        source = node_by_id[edge.source]
+    for edge, real_src in constant_edges:
+        source = node_by_id[real_src]
         try:
             wired[edge.targetHandle] = await ensure_input(app, target_snapshot_id, source, consumer)
         except ValueError as exc:

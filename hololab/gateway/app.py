@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import gc
 import json
 import os
 import secrets
@@ -169,6 +170,81 @@ HEARTBEAT_SWEEP_INTERVAL = 5.0
 # per-request timeout, but this wall-clock guard protects the HTTP endpoint
 # from DNS/TLS stalls and from a worker waiting on a stuck request.
 CENTRAL_STATUS_DEADLINE_S = 10.0
+
+
+def _compact_node_online_frame(session: Any, *, v: int | None = None) -> str:
+    """Compact ``node_online`` frame (name/version/manifest_hash only).
+
+    Frontends ignore full pack bodies on WS ``node_online`` and call
+    ``GET /api/pack-catalog`` / ``GET /api/nodes``. Sending the full
+    ``session.packs`` (~2.5 MB with ``PackContent`` display trees) on every
+    ``environment_updated`` stalled ``encode()`` and ``hub.pump()`` zlib
+    compression on the main event loop.
+    """
+    return encode(
+        "node_online",
+        NodeOnline(
+            node_id=session.node_id,
+            node_name=session.node_name,
+            packs=[
+                PackInventoryEntry(name=p.name, version=p.version, manifest_hash=p.manifest_hash)
+                for p in session.packs
+            ],
+        ),
+        v=session.protocol_v if v is None else v,
+    )
+
+
+def _encode_json_bytes(data: Any) -> bytes:
+    """Serialize plain JSON structures off the event loop without FastAPI's jsonable_encoder."""
+    try:
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(
+            "utf-8"
+        )
+    except (TypeError, ValueError):
+        from fastapi.encoders import jsonable_encoder
+
+        return json.dumps(jsonable_encoder(data), ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+
+
+_ENV_BROADCAST_DEBOUNCE_S = 0.25
+
+
+def _cancel_env_broadcast(app: FastAPI, node_id: str) -> None:
+    tasks: dict[str, asyncio.Task[None]] | None = getattr(app.state, "env_broadcast_tasks", None)
+    if not tasks:
+        return
+    prior = tasks.pop(node_id, None)
+    if prior is not None and not prior.done():
+        prior.cancel()
+
+
+def _schedule_env_broadcast(
+    app: FastAPI, hub: FrontendHub, registry: NodeRegistry, session: Any
+) -> None:
+    """Coalesce bursts of per-pack ``environment_updated`` frames into one ``node_online``."""
+    tasks: dict[str, asyncio.Task[None]] | None = getattr(app.state, "env_broadcast_tasks", None)
+    if tasks is None:
+        tasks = {}
+        app.state.env_broadcast_tasks = tasks
+    node_id = session.node_id
+    _cancel_env_broadcast(app, node_id)
+
+    async def _flush() -> None:
+        try:
+            await asyncio.sleep(_ENV_BROADCAST_DEBOUNCE_S)
+            if registry.get_session(node_id) is not session:
+                return
+            hub.broadcast(_compact_node_online_frame(session))
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if tasks.get(node_id) is asyncio.current_task():
+                tasks.pop(node_id, None)
+
+    tasks[node_id] = asyncio.create_task(_flush(), name=f"hololab-env-broadcast-{node_id}")
 
 
 def _central_unknown(keys: list[str], reason: str) -> dict[str, dict]:
@@ -538,6 +614,7 @@ def create_app(
         app.state.resource_lens_cache = {}
         app.state.pending_handle_checks: dict[str, asyncio.Future[Any]] = {}
         app.state.pending_artifact_deletes: dict[str, asyncio.Future[Any]] = {}
+        app.state.env_broadcast_tasks: dict[str, asyncio.Task[None]] = {}
 
         app.state.library_gc_event = asyncio.Event()
         app.state.library_gc_task = asyncio.create_task(gc_loop(app), name="library-gc")
@@ -570,12 +647,22 @@ def create_app(
             db=str(path),
             frontend=("dev-mode (Vite at :5173)" if dev_mode else _frontend_status()),
         )
+        if os.environ.get("PYTEST_CURRENT_TEST") is None:
+            gc.collect()
+            gc.freeze()
 
     @app.on_event("shutdown")
     async def _shutdown() -> None:
+        if os.environ.get("PYTEST_CURRENT_TEST") is None:
+            gc.unfreeze()
         await stop_cases(app)
         app.state.workflow_files.stop_event.set()
         await app.state.workflow_files.close()
+        env_tasks = list(getattr(app.state, "env_broadcast_tasks", {}).values())
+        for task in env_tasks:
+            task.cancel()
+        if env_tasks:
+            await asyncio.gather(*env_tasks, return_exceptions=True)
         for attr in (
             "workflow_files_task",
             "workflow_config_task",
@@ -1494,7 +1581,7 @@ def _mount_routes(app: FastAPI) -> None:
         tags=["packs"],
         summary="Deduped pack catalog with port + param signatures.",
     )
-    async def pack_catalog(key: str | None = None) -> list[dict[str, Any]]:
+    async def pack_catalog(key: str | None = None) -> Response:
         """Palette-shaped view: dedup by pack, include port/param signatures."""
 
         registry: NodeRegistry = app.state.registry
@@ -1504,10 +1591,14 @@ def _mount_routes(app: FastAPI) -> None:
             name, separator, version = key.rpartition("@")
             if not separator or not name or not version:
                 raise HTTPException(422, "包引用必须包含名称和版本。")
-            return await _catalog_with_central(
+            data = await _catalog_with_central(
                 app, await registry.catalog_projection(keys={(canonical_name(name), version)})
             )
-        return await _catalog_with_central(app, await registry.catalog_projection())
+            raw = await asyncio.to_thread(_encode_json_bytes, data)
+            return Response(content=raw, media_type="application/json")
+        data = await _catalog_with_central(app, await registry.catalog_projection())
+        raw = await asyncio.to_thread(_encode_json_bytes, data)
+        return Response(content=raw, media_type="application/json")
 
     async def workflow_last_run(workflow_id: str) -> dict[str, Any] | None:
         """Latest snapshot and job rollup shared by Gallery and references."""
@@ -1812,7 +1903,72 @@ def _mount_routes(app: FastAPI) -> None:
                     ),
                 )
 
-            from hololab.constants import constant_value, is_constant
+            from hololab.constants import constant_value, is_constant, is_portal, is_portal_in
+            from hololab.gateway.portals import (
+                describe_portal_node,
+                portal_outputs_for_input,
+                portal_source_id,
+            )
+
+            if is_portal(gnode):
+                portal_info = describe_portal_node(gnode, draft.graph)
+                if is_portal_in(gnode):
+                    p_upstream = [
+                        {
+                            "port": e.targetHandle,
+                            "source_graph_node": e.source,
+                            "source_port": e.sourceHandle,
+                        }
+                        for e in draft.graph.edges
+                        if e.target == graph_node_id
+                    ]
+                    p_downstream = [
+                        {
+                            "target_graph_node": out_id,
+                            "port": "portal",
+                            "target_port": "out",
+                        }
+                        for out_id in portal_outputs_for_input(draft.graph, graph_node_id)
+                    ]
+                else:
+                    src_pid = portal_source_id(gnode)
+                    p_upstream = (
+                        [
+                            {
+                                "port": "portal",
+                                "source_graph_node": src_pid,
+                                "source_port": "in",
+                            }
+                        ]
+                        if src_pid
+                        else []
+                    )
+                    p_downstream = [
+                        {
+                            "target_graph_node": e.target,
+                            "port": e.sourceHandle,
+                            "target_port": e.targetHandle,
+                        }
+                        for e in draft.graph.edges
+                        if e.source == graph_node_id
+                    ]
+                return {
+                    "kind": "graph-node",
+                    "ref": parsed.canonical(),
+                    "resource": {
+                        "workflow_id": workflow_id,
+                        "graph_node_id": graph_node_id,
+                        "current_draft": gnode.model_dump(),
+                        "portal": portal_info,
+                        "latest_attribution": None,
+                        "drift": False,
+                        "upstream": p_upstream,
+                        "downstream": p_downstream,
+                    },
+                    "related": {
+                        "workflow": f"/api/workflows/{workflow_id}",
+                    },
+                }
 
             if is_constant(gnode):
                 try:
@@ -2217,19 +2373,21 @@ def _mount_routes(app: FastAPI) -> None:
 
     @app.post("/api/workflows/{workflow_id}/analyze", tags=["workflows"])
     async def analyze_workflow(workflow_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        from hololab.gateway.preparation import analyze_execution
+        from anyio import to_thread
+
+        from hololab.gateway.preparation import analyze_execution, async_catalog_for_graph
 
         if await app.state.workflows.get_draft(workflow_id) is None:
             raise HTTPException(status_code=404, detail="workflow not found")
         try:
-            graph = WorkflowGraph.model_validate(body["graph"])
+            graph = await to_thread.run_sync(WorkflowGraph.model_validate, body["graph"])
             raw_case_id = body.get("case_id")
             if raw_case_id is not None and (
                 not isinstance(raw_case_id, str) or not raw_case_id.strip()
             ):
                 raise ValueError("case_id must be a non-empty string or null")
             case_id = raw_case_id.strip() if isinstance(raw_case_id, str) else None
-            catalog = await app.state.registry.catalog_projection()
+            catalog = await async_catalog_for_graph(app.state.registry, graph)
             return await analyze_execution(
                 app, workflow_id, graph, display_catalog=catalog, case_id=case_id
             )
@@ -2247,7 +2405,7 @@ def _mount_routes(app: FastAPI) -> None:
         """Current effective jobs + drift, without environment RPCs."""
         from hololab.gateway.canvas_jobs import canvas_state
 
-        row = await app.state.workflows.get_draft(workflow_id)
+        row = await app.state.workflows.get_legacy_draft(workflow_id)
         if row is None:
             raise HTTPException(status_code=404, detail="workflow not found")
         return await canvas_state(app, workflow_id, row)
@@ -2312,16 +2470,23 @@ def _mount_routes(app: FastAPI) -> None:
         started = time.monotonic()
         from hololab.gateway.preparation import prepare_execution
 
-        row = await app.state.workflows.get_draft(workflow_id)
+        row = await app.state.workflows.get_legacy_draft(workflow_id)
         if row is None:
             raise HTTPException(status_code=404, detail="workflow not found")
         draft_ready = time.monotonic()
         timing_id = browser_timing_id(app, request)
+        from hololab.gateway.conditional import resolve_graph_routing
+
         graph = WorkflowGraph.model_validate(body["graph"]) if "graph" in body else row.graph
+        routing = resolve_graph_routing(graph)
         required = (
             {body["node_id"]}
             if body.get("node_id")
-            else {n.id for n in graph.nodes if n.kind not in ("view", "comment")}
+            else {
+                n.id
+                for n in graph.nodes
+                if n.kind not in ("view", "comment") and n.id in routing.active_nodes
+            }
         )
         try:
             prepared = await prepare_execution(
@@ -2369,6 +2534,7 @@ def _mount_routes(app: FastAPI) -> None:
             "run_blockers": errors,
             "environment_checks": prepared.execution["environment_checks"],
             "revision": prepared.execution["revision"],
+            "routing": prepared.execution.get("conditional_routing"),
         }
         if not compact:
             result.update(
@@ -2704,12 +2870,149 @@ def _mount_routes(app: FastAPI) -> None:
         except KeyError as exc:
             raise HTTPException(404, "workflow not found") from exc
 
+    @app.get("/api/workflows/{workflow_id}/artifact-roots", tags=["workflows"])
+    async def get_workflow_artifact_roots(workflow_id: str):
+        from hololab.gateway.artifact_roots import ArtifactRootStore
+
+        if await app.state.workflows.get_draft(workflow_id) is None:
+            raise HTTPException(404, "workflow not found")
+        return await ArtifactRootStore(app.state.db).get(workflow_id)
+
+    @app.patch("/api/workflows/{workflow_id}/artifact-roots", tags=["workflows"])
+    async def patch_workflow_artifact_roots(workflow_id: str, body: dict[str, Any]):
+        from pydantic import ValidationError
+
+        from hololab.gateway.artifact_roots import (
+            ArtifactRootConflict,
+            ArtifactRootPatch,
+            ArtifactRootStore,
+        )
+        from hololab.paths import artifact_roots_overlap, validate_artifact_root_path
+
+        if await app.state.workflows.get_draft(workflow_id) is None:
+            raise HTTPException(404, "workflow not found")
+        try:
+            patch_model = ArtifactRootPatch.model_validate(body)
+        except ValidationError as exc:
+            raise HTTPException(422, exc.errors()) from exc
+
+        store_roots = ArtifactRootStore(app.state.db)
+        try:
+            current = await store_roots.get(workflow_id)
+        except KeyError as exc:
+            raise HTTPException(404, "workflow not found") from exc
+        if current["revision"] != patch_model.base_revision:
+            raise HTTPException(409, {"code": "artifact_root_conflict", "current": current})
+
+        registry: NodeRegistry = app.state.registry
+        normalized_roots: dict[str, str | None] = {}
+        for node_id, raw_path in patch_model.roots.items():
+            if not node_id.strip() or node_id != node_id.strip():
+                raise HTTPException(
+                    422, "node_id keys must be non-empty without surrounding whitespace"
+                )
+            if raw_path is None:
+                normalized_roots[node_id] = None
+                continue
+            try:
+                norm = validate_artifact_root_path(raw_path)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            session = registry.get_session(node_id)
+            if session is None:
+                raise HTTPException(
+                    409,
+                    f"compute node {node_id!r} is offline; bring it online to validate "
+                    f"and authorize {norm!r}",
+                )
+            if not getattr(session, "job_workspace_root", False):
+                raise HTTPException(
+                    409,
+                    f"compute node {node_id!r} does not support per-workflow artifact "
+                    f"storage roots; upgrade the node first",
+                )
+            existing_roots = [
+                r for r in (session.workspace_root, *(session.legacy_workspace_roots or [])) if r
+            ]
+            for existing in existing_roots:
+                if artifact_roots_overlap(norm, existing):
+                    raise HTTPException(
+                        422,
+                        f"artifact storage root {norm!r} overlaps existing node root {existing!r}",
+                    )
+            req_id = str(uuid.uuid4())
+            resp = await _await_config_reply(
+                app,
+                session,
+                "node_config_set_req",
+                NodeConfigSetReq(req_id=req_id, patch={"register_artifact_root": norm}),
+                req_id,
+            )
+            if not resp.get("ok", False):
+                raise HTTPException(
+                    400,
+                    resp.get("error")
+                    or f"compute node {node_id!r} rejected artifact root {norm!r}",
+                )
+            cfg = resp.get("config", {}) or {}
+            _update_session_from_config(session, cfg)
+            normalized_roots[node_id] = norm
+
+        try:
+            return await store_roots.patch(
+                workflow_id,
+                ArtifactRootPatch(base_revision=patch_model.base_revision, roots=normalized_roots),
+            )
+        except ArtifactRootConflict as exc:
+            raise HTTPException(
+                409, {"code": "artifact_root_conflict", "current": exc.current}
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(404, "workflow not found") from exc
+
+    @app.get("/api/workflows/{workflow_id}/content", tags=["workflows"])
+    async def export_workflow_content(workflow_id: str):
+        from fastapi.responses import Response
+
+        from hololab.gateway.cases import case_rows
+        from hololab.gateway.workflow_files import (
+            CASE_TRANSFER_VERSION,
+            WorkflowDocument,
+            serialize,
+        )
+
+        row = await app.state.workflows.get_draft(workflow_id)
+        if row is None:
+            raise HTTPException(404, "workflow not found")
+        async with app.state.db.read() as conn:
+            cases = await case_rows(conn, workflow_id)
+        current = await app.state.workflows.get_draft(workflow_id)
+        if current != row or not cases:
+            raise HTTPException(409, "Workflow changed during export. Retry with the latest draft.")
+        graph = row.graph.model_copy(update={"variable_values": {}})
+        document = WorkflowDocument.model_validate(
+            {
+                "formatVersion": CASE_TRANSFER_VERSION,
+                "id": workflow_id,
+                "name": row.name,
+                "graph": graph,
+                "cases": cases,
+            }
+        )
+        return Response(
+            serialize(document),
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="export.workflow"'},
+        )
+
     @app.put("/api/workflows/{workflow_id}/content", tags=["workflows"])
     async def put_workflow_content(workflow_id: str, body: dict[str, Any]):
         from hololab.gateway.workflow_files import WorkflowDocument, write_document
 
         files = app.state.workflow_files
-        async with files.lock:
+        async with files.lock, files.store.case_write_lock:
             entry = next((r for r in await files.entries() if r[0] == workflow_id), None)
             if entry is None or not Path(entry[1]).exists():
                 raise HTTPException(404, "workflow file missing")
@@ -2752,6 +3055,11 @@ def _mount_routes(app: FastAPI) -> None:
                 if workflow_id in files._save_tasks:
                     current = files.documents.get(workflow_id) or current
                 document = preserve_graph_extensions(current, incoming)
+                if "variable_values" in incoming.graph.model_fields_set:
+                    from hololab.gateway.legacy_case_input import plan_graph_values
+
+                    async with files.store._db.read() as conn:
+                        await plan_graph_values(conn, workflow_id, document.graph)
                 task = files._save_tasks.pop(workflow_id, None)
                 if task:
                     task.cancel()
@@ -2763,7 +3071,10 @@ def _mount_routes(app: FastAPI) -> None:
                 files.revisions[workflow_id] = files.revisions.get(workflow_id, 0) + 1
                 await files.register(document, path)
                 await files.store._save_cached(
-                    workflow_id=workflow_id, name=document.name, graph=document.graph
+                    workflow_id=workflow_id,
+                    name=document.name,
+                    graph=document.graph,
+                    legacy_values_write="variable_values" in incoming.graph.model_fields_set,
                 )
             except (KeyError, ValueError, OSError) as exc:
                 raise HTTPException(422, str(exc)) from exc
@@ -2788,10 +3099,10 @@ def _mount_routes(app: FastAPI) -> None:
             with phase("workflow_draft"):
                 if canvas:
                     async with files.lock:
-                        row = await app.state.workflows.get_draft(workflow_id)
+                        row = await app.state.workflows.get_legacy_draft(workflow_id)
                         metadata = await files.metadata(workflow_id) if row else {}
                 else:
-                    row = await app.state.workflows.get_draft(workflow_id)
+                    row = await app.state.workflows.get_legacy_draft(workflow_id)
         except (ValueError, OSError) as exc:
             raise HTTPException(422, f"配方文件无法打开: {exc}") from exc
         if row is None:
@@ -3079,7 +3390,7 @@ def _mount_routes(app: FastAPI) -> None:
         if node_id is not None:
             if not isinstance(node_id, str) or not node_id:
                 raise HTTPException(status_code=422, detail="`node_id` must be a non-empty string")
-            row = await app.state.workflows.get_draft(workflow_id)
+            row = await app.state.workflows.get_legacy_draft(workflow_id)
             if row is None:
                 raise HTTPException(status_code=404, detail="workflow not found")
             base = base_snapshot_id
@@ -3124,7 +3435,7 @@ def _mount_routes(app: FastAPI) -> None:
             return {"workflow_id": workflow_id, "mode": "from_node", **result}
 
         # -- Whole-graph run (original behaviour). ----------------------------
-        row = await app.state.workflows.get_draft(workflow_id)
+        row = await app.state.workflows.get_legacy_draft(workflow_id)
         if row is None:
             raise HTTPException(status_code=404, detail="workflow not found")
 
@@ -3201,10 +3512,12 @@ def _mount_routes(app: FastAPI) -> None:
         run_task.add_done_callback(_run_tasks.discard)
         app.state.workflow_run_tasks = _run_tasks
 
+        from hololab.gateway.conditional import active_task_node_ids
+
         return {
             "workflow_id": workflow_id,
             "snapshot_id": snapshot.snapshot_id,
-            "node_count": sum(1 for n in snapshot.graph.nodes if is_task_node(n)),
+            "node_count": len(active_task_node_ids(snapshot.graph)),
             "view_node_count": sum(1 for n in snapshot.graph.nodes if n.kind == "view"),
             "mode": "graph",
         }
@@ -3251,7 +3564,6 @@ def _mount_routes(app: FastAPI) -> None:
                     """
                 WITH run_snapshots AS (
                   SELECT snapshot_id, workflow_id, created_ts,
-                         COALESCE(json_array_length(graph_json, '$.nodes'), 0) AS node_count,
                          favorite, note, case_id, parent_snapshot_id
                   FROM snapshots WHERE workflow_id=?
                   AND (? OR case_id IS NULL) AND (? IS NULL OR case_id=?)
@@ -3268,13 +3580,18 @@ def _mount_routes(app: FastAPI) -> None:
                   SELECT snapshot_id, state, count(*) AS count
                   FROM members GROUP BY snapshot_id, state
                 )
-                SELECT s.snapshot_id, s.workflow_id, s.created_ts, s.node_count,
+                SELECT s.snapshot_id, s.workflow_id, s.created_ts,
                        s.favorite, s.note, e.message, c.state, c.count,
                        s.case_id,s.parent_snapshot_id,a.version_id,a.target_node_id,a.state
                 FROM run_snapshots s
                 LEFT JOIN snapshot_preparation_errors e ON e.snapshot_id=s.snapshot_id
                 LEFT JOIN counts c ON c.snapshot_id=s.snapshot_id
-                LEFT JOIN case_attempts a ON a.snapshot_id=s.snapshot_id
+                LEFT JOIN case_attempts a ON a.attempt_id = (
+                  SELECT a2.attempt_id FROM case_attempts a2
+                  WHERE a2.snapshot_id=s.snapshot_id
+                  ORDER BY a2.created_ts DESC, a2.rowid DESC
+                  LIMIT 1
+                )
                 ORDER BY s.created_ts DESC
                 """,
                     (workflow_id, include_cases or case_id is not None, case_id, case_id),
@@ -3287,6 +3604,22 @@ def _mount_routes(app: FastAPI) -> None:
         rows, artifact_counts = await asyncio.gather(
             load_summaries(), handles.count_by_workflow_snapshots(workflow_id)
         )
+        node_counts = workflows_store._snapshot_node_counts
+        missing_counts = list({row[0] for row in rows if row[0] not in node_counts})
+        if missing_counts:
+            placeholders = ",".join("?" for _ in missing_counts)
+            async with (
+                app.state.db.read() as conn,
+                conn.execute(
+                    f"SELECT snapshot_id, COALESCE(json_array_length(graph_json, '$.nodes'), 0) "
+                    f"FROM snapshots WHERE snapshot_id IN ({placeholders})",
+                    missing_counts,
+                ) as cur,
+            ):
+                if len(node_counts) + len(missing_counts) > 4096:
+                    node_counts.clear()
+                for sid, cnt in await cur.fetchall():
+                    node_counts[sid] = cnt
         query_s = time.monotonic() - query_started
 
         summaries: dict[str, dict[str, Any]] = {}
@@ -3295,7 +3628,6 @@ def _mount_routes(app: FastAPI) -> None:
                 snapshot_id,
                 row_workflow_id,
                 created_ts,
-                node_count,
                 favorite,
                 note,
                 error,
@@ -3313,7 +3645,7 @@ def _mount_routes(app: FastAPI) -> None:
                     "snapshot_id": snapshot_id,
                     "workflow_id": row_workflow_id,
                     "created_ts": created_ts,
-                    "node_count": node_count,
+                    "node_count": node_counts.get(snapshot_id, 0),
                     "favorite": bool(favorite),
                     "note": note,
                     "preparation_failure": error,
@@ -3498,9 +3830,9 @@ def _mount_routes(app: FastAPI) -> None:
         # the executor dispatches jobs one at a time in topological
         # order (see execution.run_snapshot). Without this the wait
         # would return prematurely after the first node.
-        from hololab.gateway.workflows import is_task_node
+        from hololab.gateway.conditional import active_task_node_ids
 
-        total_nodes = sum(1 for n in snap.graph.nodes if is_task_node(n))
+        total_nodes = len(active_task_node_ids(snap.graph))
 
         def _matches(jobs: list[dict[str, Any]], target: str) -> bool:
             terminal = {"done", "failed", "cancelled", "orphaned"}
@@ -3580,7 +3912,9 @@ def _mount_routes(app: FastAPI) -> None:
             async with (
                 app.state.db.read() as conn,
                 conn.execute(
-                    "SELECT attempt_id,version_id,batch_id,case_revision,mode,target_node_id FROM case_attempts WHERE snapshot_id=?",
+                    "SELECT attempt_id,version_id,batch_id,case_revision,mode,target_node_id "
+                    "FROM case_attempts WHERE snapshot_id=? "
+                    "ORDER BY created_ts DESC, rowid DESC LIMIT 1",
                     (snapshot_id,),
                 ) as cur,
             ):
@@ -3626,14 +3960,26 @@ def _mount_routes(app: FastAPI) -> None:
         from hololab.gateway.preparation import snapshot_code_evidence, snapshot_variable_evidence
         from hololab.publication_notes import notes_for
 
+        def _build_snapshot_payload():
+            return (
+                snapshot_code_evidence(snap.graph),
+                snapshot_variable_evidence(snap.graph),
+                agent_graph_dict(snap.graph, packs_by_key, latest_runs=latest_runs),
+            )
+
+        published_as, (code_evidence, variable_evidence, graph_dict) = await asyncio.gather(
+            notes_for(app.state.db, snapshot_id),
+            asyncio.to_thread(_build_snapshot_payload),
+        )
         return {
-            "published_as": await notes_for(app.state.db, snapshot_id),
+            "published_as": published_as,
             "result_adoption": (snap.graph.execution or {}).get("result_adoption"),
             "historical_input_reference": (snap.graph.execution or {}).get(
                 "historical_input_reference"
             ),
-            "code_evidence": snapshot_code_evidence(snap.graph),
-            "variable_evidence": snapshot_variable_evidence(snap.graph),
+            "code_evidence": code_evidence,
+            "variable_evidence": variable_evidence,
+            "conditional_routing": (snap.graph.execution or {}).get("conditional_routing"),
             "preparation_error": error_row[0] if error_row else None,
             "snapshot_id": snap.snapshot_id,
             "case_id": snap.case_id,
@@ -3642,7 +3988,7 @@ def _mount_routes(app: FastAPI) -> None:
             "workflow_id": snap.workflow_id,
             "created_ts": snap.created_ts,
             "snapshot_cosmetics_atomic": True,
-            "graph": agent_graph_dict(snap.graph, packs_by_key, latest_runs=latest_runs),
+            "graph": graph_dict,
             "jobs": jobs,
             "waited": waited,
             "wait_timed_out": wait_timed_out,
@@ -3769,8 +4115,6 @@ def _mount_routes(app: FastAPI) -> None:
           * 400 — the producer compute node for a reused output is offline.
         """
 
-        from hololab.gateway.workflows import downstream_closure
-
         registry: NodeRegistry = app.state.registry
         workflows_store: WorkflowStore = app.state.workflows
 
@@ -3788,7 +4132,25 @@ def _mount_routes(app: FastAPI) -> None:
                 detail=f"graph node {graph_node_id!r} not in this snapshot's graph",
             )
 
-        to_rerun = downstream_closure(old_snap.graph, graph_node_id)
+        from hololab.constants import is_conditional, is_portal
+        from hololab.gateway.conditional import (
+            downstream_closures_within_branches,
+            resolve_graph_routing,
+        )
+
+        old_routing = resolve_graph_routing(old_snap.graph, use_frozen=True)
+        target_gnode = next(n for n in old_snap.graph.nodes if n.id == graph_node_id)
+        if is_conditional(target_gnode):
+            raise HTTPException(
+                status_code=422,
+                detail="IF 节点在调度前自动选路，无需单独运行",  # noqa: RUF001
+            )
+        if is_portal(target_gnode):
+            raise HTTPException(
+                status_code=422,
+                detail="传送门节点仅负责透传连线，无需单独运行",  # noqa: RUF001
+            )
+        to_rerun = downstream_closures_within_branches(old_snap.graph, {graph_node_id}, old_routing)
         from hololab.gateway.workflows import is_task_node
 
         task_ids = {n.id for n in old_snap.graph.nodes if is_task_node(n)}
@@ -3865,6 +4227,7 @@ def _mount_routes(app: FastAPI) -> None:
                     workflow_id=old_snap.workflow_id,
                     skip_graph_nodes=set(inherited_outputs),
                     seed_outputs=inherited_outputs,
+                    include_inactive_nodes=to_rerun & old_routing.inactive_nodes,
                 )
             except WorkflowRunError as exc:
                 log.warning(
@@ -3944,7 +4307,7 @@ def _mount_routes(app: FastAPI) -> None:
 
         received_at = time.monotonic()
         workflows_store: WorkflowStore = app.state.workflows
-        row = await workflows_store.get_draft(workflow_id)
+        row = await workflows_store.get_legacy_draft(workflow_id)
         if row is None:
             raise HTTPException(status_code=404, detail="workflow not found")
 
@@ -4233,10 +4596,11 @@ def _mount_routes(app: FastAPI) -> None:
         "/api/jobs",
         response_model=list[JobRow],
         tags=["jobs"],
-        summary="Recent jobs; filter by workflow / state / algorithm.",
+        summary="Recent jobs; filter by workflow / case / state / algorithm.",
     )
     async def list_jobs(
         workflow_id: str | None = None,
+        case_id: str | None = None,
         state: str | None = None,
         algorithm_name: str | None = None,
         limit: int = 200,
@@ -4245,6 +4609,10 @@ def _mount_routes(app: FastAPI) -> None:
     ) -> list[dict[str, Any]]:
         """Filters (all optional) AND-compose. ``order=asc|desc`` (default
         desc = newest first, matching the panel + Gallery).
+
+        ``case_id`` scopes to jobs attributed to that Case (via originating
+        snapshot, fan-out parent, or ``snapshot_jobs`` lineage) and implicitly
+        includes Case jobs. Legacy unscoped jobs have ``case_id: null``.
 
         ``state`` accepts a single state value (``pending``, ``running``,
         ``done``, ``failed``, ``cancelled``, ``orphaned``, ``interrupted``,
@@ -4261,6 +4629,7 @@ def _mount_routes(app: FastAPI) -> None:
         return await store.list_recent(
             limit=limit,
             workflow_id=workflow_id,
+            case_id=case_id,
             state=state,
             algorithm_name=algorithm_name,
             order=order,
@@ -4309,6 +4678,7 @@ def _mount_routes(app: FastAPI) -> None:
         result = _job_to_json(
             job, output_handles=await _output_handles_by_port(app.state.handles, job.job_id)
         )
+        result["case_id"] = await store.resolve_case_id(job_id)
         result["code_identity"] = await store.get_code_identity(job_id)
         from hololab.publication_notes import notes_for
 
@@ -4414,6 +4784,13 @@ def _mount_routes(app: FastAPI) -> None:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+        from hololab.gateway.artifact_roots import resolve_job_workspace_root
+
+        try:
+            _, ws_override = await resolve_job_workspace_root(app.state.db, workflow_id, session)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
         job = Job(
             job_id=str(uuid.uuid4()),
             workflow_id=workflow_id,
@@ -4445,6 +4822,7 @@ def _mount_routes(app: FastAPI) -> None:
             algorithm_version=wire_version,
             params=assigned.params,
             input_handles=assigned.input_handles,
+            workspace_root=ws_override,
         )
         frame = encode("job_assign", assign_msg, v=session.protocol_v)
         async with session.send_lock:
@@ -4680,6 +5058,7 @@ async def _handle_node_socket(app: FastAPI, ws: WebSocket) -> None:
         session.environment_checks = payload.environment_checks
         session.registry_v1 = payload.registry_v1
         session.pack_install_v1 = payload.pack_install_v1
+        session.job_workspace_root = payload.job_workspace_root
         signal_work(app)
 
         log.info(
@@ -4689,17 +5068,7 @@ async def _handle_node_socket(app: FastAPI, ws: WebSocket) -> None:
             packs=len(session.packs),
         )
 
-        hub.broadcast(
-            encode(
-                "node_online",
-                NodeOnline(
-                    node_id=session.node_id,
-                    node_name=session.node_name,
-                    packs=session.packs,
-                ),
-                v=chosen_v,
-            )
-        )
+        hub.broadcast(_compact_node_online_frame(session, v=chosen_v))
 
         # Reconcile any DB rows this node still owns that we flipped to
         # ``orphaned`` on gateway startup. We do this AFTER emitting
@@ -4708,6 +5077,19 @@ async def _handle_node_socket(app: FastAPI, ws: WebSocket) -> None:
         # shard dots start refilling with real state.
         await asyncio.to_thread(_reload_gateway_types)
         await _reconcile_orphaned_on_register(store, hub, session, payload.running_jobs)
+
+        async def _warm_catalog_cache() -> None:
+            with contextlib.suppress(Exception):
+                await registry.catalog_projection()
+                if os.environ.get("PYTEST_CURRENT_TEST") is None and not getattr(
+                    app.state, "_gc_frozen_after_warmup", False
+                ):
+                    app.state._gc_frozen_after_warmup = True
+                    gc.collect()
+                    gc.freeze()
+
+        warmup_task = asyncio.create_task(_warm_catalog_cache(), name="hololab-catalog-warmup")
+        app.state._catalog_warmup_task = warmup_task
 
         # A concurrent sender can observe the close before the receive
         # loop. In that case Starlette rejects another receive_text call.
@@ -4737,6 +5119,7 @@ async def _handle_node_socket(app: FastAPI, ws: WebSocket) -> None:
         log.warning("node socket error", error=str(exc), exc_info=True)
     finally:
         if session is not None and registry.get_session(session.node_id) is session:
+            _cancel_env_broadcast(app, session.node_id)
             # Flip this node's ``assigned`` / ``running`` rows to
             # ``orphaned`` before marking the session offline. Without
             # this, a mid-flight WS drop (keepalive ping timeout,
@@ -5293,17 +5676,8 @@ async def _dispatch_node_frame(
         if registry.get_session(session.node_id) is not session:
             return
         # Notify frontend subscribers by re-emitting node_online with new packs.
-        hub.broadcast(
-            encode(
-                "node_online",
-                NodeOnline(
-                    node_id=session.node_id,
-                    node_name=session.node_name,
-                    packs=session.packs,
-                ),
-                v=session.protocol_v,
-            )
-        )
+        _cancel_env_broadcast(app, session.node_id)
+        hub.broadcast(_compact_node_online_frame(session))
         log.info("packs updated", node_id=session.node_id, count=len(payload.packs))
         return
 
@@ -5314,17 +5688,10 @@ async def _dispatch_node_frame(
         )
         if not changed:
             return
-        # Catalog readers poll this state; the existing node_online event is
-        # also enough to make live frontends refresh their node inventory.
-        hub.broadcast(
-            encode(
-                "node_online",
-                NodeOnline(
-                    node_id=session.node_id, node_name=session.node_name, packs=session.packs
-                ),
-                v=session.protocol_v,
-            )
-        )
+        # Catalog readers poll this state; coalesce per-pack evidence bursts
+        # into one compact node_online broadcast so capability sweeps do not
+        # flood the gateway event loop or browser HTTP/1.1 connection pool.
+        _schedule_env_broadcast(app, hub, registry, session)
         log.info(
             "environment evidence updated", node_id=session.node_id, count=len(payload.evidence)
         )
@@ -5366,28 +5733,15 @@ async def _dispatch_node_frame(
             else:
                 # Same state; overwrite progress in place via a no-op transition.
                 # We can't call transition() to stay in the same state (self-edges
-                # are not modeled); write directly. Every field of ``job`` must
-                # be preserved — graph_node_id in particular so downstream
-                # ``job_update`` broadcasts still map onto the canvas node.
-                new = Job(
-                    job_id=job.job_id,
-                    workflow_id=job.workflow_id,
-                    snapshot_id=job.snapshot_id,
-                    algorithm_name=job.algorithm_name,
-                    algorithm_version=job.algorithm_version,
-                    params=job.params,
-                    input_handles=job.input_handles,
-                    state=job.state,
-                    node_id=job.node_id,
-                    graph_node_id=job.graph_node_id,
+                # are not modeled); use dataclass replace so every identity field
+                # (graph_node_id, parent_job_id, shard_element_id(s),
+                # expected_shards, reused_from_job_id, ...) is preserved on the
+                # downstream ``job_update`` broadcast.
+                new = replace(
+                    job,
                     progress_current=payload.current,
                     progress_total=payload.total,
-                    fail_reason=job.fail_reason,
-                    fail_exit_code=job.fail_exit_code,
-                    fail_message=job.fail_message,
-                    created_ts=job.created_ts,
                     updated_ts=time.time(),
-                    started_ts=job.started_ts,
                 )
         except Exception:
             return
@@ -5608,22 +5962,7 @@ async def _handle_frontend_socket(app: FastAPI, ws: WebSocket) -> None:
     # Send an initial snapshot so a fresh browser sees current nodes.
     for session in registry.all_sessions():
         try:
-            sub.queue.put_nowait(
-                encode(
-                    "node_online",
-                    NodeOnline(
-                        node_id=session.node_id,
-                        node_name=session.node_name,
-                        packs=[
-                            PackInventoryEntry(
-                                name=p.name, version=p.version, manifest_hash=p.manifest_hash
-                            )
-                            for p in session.packs
-                        ],
-                    ),
-                    v=session.protocol_v,
-                )
-            )
+            sub.queue.put_nowait(_compact_node_online_frame(session))
         except asyncio.QueueFull:  # pragma: no cover
             break
 

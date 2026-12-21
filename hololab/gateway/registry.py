@@ -136,6 +136,7 @@ class NodeSession:
     pending_environment: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
     registry_v1: bool = False
     pack_install_v1: bool = False
+    job_workspace_root: bool = False
     # ``token_issued`` is set when this session's register frame either
     # minted a fresh node_token or the gateway is (re-)issuing one. The
     # socket handler forwards it in RegisterOk so the node can persist it
@@ -555,17 +556,30 @@ class NodeRegistry:
 
         out: list[dict[str, Any]] = []
         for s in self._sessions.values():
+            cache_key = (id(s.gpu), tuple(id(p) for p in s.packs))
+            cached = getattr(s, "_summary_dump_cache", None)
+            if cached is not None and cached[0] == cache_key:
+                gpu_json, packs_json = cached[1], cached[2]
+            else:
+                gpu_json, packs_json = await asyncio.to_thread(
+                    lambda s=s: (
+                        s.gpu.model_dump(mode="json"),
+                        [p.model_dump(mode="json") for p in s.packs],
+                    )
+                )
+                s._summary_dump_cache = (cache_key, gpu_json, packs_json)
             out.append(
                 {
                     "node_id": s.node_id,
                     "node_name": s.node_name,
-                    "gpu": s.gpu.model_dump(mode="json"),
-                    "packs": [p.model_dump(mode="json") for p in s.packs],
+                    "gpu": gpu_json,
+                    "packs": packs_json,
                     "intrinsics": list(s.intrinsics),
                     "connected_ts": s.connected_ts,
                     "advertised_url": s.advertised_url,
                     "workspace_root": s.workspace_root,
                     "legacy_workspace_roots": list(s.legacy_workspace_roots),
+                    "job_workspace_root": s.job_workspace_root,
                     "flops_executor_id": s.flops_executor_id,
                     "packs_dir": s.packs_dir,
                     "pack_dirs": list(s.pack_dirs),
@@ -1776,6 +1790,7 @@ class JobsStore:
         algorithm_name: str | None = None,
         order: str = "desc",
         include_cases: bool = True,
+        case_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return recent jobs as JSON-friendly dicts.
 
@@ -1783,32 +1798,70 @@ class JobsStore:
         (newest first, default — matches the panel + Gallery) or "asc"
         (oldest first, useful for agents walking a workflow's history).
 
+        ``case_id`` scopes to jobs credibly attributed to that Case within
+        their workflow: originating snapshot ``snapshots.case_id``, fan-out
+        parent's originating snapshot, or surviving ``snapshot_jobs``
+        membership on the job or its fan-out parent (covering shared/inherited
+        jobs and fan-out shards even if an earlier origin snapshot was deleted).
+        Never matches legacy runs (``case_id IS NULL``) or unmaterialized
+        attempts without a snapshot.
+
         ``state`` accepts an exact state string (``pending`` / ``running``
         / ``done`` / etc.) OR the alias ``"live"``, which expands to the
         union ``(pending, assigned, running, orphaned)`` — the same set
-        the cancel-all endpoint targets. The alias exists because
-        ``?state=running`` on its own misses ``assigned`` and
-        ``orphaned`` rows, producing the "UI shows a running shard but
-        ``?state=running`` returns 0" query-inconsistency operators
-        hit during cancel storms.
+        the cancel-all endpoint targets.
+        """
+
+        resolved_case_expr = """
+            CASE
+                WHEN os.snapshot_id IS NOT NULL THEN os.case_id
+                WHEN ps.snapshot_id IS NOT NULL THEN ps.case_id
+                ELSE (
+                    SELECT CASE
+                        WHEN COUNT(DISTINCT s2.case_id) = 1 THEN MIN(s2.case_id)
+                        ELSE NULL
+                    END
+                    FROM snapshot_jobs sj2
+                    JOIN snapshots s2 ON s2.snapshot_id = sj2.snapshot_id
+                    WHERE sj2.job_id IN (j.job_id, COALESCE(j.parent_job_id, j.job_id))
+                      AND s2.workflow_id = j.workflow_id
+                      AND s2.case_id IS NOT NULL
+                )
+            END
         """
 
         clauses: list[str] = []
         params: list[Any] = []
-        if not include_cases:
+        if case_id is not None:
             clauses.append(
-                "NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.snapshot_id=jobs.snapshot_id AND s.case_id IS NOT NULL)"
+                """
+                (
+                    (os.snapshot_id IS NOT NULL AND os.case_id = ?)
+                    OR (j.parent_job_id IS NOT NULL AND ps.snapshot_id IS NOT NULL AND ps.case_id = ?)
+                    OR EXISTS (
+                        SELECT 1
+                        FROM snapshot_jobs sj
+                        JOIN snapshots s ON s.snapshot_id = sj.snapshot_id
+                        WHERE sj.job_id IN (j.job_id, COALESCE(j.parent_job_id, j.job_id))
+                          AND s.workflow_id = j.workflow_id
+                          AND s.case_id = ?
+                    )
+                )
+                """
             )
+            params.extend((case_id, case_id, case_id))
+        elif not include_cases:
+            clauses.append(f"({resolved_case_expr}) IS NULL")
         if workflow_id:
-            clauses.append("workflow_id=?")
+            clauses.append("j.workflow_id=?")
             params.append(workflow_id)
         if state == "live":
-            clauses.append("state IN ('pending', 'assigned', 'running', 'orphaned')")
+            clauses.append("j.state IN ('pending', 'assigned', 'running', 'orphaned')")
         elif state:
-            clauses.append("state=?")
+            clauses.append("j.state=?")
             params.append(state)
         if algorithm_name:
-            clauses.append("algorithm_name=?")
+            clauses.append("j.algorithm_name=?")
             params.append(algorithm_name)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         direction = "ASC" if order.lower() == "asc" else "DESC"
@@ -1817,14 +1870,21 @@ class JobsStore:
             self._db.read() as conn,
             conn.execute(
                 f"""
-                SELECT job_id, workflow_id, node_id, graph_node_id, algorithm_name,
-                       algorithm_version, state, progress_current, progress_total,
-                       fail_reason, created_ts, updated_ts, started_ts,
-                       parent_job_id, shard_element_id, expected_shards,
-                       shard_element_ids_json
-                FROM jobs
+                SELECT j.job_id, j.workflow_id, j.node_id, j.graph_node_id, j.algorithm_name,
+                       j.algorithm_version, j.state, j.progress_current, j.progress_total,
+                       j.fail_reason, j.created_ts, j.updated_ts, j.started_ts,
+                       j.parent_job_id, j.shard_element_id, j.expected_shards,
+                       j.shard_element_ids_json, j.snapshot_id,
+                       {resolved_case_expr} AS case_id
+                FROM jobs j
+                LEFT JOIN snapshots os
+                  ON os.snapshot_id = j.snapshot_id AND os.workflow_id = j.workflow_id
+                LEFT JOIN jobs p
+                  ON p.job_id = j.parent_job_id AND p.workflow_id = j.workflow_id
+                LEFT JOIN snapshots ps
+                  ON ps.snapshot_id = p.snapshot_id AND ps.workflow_id = j.workflow_id
                 {where}
-                ORDER BY created_ts {direction}
+                ORDER BY j.created_ts {direction}, j.job_id {direction}
                 LIMIT ?
                 """,
                 (*params, limit),
@@ -1850,9 +1910,48 @@ class JobsStore:
                 "shard_element_id": r[14],
                 "expected_shards": r[15],
                 "shard_element_ids": json.loads(r[16]) if r[16] else None,
+                "snapshot_id": r[17],
+                "case_id": r[18],
             }
             for r in rows
         ]
+
+    async def resolve_case_id(self, job_id: str) -> str | None:
+        """Resolve authoritative Case attribution for one job (None for legacy/unscoped)."""
+
+        async with (
+            self._db.read() as conn,
+            conn.execute(
+                """
+                SELECT CASE
+                    WHEN os.snapshot_id IS NOT NULL THEN os.case_id
+                    WHEN ps.snapshot_id IS NOT NULL THEN ps.case_id
+                    ELSE (
+                        SELECT CASE
+                            WHEN COUNT(DISTINCT s2.case_id) = 1 THEN MIN(s2.case_id)
+                            ELSE NULL
+                        END
+                        FROM snapshot_jobs sj2
+                        JOIN snapshots s2 ON s2.snapshot_id = sj2.snapshot_id
+                        WHERE sj2.job_id IN (j.job_id, COALESCE(j.parent_job_id, j.job_id))
+                          AND s2.workflow_id = j.workflow_id
+                          AND s2.case_id IS NOT NULL
+                    )
+                END
+                FROM jobs j
+                LEFT JOIN snapshots os
+                  ON os.snapshot_id = j.snapshot_id AND os.workflow_id = j.workflow_id
+                LEFT JOIN jobs p
+                  ON p.job_id = j.parent_job_id AND p.workflow_id = j.workflow_id
+                LEFT JOIN snapshots ps
+                  ON ps.snapshot_id = p.snapshot_id AND ps.workflow_id = j.workflow_id
+                WHERE j.job_id = ?
+                """,
+                (job_id,),
+            ) as cur,
+        ):
+            row = await cur.fetchone()
+        return row[0] if row else None
 
     async def list_by_snapshot(self, snapshot_id: str) -> list[dict[str, Any]]:
         """Every job belonging to one snapshot (i.e. one "run").

@@ -85,12 +85,12 @@ class FileAuthority:
             if (
                 key in graph.variables
                 and declaration.default != graph.variables[key].default
-                and key not in graph.variable_values
+                and graph.variables[key].default in (None, "")
             ):
                 from hololab.gateway.recipe_files import contains_local
 
                 if contains_local(declaration.default):
-                    graph.variable_values[key] = declaration.default
+                    graph.variables[key].default = declaration.default
         ids = {n.id for n in graph.nodes}
         for node in graph.nodes:
             old = previous.get(node.id)
@@ -183,7 +183,10 @@ class FileAuthority:
             document = export_recipe(cached.graph, cached.name, self.catalog())
             atomic_write(path, canonical(document).encode())
             row = await self.store._save_cached(
-                workflow_id=wid, name=document.name, graph=self.compose(document, cached.graph)
+                workflow_id=wid,
+                name=document.name,
+                graph=self.compose(document, cached.graph),
+                legacy_values_write=False,
             )
             await self.remember(wid, sha(path.read_bytes()))
             return row
@@ -193,7 +196,9 @@ class FileAuthority:
             return cached
         document = RecipeDocument.model_validate_json(raw)
         graph = self.compose(document, cached.graph if cached else None)
-        row = await self.store._save_cached(workflow_id=wid, name=document.name, graph=graph)
+        row = await self.store._save_cached(
+            workflow_id=wid, name=document.name, graph=graph, legacy_values_write=False
+        )
         await self.remember(wid, digest)
         return row
 
@@ -204,7 +209,10 @@ class FileAuthority:
     async def save(
         self, *, workflow_id, name, graph, base_updated_ts=None, require_base_updated_ts=False
     ):
-        async with self.lock:
+        async with self.lock, self.store.case_write_lock:
+            legacy_values_write = (
+                bool(graph.variable_values) or "variable_values" in graph.model_fields_set
+            )
             graph = draft_graph(graph)
             wid = workflow_id or str(uuid.uuid4())
             await self.recover(wid)
@@ -242,13 +250,25 @@ class FileAuthority:
                     if previous and not graph.recipe_dependencies:
                         dep.update(previous)
             composed = self.compose(document, graph)
+            if cached and legacy_values_write:
+                from hololab.gateway.legacy_case_input import plan_graph_values
+
+                async with self.store._db.read() as conn:
+                    await plan_graph_values(conn, wid, composed)
             raw = canonical(document).encode()
             digest = sha(raw)
 
             async def intent(conn):
                 await conn.execute(
                     "INSERT OR REPLACE INTO workflow_recipe_intents VALUES (?, ?, ?, ?)",
-                    (wid, digest, name, composed.model_dump_json()),
+                    (
+                        wid,
+                        digest,
+                        name,
+                        composed.model_dump_json(
+                            exclude=None if legacy_values_write else {"variable_values"}
+                        ),
+                    ),
                 )
 
             await self.store._db.write(intent)
@@ -263,6 +283,7 @@ class FileAuthority:
                 graph=composed,
                 base_updated_ts=base_updated_ts,
                 require_base_updated_ts=require_base_updated_ts,
+                legacy_values_write=legacy_values_write,
             )
             await self.remember(wid, digest)
             return row

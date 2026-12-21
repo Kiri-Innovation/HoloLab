@@ -23,6 +23,13 @@ from pathspec import GitIgnoreSpec
 
 from hololab.file_lock import lock_exclusive
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def _yaml_load(raw: bytes | str) -> Any:
+    return yaml.load(raw, Loader=_YAML_LOADER)
+
+
 FORMAT = 2
 # Only these TOP-LEVEL publishing fields are excluded. Unknown fields stay hashed.
 RELEASE_METADATA_FIELDS = frozenset(
@@ -39,7 +46,7 @@ RELEASE_METADATA_FIELDS = frozenset(
 
 
 def normalized_manifest(raw: bytes) -> dict:
-    value = yaml.safe_load(raw)
+    value = _yaml_load(raw)
     if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
         raise ValueError("manifest identity requires a mapping with string keys")
     result = {key: item for key, item in value.items() if key not in RELEASE_METADATA_FIELDS}
@@ -67,7 +74,17 @@ def canonical(value: Any) -> str:
     return sha(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode())
 
 
+def _has_git_marker(root: Path) -> bool:
+    try:
+        current = root.resolve()
+    except OSError:
+        current = root
+    return any((candidate / ".git").exists() for candidate in (current, *current.parents))
+
+
 def git(root: Path, *args: str) -> str | None:
+    if "GIT_DIR" not in os.environ and not _has_git_marker(root):
+        return None
     result = subprocess.run(
         ["git", "--no-optional-locks", "-C", str(root), *args], capture_output=True, text=True
     )
@@ -168,7 +185,14 @@ class Scope:
     package_ignore_bytes: bytes | None = None
 
     @classmethod
-    def load(cls, path: Path, *, type_pack: bool = False) -> Scope:
+    def load(
+        cls,
+        path: Path,
+        *,
+        type_pack: bool = False,
+        verified_root: Path | None = None,
+        expected_root_expr: str | None = None,
+    ) -> Scope:
         from hololab.manifest.schema import load_manifest
 
         # Entries are enumerated below the resolved root.  Canonicalise the
@@ -178,14 +202,15 @@ class Scope:
         path = path.absolute()
         path = path.parent.resolve() / path.name
         if type_pack:
-            import yaml
-
             from hololab.type_pack import TypeManifest
 
-            manifest = TypeManifest.model_validate(yaml.safe_load(path.read_bytes()))
+            manifest = TypeManifest.model_validate(_yaml_load(path.read_bytes()))
         else:
             manifest, _ = load_manifest(path)
-        root = resolve_root(path, manifest.root)
+        if verified_root is not None and expected_root_expr == manifest.root:
+            root = verified_root
+        else:
+            root = resolve_root(path, manifest.root)
         ignore = root / ".packignore"
         gitignore = root / ".gitignore"
         # A control file cannot point outside the scope through a symlink.
@@ -565,6 +590,8 @@ class DigestCache:
                     digest = entry.digest()
                 result[entry.relative] = digest
                 saved[entry.relative] = {"signature": signature, "sha256": digest}
+            if cached.get("controls") == controls and saved == previous:
+                return result
             value = {"format": 1, "controls": controls, "entries": saved}
             fd, tmp = tempfile.mkstemp(dir=self.directory, prefix=".digest-")
             try:
@@ -663,7 +690,7 @@ def mismatch(record: dict, field: str, expected: Any, actual: Any) -> None:
     )
 
 
-def check_controls(path: Path, record: dict) -> None:
+def _check_controls(path: Path, record: dict) -> Path:
     if record.get("format") not in (1, FORMAT):
         mismatch(record, "format", record.get("format"), FORMAT)
     # Compare controls BEFORE parsing current manifest or applying current ignore.
@@ -697,11 +724,18 @@ def check_controls(path: Path, record: dict) -> None:
     actual_gitignore = sha(gitignore.read_bytes()) if gitignore.is_file() else None
     if actual_gitignore != expected.get("gitignore_sha256"):
         mismatch(record, ".gitignore", expected.get("gitignore_sha256"), actual_gitignore)
+    return root
+
+
+def check_controls(path: Path, record: dict) -> None:
+    _check_controls(path, record)
 
 
 def verify(path: Path, record: dict, *, type_pack: bool = False) -> None:
-    check_controls(path, record)
-    scope = Scope.load(path, type_pack=type_pack)
+    root = _check_controls(path, record)
+    scope = Scope.load(
+        path, type_pack=type_pack, verified_root=root, expected_root_expr=record["root"]
+    )
     entries = list(scope.entries(hot_only=True))
     actual = tree_digest(entries if record["format"] == 1 else hot_entries(scope, entries))
     if actual != record["hot"]["sha256"]:
@@ -720,8 +754,8 @@ def verification_fingerprint(path: Path, record: dict) -> str:
     mtime cannot borrow a previous verification.
     """
 
-    check_controls(path, record)
-    scope = Scope.load(path)
+    root = _check_controls(path, record)
+    scope = Scope.load(path, verified_root=root, expected_root_expr=record["root"])
     entries = list(scope.entries(hot_only=True))
     selected = entries if record["format"] == 1 else hot_entries(scope, entries)
     h = hashlib.sha256()

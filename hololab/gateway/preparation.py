@@ -22,8 +22,7 @@ from hololab.gateway.parameter_comparison import (
     parameter_comparison_batch,
     parameters_equal,
 )
-from hololab.gateway.recipe import split_graph
-from hololab.gateway.workflows import WorkflowGraph, freeze_parameter_pins
+from hololab.gateway.workflows import GraphPosition, WorkflowGraph, frozen_parameter_pins
 from hololab.inline_values import effective_inline
 from hololab.logging import get_logger
 from hololab.manifest.array_migration import migrate_array_params
@@ -68,12 +67,52 @@ def digest(value: Any) -> str:
     JSON-mode dump converts those values recursively and makes the revision
     stable across the API, persistence, and wire boundaries.
     """
-    json_value = _JSON_VALUE.dump_python(value, mode="json")
-    return hashlib.sha256(
-        json.dumps(
+    try:
+        encoded = json.dumps(
+            value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        )
+    except (TypeError, ValueError):
+        json_value = _JSON_VALUE.dump_python(value, mode="json")
+        encoded = json.dumps(
             json_value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-        ).encode()
-    ).hexdigest()
+        )
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def graph_catalog_keys(graph: WorkflowGraph) -> set[tuple[str, str]]:
+    """Collect distinct package keys referenced by nodes in ``graph``."""
+    return {
+        package_key(node.algorithm_name, node.algorithm_version)
+        for node in graph.nodes
+        if node.algorithm_name and node.algorithm_version
+    }
+
+
+def catalog_for_graph(registry, graph: WorkflowGraph) -> list[dict]:
+    """Fetch only the catalog entries referenced by ``graph`` when supported."""
+    try:
+        return registry.catalog_json(keys=graph_catalog_keys(graph))
+    except TypeError:
+        return registry.catalog_json()
+
+
+async def async_catalog_for_keys(registry, keys: set[tuple[str, str]]) -> list[dict]:
+    """Load only ``keys`` from ``registry`` off the asyncio event loop."""
+    projection = getattr(registry, "catalog_projection", None)
+    if callable(projection):
+        try:
+            return await projection(keys=keys)
+        except TypeError:
+            pass
+    try:
+        return await to_thread.run_sync(partial(registry.catalog_json, keys=keys))
+    except TypeError:
+        return await to_thread.run_sync(registry.catalog_json)
+
+
+async def async_catalog_for_graph(registry, graph: WorkflowGraph) -> list[dict]:
+    """Load only the catalog entries referenced by ``graph`` off the event loop."""
+    return await async_catalog_for_keys(registry, graph_catalog_keys(graph))
 
 
 @type_read_batch
@@ -86,17 +125,40 @@ def context_revision(
     from hololab.gateway.logical_arrays import compile_logical_arrays
 
     if not compiled:
-        graph = compile_logical_arrays(graph, catalog)
-    recipe, bindings, _ = split_graph(graph)
-    data = recipe.graph.model_dump(exclude={"execution", "case_preview_nodes"})
-    for node in data["nodes"]:
-        node["algorithm_name"] = canonical_name(node.get("algorithm_name"))
-        node.pop("code_identity", None)
+        stripped = graph.model_copy(
+            update={
+                "nodes": [node.model_copy(update={"code_identity": None}) for node in graph.nodes]
+            }
+        )
+        graph = compile_logical_arrays(stripped, catalog)
+    view_ids = {n.id for n in graph.nodes if n.kind in ("view", "comment")}
+    recipe_nodes = [n for n in graph.nodes if n.id not in view_ids]
+    devices = {n.id: n.assigned_node_id for n in recipe_nodes}
+    default_position = GraphPosition().model_dump()
+    data = graph.model_dump(exclude={"execution", "case_preview_nodes", "nodes", "edges"})
+    data["variable_values"] = {}
+    dumped_nodes = []
+    for node in recipe_nodes:
+        item = node.model_dump(exclude={"code_identity"})
+        item["assigned_node_id"] = None
+        item["position"] = default_position
+        item["preview_open"] = None
+        item["comment"] = None
+        item["title"] = None
+        item["algorithm_name"] = canonical_name(item.get("algorithm_name"))
+        dumped_nodes.append(item)
     # File serialization and API reads can order graph residents differently.
     # Only topology/configuration changes invalidate a prepared execution.
-    data["nodes"].sort(key=lambda node: node["id"])
-    data["edges"].sort(key=lambda edge: edge["id"])
-    keys = {package_key(n.algorithm_name, n.algorithm_version) for n in recipe.graph.nodes}
+    dumped_nodes.sort(key=lambda node: node["id"])
+    dumped_edges = [
+        edge.model_dump()
+        for edge in graph.edges
+        if edge.source not in view_ids and edge.target not in view_ids
+    ]
+    dumped_edges.sort(key=lambda edge: edge["id"])
+    data["nodes"] = dumped_nodes
+    data["edges"] = dumped_edges
+    keys = {package_key(n.algorithm_name, n.algorithm_version) for n in recipe_nodes}
     packs = sorted(
         (p for p in catalog if package_key(p["name"], p["version"]) in keys),
         key=lambda p: package_key(p["name"], p["version"]),
@@ -116,17 +178,29 @@ def context_revision(
                 for node_id, report in entry["environment_by_node"].items()
             }
         revision_packs.append(entry)
-    return digest([data, bindings.devices, revision_packs, bindings.variable_values])
+    return digest([data, devices, revision_packs, graph.variable_values])
+
+
+def _copy_json_value(value: Any) -> Any:
+    if value is None or type(value) in (str, int, float, bool):
+        return value
+    if type(value) is list:
+        return [_copy_json_value(item) for item in value]
+    if type(value) is dict:
+        return {k: _copy_json_value(v) for k, v in value.items()}
+    return copy.deepcopy(value)
 
 
 def effective_parameters(explicit: dict | None, pack: dict | None) -> dict:
     """Fill defaults; retain explicit values except unset optional paths."""
     defaults = {
-        name: copy.deepcopy(spec["default"])
+        name: _copy_json_value(spec["default"])
         for name, spec in ((pack or {}).get("params") or {}).items()
         if isinstance(spec, dict) and "default" in spec
     }
-    defaults.update(copy.deepcopy(explicit or {}))
+    if explicit:
+        for name, value in explicit.items():
+            defaults[name] = _copy_json_value(value)
     # Missing optional paths stay absent; explicit nonempty paths still validate.
     for name, spec in ((pack or {}).get("params") or {}).items():
         if (
@@ -145,8 +219,27 @@ def effective_parameters(explicit: dict | None, pack: dict | None) -> dict:
 def decode_execution_integers(specs: dict, params: dict, *, display: bool) -> dict:
     decoded = dict(params)
     for key in params.keys() & specs.keys():
+        raw_spec = specs[key]
+        if isinstance(raw_spec, dict):
+            spec_type = raw_spec.get("type")
+            if spec_type != "int" and not (spec_type == "array" and raw_spec.get("items") == "int"):
+                continue
+            value = params[key]
+            if value is None:
+                continue
+            try:
+                if spec_type == "int":
+                    decoded[key] = parse_int64(key, value)
+                elif isinstance(value, list):
+                    decoded[key] = [
+                        parse_int64(f"{key}[{index}]", item) for index, item in enumerate(value)
+                    ]
+            except ValueError:
+                if not display:
+                    raise
+            continue
         try:
-            spec = ParamSpec.model_validate(specs[key])
+            spec = ParamSpec.model_validate(raw_spec)
             decoded[key] = spec.decode_integer_value(key, params[key])
         except ValueError:
             if not display:
@@ -169,7 +262,7 @@ def validate_execution_parameters(specs: dict, params: dict, *, complete: bool =
             continue
         if spec.type is ParamType.BOOL and type(value) is not bool:
             raise ValueError(f"parameter {key!r}: expected a boolean")
-        if spec.type is ParamType.STRING and not isinstance(value, str):
+        if spec.type in (ParamType.STRING, ParamType.CODE) and not isinstance(value, str):
             raise ValueError(f"parameter {key!r}: expected a string")
         if spec.type is ParamType.LIST_STR and (
             not isinstance(value, list) or not all(isinstance(item, str) for item in value)
@@ -181,6 +274,14 @@ def validate_execution_parameters(specs: dict, params: dict, *, complete: bool =
             raise ValueError(f"Parameter {key}: enter a nonempty path string")
 
 
+def _variable_param_type_compatible(var_type: str, param_type: str | None) -> bool:
+    if param_type is None:
+        return False
+    if var_type == param_type:
+        return True
+    return {var_type, param_type} == {"string", "code"}
+
+
 @type_read_batch
 def resolve_recipe(
     graph: WorkflowGraph,
@@ -190,6 +291,8 @@ def resolve_recipe(
     tolerate_parameter_errors: bool = False,
     parameter_mode: Literal["recipe", "run", "display"] = "recipe",
     required: set[str] | None = None,
+    cached_if_selections: dict[str, dict[str, Any]] | None = None,
+    evaluate_if_on_miss: bool = True,
 ) -> WorkflowGraph:
     """Pure resolver. Missing keys differ from explicit null/empty values.
 
@@ -197,19 +300,57 @@ def resolve_recipe(
     run and recipe checks validate parameter values and binding declarations.
     """
     validate_graph_identities(graph)
+    from hololab.constants import is_conditional, is_portal, is_portal_out
+    from hololab.gateway.conditional import IF_CONDITION_PARAM, resolve_graph_routing
     from hololab.gateway.logical_arrays import compile_logical_arrays
+    from hololab.gateway.portals import (
+        PORTAL_IN_PORT,
+        portal_out_reference_error,
+        portal_source_id,
+    )
 
     issues = []
-    graph = compile_logical_arrays(
-        graph, catalog, issues=issues if tolerate_parameter_errors else None
+    # Never trust client/version code identities here; strip before deep copy
+    # inside compile_logical_arrays so multi-MB identity trees are not copied
+    # only to be discarded immediately below.
+    stripped = graph.model_copy(
+        update={
+            "execution": None,
+            "nodes": [
+                node.model_copy(update={"code_identity": None})
+                if node.code_identity is not None
+                else node
+                for node in graph.nodes
+            ],
+        }
     )
-    result = freeze_parameter_pins(graph, catalog)
+    routing = resolve_graph_routing(
+        stripped,
+        cached_selections=cached_if_selections,
+        evaluate_on_miss=evaluate_if_on_miss,
+    )
+    graph = compile_logical_arrays(
+        stripped,
+        catalog,
+        issues=issues if tolerate_parameter_errors else None,
+        routing=routing,
+        required_nodes=required,
+    )
+    # Logical compilation already detached the entire graph. The resolver
+    # reads its original fields to build evidence, so copy only the node shells.
+    result = graph.model_copy(
+        update={
+            "nodes": [node.model_copy() for node in graph.nodes],
+            "pinned_params": frozen_parameter_pins(graph, catalog),
+        }
+    )
     used = {package_key(n.algorithm_name, n.algorithm_version) for n in graph.nodes}
-    packs = {
-        package_key(p["name"], p["version"]): copy.deepcopy(p)
-        for p in catalog
-        if package_key(p["name"], p["version"]) in used
-    }
+    selected_packs = [p for p in catalog if package_key(p["name"], p["version"]) in used]
+    try:
+        cloned_packs = json.loads(json.dumps(selected_packs)) if selected_packs else []
+    except TypeError:
+        cloned_packs = [copy.deepcopy(p) for p in selected_packs]
+    packs = {package_key(p["name"], p["version"]): p for p in cloned_packs}
     sources, environment = {}, {}
     inline_values = {}
 
@@ -222,13 +363,81 @@ def resolve_recipe(
             }
         )
 
+    result_node_by_id = {n.id: n for n in result.nodes}
     for node in result.nodes:
         node.code_identity = None  # Never trust identities supplied by a draft client.
+        if is_portal(node):
+            if is_portal_out(node) and node.id in routing.active_nodes:
+                has_consumer = any(
+                    e.source == node.id and e.id not in routing.inactive_edges for e in graph.edges
+                )
+                ref_err = portal_out_reference_error(
+                    node, result_node_by_id, require_bound=has_consumer
+                )
+                if ref_err:
+                    issues.append({"node_id": node.id, "kind": "invalid_edge", "message": ref_err})
+                elif has_consumer:
+                    pid = portal_source_id(node)
+                    in_edges = [
+                        e
+                        for e in graph.edges
+                        if e.target == pid and e.targetHandle == PORTAL_IN_PORT
+                    ]
+                    if len(in_edges) != 1:
+                        issues.append(
+                            {
+                                "node_id": node.id,
+                                "kind": "invalid_edge",
+                                "message": f"传送门入口 {pid!r} 未连接上游输入",
+                            }
+                        )
+            continue
+        if is_conditional(node):
+            node.params = dict(node.params or {})
+            sources[node.id] = {
+                IF_CONDITION_PARAM: "workflow-variable"
+                if IF_CONDITION_PARAM in (node.param_bindings or {})
+                else "inline"
+            }
+            if IF_CONDITION_PARAM in (node.param_bindings or {}):
+                var_name = node.param_bindings[IF_CONDITION_PARAM]
+                decl = graph.variables.get(var_name)
+                val = graph.variable_values.get(var_name, decl.default if decl else None)
+                if isinstance(val, str):
+                    node.params[IF_CONDITION_PARAM] = val
+            if node.id in routing.active_nodes:
+                decision = routing.decisions.get(node.id)
+                check_if = parameter_mode != "display" and (required is None or node.id in required)
+                if decision is not None and decision.status == "error":
+                    err_msg = decision.error or "IF 条件表达式无效"
+                    if check_if and not tolerate_parameter_errors:
+                        raise ValueError(f"节点 {node.id}: {err_msg}")
+                    issues.append(
+                        {"node_id": node.id, "kind": "invalid_condition", "message": err_msg}
+                    )
+                elif decision is not None and decision.selected_port is not None:
+                    selected_edges = [
+                        e
+                        for e in graph.edges
+                        if e.target == node.id and e.targetHandle == decision.selected_port
+                    ]
+                    if not selected_edges:
+                        err_msg = f"IF 节点选中分支 {decision.selected_port!r} 未连接输入"
+                        if check_if and not tolerate_parameter_errors:
+                            raise ValueError(f"节点 {node.id}: {err_msg}")
+                        issues.append(
+                            {"node_id": node.id, "kind": "unconnected_branch", "message": err_msg}
+                        )
+            continue
         if node.kind != "algorithm":
             continue
+        node_active = node.id in routing.active_nodes
+        node_explicitly_required = required is not None and node.id in required
+        node_relevant = node_active or node_explicitly_required
         pack = packs.get(package_key(node.algorithm_name, node.algorithm_version))
         if pack is None:
-            issues.append({"node_id": node.id, "message": "Algorithm declaration unavailable"})
+            if node_relevant:
+                issues.append({"node_id": node.id, "message": "Algorithm declaration unavailable"})
             continue
         expected = next(
             (
@@ -240,7 +449,11 @@ def resolve_recipe(
             None,
         )
         actual = (pack.get("publication") or {}).get("code_sha256")
-        check_params = parameter_mode != "display" and (required is None or node.id in required)
+        check_params = (
+            parameter_mode != "display"
+            and node_relevant
+            and (required is None or node.id in required)
+        )
         if expected and actual and expected != actual:
             error = ValueError(f"节点 {node.id}: 包身份不匹配; 配方={expected}; 本地={actual}")
             if check_params and not tolerate_parameter_errors:
@@ -248,7 +461,10 @@ def resolve_recipe(
             if check_params:
                 record_invalid_parameters(node.id, error)
                 continue
-            issues.append({"node_id": node.id, "kind": "package_identity", "message": str(error)})
+            if node_relevant:
+                issues.append(
+                    {"node_id": node.id, "kind": "package_identity", "message": str(error)}
+                )
         specs = pack.get("params", {})
         try:
             explicit = migrate_array_params(
@@ -286,11 +502,13 @@ def resolve_recipe(
                     if declaration is None:
                         raise ValueError(f"{prefix} 未声明 (可能已删除)")
                     spec = specs.get(parameter)
-                    if spec is None or spec.get("type") != declaration.type:
+                    if spec is None or not _variable_param_type_compatible(
+                        declaration.type, spec.get("type")
+                    ):
                         raise ValueError(
                             f"{prefix} 类型不匹配: 声明 {declaration.type}, 参数 {(spec or {}).get('type', '不存在')}"
                         )
-                    if value is None or value == "":
+                    if value is None or (declaration.type == "path" and value == ""):
                         raise ValueError(f"{prefix} 未提供值")
                     if declaration.type == "int":
                         try:
@@ -299,6 +517,9 @@ def resolve_recipe(
                             raise ValueError(f"{prefix} 值类型错误: 需要 signed int64") from exc
                     valid = {
                         "path": isinstance(value, str),
+                        "string": isinstance(value, str),
+                        "code": isinstance(value, str),
+                        "bool": type(value) is bool,
                         "int": type(value) is int,
                         "float": type(value) in (int, float),
                     }[declaration.type]
@@ -346,6 +567,7 @@ def resolve_recipe(
             name: copy.deepcopy(graph.variable_values.get(name, declaration.default))
             for name, declaration in graph.variables.items()
         },
+        "conditional_routing": routing.to_dict(),
         "revision": context_revision(graph, catalog, compiled=True),
         "inline_values": inline_values,
         "sources": sources,
@@ -380,22 +602,62 @@ def semantic_node(node) -> dict:
 
 @parameter_comparison_batch()
 def changed_nodes(current: WorkflowGraph, frozen: WorkflowGraph) -> set[str]:
-    previous = {n.id: n for n in frozen.nodes if n.kind not in ("view", "comment")}
-    current_nodes = {n.id: n for n in current.nodes if n.kind not in ("view", "comment")}
+    from hololab.constants import is_conditional, is_portal
+    from hololab.gateway.conditional import is_unselected_if_input_edge, resolve_graph_routing
+    from hololab.gateway.portals import semantic_incoming_edge_tuple
+
+    cur_routing = resolve_graph_routing(current, use_frozen=True)
+    old_routing = resolve_graph_routing(frozen, use_frozen=True)
+    previous = {
+        n.id: n for n in frozen.nodes if n.kind not in ("view", "comment") and not is_portal(n)
+    }
+    current_nodes = {
+        n.id: n for n in current.nodes if n.kind not in ("view", "comment") and not is_portal(n)
+    }
     changed = set(previous) ^ set(current_nodes)
 
-    def incoming(graph):
+    def incoming(graph, routing):
+        node_map = {n.id: n for n in graph.nodes}
         result = {}
         for edge in graph.edges:
+            if is_unselected_if_input_edge(graph, routing, edge, node_by_id=node_map):
+                continue
+            target = node_map.get(edge.target)
+            if target is None or is_portal(target):
+                continue
             result.setdefault(edge.target, []).append(
-                (edge.source, edge.sourceHandle, edge.targetHandle)
+                semantic_incoming_edge_tuple(graph, edge, node_by_id=node_map)
             )
         return {nid: sorted(edges) for nid, edges in result.items()}
 
-    current_inputs, previous_inputs = incoming(current), incoming(frozen)
+    current_inputs = incoming(current, cur_routing)
+    previous_inputs = incoming(frozen, old_routing)
 
     for nid, node in current_nodes.items():
         old = previous.get(nid)
+        if is_conditional(node):
+            cur_dec = cur_routing.decisions.get(nid)
+            old_dec = (
+                old_routing.decisions.get(nid) if old is not None and is_conditional(old) else None
+            )
+            cur_sig = (
+                (cur_dec.status, cur_dec.selected_port, cur_dec.resolved_source)
+                if cur_dec is not None
+                else None
+            )
+            old_sig = (
+                (old_dec.status, old_dec.selected_port, old_dec.resolved_source)
+                if old_dec is not None
+                else None
+            )
+            if (
+                old is None
+                or not is_conditional(old)
+                or cur_sig != old_sig
+                or current_inputs.get(nid) != previous_inputs.get(nid)
+            ):
+                changed.add(nid)
+            continue
         current_value = semantic_node(node)
         old_value = semantic_node(old) if old is not None else None
         current_value["params"] = comparison_params(current, node, frozen, old)
@@ -509,6 +771,11 @@ async def prepare_execution(
     workflow_id: str | None = None,
     timing_id: str | None = None,
     display_catalog: list[dict] | None = None,
+    preloaded_catalog: list[dict] | None = None,
+    preverified_code_identities: dict[tuple[str, str | None, str | None, str | None], dict]
+    | None = None,
+    cached_if_selections: dict[str, dict[str, Any]] | None = None,
+    evaluate_if_on_miss: bool = True,
 ) -> WorkflowGraph:
     """Prepare a run, or project canvas evidence without execution checks."""
     from fastapi import HTTPException
@@ -521,7 +788,9 @@ async def prepare_execution(
     catalog = (
         display_catalog
         if for_display and display_catalog is not None
-        else app.state.registry.catalog_json()
+        else preloaded_catalog
+        if preloaded_catalog is not None
+        else await async_catalog_for_graph(app.state.registry, graph)
     )
     result = await to_thread.run_sync(
         partial(
@@ -531,18 +800,26 @@ async def prepare_execution(
             tolerate_parameter_errors=not strict,
             parameter_mode="display" if for_display else "run",
             required=required,
+            cached_if_selections=cached_if_selections,
+            evaluate_if_on_miss=evaluate_if_on_miss,
         )
     )
     spans["resolve_recipe"] = time.monotonic() - started
-    required = (
-        required
-        if required is not None
-        else {n.id for n in result.nodes if n.kind not in ("view", "comment")}
-    )
+    from hololab.gateway.conditional import RoutingPlan
+
+    routing = RoutingPlan.from_dict(result.execution["conditional_routing"])
+    if required is None:
+        required = {
+            n.id
+            for n in result.nodes
+            if n.kind not in ("view", "comment") and n.id in routing.active_nodes
+        }
+    else:
+        required = set(required)
     invalid_nodes = {
         issue["node_id"]
         for issue in result.execution["issues"]
-        if issue.get("kind") == "invalid_parameters"
+        if issue.get("kind") in ("invalid_parameters", "invalid_condition", "unconnected_branch")
     }
     # Whole-workflow preflight collects value errors for the run dialog.
     # Invalid nodes do not need any remote checks.
@@ -561,7 +838,7 @@ async def prepare_execution(
         strict=strict,
     )
     result.execution["device_bindings"] = {
-        key: value for key, value in devices.items() if key not in ("reports", "issues")
+        key: value for key, value in devices.items() if key not in ("reports", "issues", "bindings")
     }
     result.execution["issues"].extend(devices["issues"])
     required = required - {issue["node_id"] for issue in devices["issues"]}
@@ -604,7 +881,9 @@ async def prepare_execution(
         enforce_workflow(result.execution["environment_checks"])
         # Capture immutable code evidence for the revision checked at submit.
         code_identity_started = time.monotonic()
-        await capture_code_identities(app, result, required=required)
+        await capture_code_identities(
+            app, result, required=required, preverified=preverified_code_identities
+        )
         spans["code_identity"] = time.monotonic() - code_identity_started
         result.execution["code_identity_prepared"] = True
     result.execution["prepared_nodes"] = sorted(required - blocked)
@@ -619,7 +898,9 @@ async def prepare_execution(
     return result
 
 
-def validate_prepared_graph(registry, prepared: WorkflowGraph) -> None:
+def validate_prepared_graph(
+    registry, prepared: WorkflowGraph, *, target_node_id: str | None = None
+) -> None:
     from fastapi import HTTPException
 
     from hololab.gateway.workflows import (
@@ -629,8 +910,12 @@ def validate_prepared_graph(registry, prepared: WorkflowGraph) -> None:
         validate_snapshot,
     )
 
-    # Build validation inputs from the catalog + connected sessions.
-    packs_by_key = packs_by_key_from_catalog(registry.catalog_json())
+    # Build validation inputs from the already-frozen execution packs when
+    # available, falling back to the live catalog for callers without them.
+    catalog_entries = (prepared.execution or {}).get("packs")
+    if catalog_entries is None:
+        catalog_entries = catalog_for_graph(registry, prepared)
+    packs_by_key = packs_by_key_from_catalog(catalog_entries)
     online_node_ids = {s.node_id for s in registry.all_sessions()}
     packs_offered_by_node: dict[str, set[tuple[str, str]]] = {}
     for session in registry.all_sessions():
@@ -641,9 +926,18 @@ def validate_prepared_graph(registry, prepared: WorkflowGraph) -> None:
         packs_by_key=packs_by_key,
         online_node_ids=online_node_ids,
         packs_offered_by_node=packs_offered_by_node,
+        target_node_id=target_node_id,
     )
+    from hololab.gateway.conditional import resolve_graph_routing
+
+    routing = resolve_graph_routing(prepared, use_frozen=True)
     for node in prepared.nodes:
-        if node.kind == "intrinsic":
+        if target_node_id is not None:
+            if node.id != target_node_id:
+                continue
+        elif node.id in routing.inactive_nodes:
+            continue
+        if node.kind == "intrinsic" and node.operation == "array-assemble":
             session = registry.get_session(node.assigned_node_id)
             if session is not None and node.operation not in session.intrinsics:
                 issues.append(
@@ -677,7 +971,9 @@ async def submitted_execution(
                 (token, workflow_id),
             )
         row = rows[0] if rows else None
-        if row is None or row[0] != context_revision(graph, app.state.registry.catalog_json()):
+        if row is None or row[0] != context_revision(
+            graph, catalog_for_graph(app.state.registry, graph)
+        ):
             raise HTTPException(
                 status_code=409,
                 detail="Preparation is stale; prepare the current configuration again",
@@ -695,17 +991,30 @@ async def submitted_execution(
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        from hololab.gateway.conditional import resolve_graph_routing
+
+        prepared_routing = resolve_graph_routing(prepared, use_frozen=True)
         needed = (
             required
             if required is not None
-            else {n.id for n in graph.nodes if n.kind not in ("view", "comment")}
+            else {
+                n.id
+                for n in graph.nodes
+                if n.kind not in ("view", "comment") and n.id in prepared_routing.active_nodes
+            }
         )
         if not needed.issubset(set(prepared.execution.get("prepared_nodes", []))):
             errors = [
                 issue["message"]
                 for issue in prepared.execution.get("issues", [])
                 if issue.get("node_id") in needed
-                and issue.get("kind") in ("invalid_parameters", "prepare_params")
+                and issue.get("kind")
+                in (
+                    "invalid_parameters",
+                    "prepare_params",
+                    "invalid_condition",
+                    "unconnected_branch",
+                )
             ]
             if errors:
                 raise HTTPException(status_code=422, detail="\n".join(errors))
@@ -722,9 +1031,9 @@ async def submitted_execution(
     from hololab.gateway.device_bindings import verify_device_revision
 
     await verify_device_revision(app, workflow_id, prepared.execution)
-    latest = await app.state.workflows.get_draft(workflow_id)
+    latest = await app.state.workflows.get_legacy_draft(workflow_id)
     if latest is None or prepared.execution["revision"] != context_revision(
-        latest.graph, app.state.registry.catalog_json()
+        latest.graph, catalog_for_graph(app.state.registry, latest.graph)
     ):
         raise HTTPException(status_code=409, detail="Configuration changed during preparation")
     # Tokens issued by current servers already contain immutable code evidence.
@@ -778,10 +1087,17 @@ async def historical_execution(app, snapshot, *, for_selection=False) -> Workflo
 @parameter_comparison_batch()
 def configuration_diff(current: WorkflowGraph, baseline: WorkflowGraph | None) -> list[dict]:
     """Human-readable differences of the very same effective values used by execution."""
+    from hololab.constants import is_portal
+    from hololab.gateway.portals import semantic_incoming_edge_tuple
+
     before = (
-        {n.id: n for n in baseline.nodes if n.kind not in ("view", "comment")} if baseline else {}
+        {n.id: n for n in baseline.nodes if n.kind not in ("view", "comment") and not is_portal(n)}
+        if baseline
+        else {}
     )
-    after = {n.id: n for n in current.nodes if n.kind not in ("view", "comment")}
+    after = {
+        n.id: n for n in current.nodes if n.kind not in ("view", "comment") and not is_portal(n)
+    }
     items = []
 
     def add(text):
@@ -829,12 +1145,16 @@ def configuration_diff(current: WorkflowGraph, baseline: WorkflowGraph | None) -
                 add(f"节点 {label} {title} {key}: {value(a, key)} → {value(b, key)}")
 
     def edges(graph):
-        ids = {n.id for n in graph.nodes if n.kind not in ("view", "comment")}
-        return {
-            (e.source, e.sourceHandle, e.target, e.targetHandle)
-            for e in graph.edges
-            if e.source in ids and e.target in ids
-        }
+        node_map = {n.id: n for n in graph.nodes}
+        ids = {n.id for n in graph.nodes if n.kind not in ("view", "comment") and not is_portal(n)}
+        resolved = set()
+        for e in graph.edges:
+            if e.target not in ids:
+                continue
+            src_id, src_port, tgt_port = semantic_incoming_edge_tuple(graph, e, node_by_id=node_map)
+            if src_id in ids or src_id.startswith("__unresolved_portal__:"):
+                resolved.add((src_id, src_port, e.target, tgt_port))
+        return resolved
 
     old_edges, new_edges = edges(baseline) if baseline else set(), edges(current)
     for title, changes in (
@@ -846,81 +1166,104 @@ def configuration_diff(current: WorkflowGraph, baseline: WorkflowGraph | None) -
     return items
 
 
-async def analyze_execution(
-    app,
-    workflow_id: str,
-    graph: WorkflowGraph,
+def _finalize_analysis(
+    prepared: WorkflowGraph,
+    baseline: WorkflowGraph | None,
+    jobs: list[dict],
     *,
-    display_only: bool = False,
-    display_catalog: list[dict] | None = None,
-    case_id: str | None = None,
+    case_scoped: bool = False,
 ) -> dict:
-    """Authoritative effective values and staleness for one editing revision."""
-    from hololab.constants import is_constant
-    from hololab.gateway.workflows import downstream_closure, topological_order
+    """Pure CPU post-processing for ``analyze_execution`` (runs off event loop)."""
+    from hololab.constants import is_conditional, is_constant, is_portal
+    from hololab.gateway.conditional import resolve_graph_routing
+    from hololab.gateway.portals import portal_virtual_links
+    from hololab.gateway.workflows import topological_order
 
-    async def latest_snapshot_id() -> str | None:
-        if case_id is None:
-            return await app.state.snapshot_jobs.get_latest_snapshot_for_workflow(workflow_id)
-        return await app.state.snapshot_jobs.get_latest_snapshot_for_workflow(
-            workflow_id, case_id=case_id
-        )
-
-    prepared = await prepare_execution(
-        app,
-        graph,
-        strict=False,
-        for_display=True,
-        workflow_id=workflow_id,
-        display_catalog=display_catalog,
-    )
-    sid = await latest_snapshot_id()
-    snapshot = await app.state.workflows.get_snapshot(sid, for_display=True) if sid else None
-    baseline = await historical_execution(app, snapshot, for_selection=True) if snapshot else None
-    from hololab.gateway.canvas_jobs import canvas_jobs
-
-    jobs = await canvas_jobs(app, workflow_id, prepared, for_display=True)
-    # Carry branch evidence with the selected jobs. The browser's dispatch id
-    # can lag behind (another tab ran) or lead (analysis is still in flight).
-    # A reused job may belong to both snapshots: compare membership, not origin.
-    evidence_sid = await latest_snapshot_id()
-    baseline_jobs = (
-        await app.state.jobs_store.list_by_snapshot(evidence_sid) if evidence_sid else []
-    )
-    baseline_ids = {job["job_id"] for job in baseline_jobs}
-    jobs = [
-        {**job, "historical_only": bool(evidence_sid and job["job_id"] not in baseline_ids)}
-        for job in jobs
-    ]
+    routing = resolve_graph_routing(prepared, use_frozen=True)
     latest = {}
     for job in sorted(jobs, key=lambda j: j.get("created_ts", 0)):
         if not job.get("parent_job_id") and job.get("graph_node_id"):
             latest[job["graph_node_id"]] = job
     baseline_node_ids = (
-        {n.id for n in baseline.nodes if n.kind not in ("view", "comment")} if baseline else set()
+        {n.id for n in baseline.nodes if n.kind not in ("view", "comment") and not is_portal(n)}
+        if baseline
+        else set()
     )
     changed = (
         changed_nodes(prepared, baseline)
         if baseline
-        else {n.id for n in prepared.nodes if n.kind not in ("view", "comment")}
+        else {
+            n.id for n in prepared.nodes if n.kind not in ("view", "comment") and not is_portal(n)
+        }
     )
+    # Inactive nodes never trigger downstream staleness.
+    changed = changed - routing.inactive_nodes
+    children: dict[str, list[str]] = {}
+    for edge in prepared.edges:
+        if edge.id in routing.inactive_edges:
+            continue
+        children.setdefault(edge.source, []).append(edge.target)
+    for src_id, dst_id in portal_virtual_links(prepared):
+        if src_id not in routing.inactive_nodes and dst_id not in routing.inactive_nodes:
+            children.setdefault(src_id, []).append(dst_id)
+
+    def mark_downstream(target_set: set[str], seeds) -> None:
+        stack = list(seeds)
+        seen: set[str] = set()
+        while stack:
+            current = stack.pop()
+            for child in children.get(current, ()):
+                if child not in seen:
+                    seen.add(child)
+                    target_set.add(child)
+                    stack.append(child)
+
     dirty = set(changed)
-    for nid in changed:
-        dirty |= downstream_closure(prepared, nid)
+    mark_downstream(dirty, changed)
     invalid_edges = {}
     package_issues = {}
+    condition_issues = {}
+    branch_issues = {}
     for issue in prepared.execution["issues"]:
         if issue.get("kind") == "package_identity":
             package_issues[issue["node_id"]] = issue["message"]
         if issue.get("kind") == "invalid_edge":
             invalid_edges.setdefault(issue["node_id"], []).append(issue["message"])
+        if issue.get("kind") == "invalid_condition":
+            condition_issues[issue["node_id"]] = issue["message"]
+        if issue.get("kind") == "unconnected_branch":
+            branch_issues[issue["node_id"]] = issue["message"]
     states, diffs = {}, configuration_diff(prepared, baseline) if baseline else []
     for node in prepared.nodes:
         if node.kind in ("view", "comment") or is_constant(node):
             continue
+        if node.id in routing.inactive_nodes:
+            states[node.id] = None
+            continue
+        if is_portal(node):
+            if errors := invalid_edges.get(node.id):
+                states[node.id] = {
+                    "kind": "invalid_edge",
+                    "title": "; ".join(errors),
+                    "changeReasons": errors,
+                }
+                mark_downstream(dirty, (node.id,))
+            else:
+                states[node.id] = None
+            continue
+        if is_conditional(node):
+            if error := condition_issues.get(node.id):
+                states[node.id] = {"kind": "invalid_params", "title": error}
+                mark_downstream(dirty, (node.id,))
+            elif error := branch_issues.get(node.id):
+                states[node.id] = {"kind": "invalid_edge", "title": error}
+                mark_downstream(dirty, (node.id,))
+            else:
+                states[node.id] = None
+            continue
         if error := package_issues.get(node.id):
             states[node.id] = {"kind": "package_identity", "title": error}
-            dirty |= downstream_closure(prepared, node.id)
+            mark_downstream(dirty, (node.id,))
             continue
         if errors := invalid_edges.get(node.id):
             states[node.id] = {
@@ -928,11 +1271,13 @@ async def analyze_execution(
                 "title": "输入连线无法解析：" + "; ".join(errors),  # noqa: RUF001
                 "changeReasons": errors,
             }
-            dirty |= downstream_closure(prepared, node.id)
+            mark_downstream(dirty, (node.id,))
             continue
         job = latest.get(node.id)
-        # Selected evidence already passed configuration and lineage checks.
-        if job:
+        # Legacy canvas_jobs already filtered out nodes invalidated by draft edits.
+        # Case-scoped analysis inspects the Case's raw snapshot jobs directly so
+        # changed downstream nodes stay self_dirty while unaffected upstream stays clean.
+        if job and not case_scoped:
             changed.discard(node.id)
             dirty.discard(node.id)
         reasons = []
@@ -960,10 +1305,12 @@ async def analyze_execution(
                 "title": reasons[0] if reasons else "尚无成功运行结果",
                 "changeReasons": reasons,
             }
-            dirty |= downstream_closure(prepared, node.id)
+            mark_downstream(dirty, (node.id,))
         else:
             states[node.id] = None
     for nid in topological_order(prepared):
+        if nid in routing.inactive_nodes:
+            continue
         if nid in states and states[nid] is None and nid in dirty:
             states[nid] = {
                 "kind": "upstream_dirty",
@@ -977,10 +1324,84 @@ async def analyze_execution(
         "diff": diffs,
         "environment_params": prepared.execution["environment_params"],
         "issues": prepared.execution["issues"],
+        "routing": routing.to_dict(),
     }
 
 
-async def capture_code_identities(app, graph: WorkflowGraph, *, required=None) -> None:
+async def analyze_execution(
+    app,
+    workflow_id: str,
+    graph: WorkflowGraph,
+    *,
+    display_only: bool = False,
+    display_catalog: list[dict] | None = None,
+    case_id: str | None = None,
+) -> dict:
+    """Authoritative effective values and staleness for one editing revision."""
+
+    async def latest_snapshot_id() -> str | None:
+        if case_id is None:
+            return await app.state.snapshot_jobs.get_latest_snapshot_for_workflow(workflow_id)
+        return await app.state.snapshot_jobs.get_latest_snapshot_for_workflow(
+            workflow_id, case_id=case_id
+        )
+
+    cached_if_selections: dict[str, dict[str, Any]] | None = None
+    evaluate_if_on_miss = True
+    if case_id is not None and any(
+        n.kind == "intrinsic" and n.operation == "if" for n in graph.nodes
+    ):
+        from hololab.gateway.if_selection_cache import load_case_if_selections
+
+        async with app.state.db.read() as conn:
+            cached_if_selections = await load_case_if_selections(conn, workflow_id, case_id)
+        evaluate_if_on_miss = False
+
+    prepared = await prepare_execution(
+        app,
+        graph,
+        strict=False,
+        for_display=True,
+        workflow_id=workflow_id,
+        display_catalog=display_catalog,
+        cached_if_selections=cached_if_selections,
+        evaluate_if_on_miss=evaluate_if_on_miss,
+    )
+    sid = await latest_snapshot_id()
+    snapshot = await app.state.workflows.get_snapshot(sid, for_display=True) if sid else None
+    baseline = await historical_execution(app, snapshot, for_selection=True) if snapshot else None
+    from hololab.gateway.canvas_jobs import canvas_jobs
+
+    evidence_sid = await latest_snapshot_id()
+    baseline_jobs = (
+        await app.state.jobs_store.list_by_snapshot(evidence_sid) if evidence_sid else []
+    )
+    if case_id is not None:
+        jobs = [
+            {**job, "snapshot_id": evidence_sid, "historical_only": False} for job in baseline_jobs
+        ]
+    else:
+        jobs = await canvas_jobs(app, workflow_id, prepared, for_display=True)
+        # Carry branch evidence with the selected jobs. The browser's dispatch id
+        # can lag behind (another tab ran) or lead (analysis is still in flight).
+        # A reused job may belong to both snapshots: compare membership, not origin.
+        baseline_ids = {job["job_id"] for job in baseline_jobs}
+        jobs = [
+            {**job, "historical_only": bool(evidence_sid and job["job_id"] not in baseline_ids)}
+            for job in jobs
+        ]
+    return await to_thread.run_sync(
+        partial(_finalize_analysis, prepared, baseline, jobs, case_scoped=case_id is not None)
+    )
+
+
+async def capture_code_identities(
+    app,
+    graph: WorkflowGraph,
+    *,
+    required=None,
+    preverified: dict[tuple[str, str | None, str | None, str | None], dict] | None = None,
+) -> None:
     """Submission-only RPC. Frozen historical graphs bypass this function."""
     from hololab.gateway.app import _await_node_reply
     from hololab.protocol.messages import CodeIdentityReq
@@ -1003,6 +1424,21 @@ async def capture_code_identities(app, graph: WorkflowGraph, *, required=None) -
             ),
             None,
         )
+        if preverified is not None and getattr(session, "content_identity", False):
+            reuse_key = (
+                node.id,
+                node.assigned_node_id,
+                node.algorithm_name,
+                node.algorithm_version,
+            )
+            verified = preverified.get(reuse_key)
+            if verified and (not expected or verified.get("sha256") == expected):
+                offered_identity(session.packs, node.algorithm_name, node.algorithm_version)
+                node.code_identity = {
+                    **copy.deepcopy(verified),
+                    "effective_params": copy.deepcopy(node.params),
+                }
+                continue
         if not getattr(session, "content_identity", False):
             if expected:
                 raise ValueError(

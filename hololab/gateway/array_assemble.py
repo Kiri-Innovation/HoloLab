@@ -102,7 +102,13 @@ def ordered_inputs(config: AssemblySlots, incoming: dict[str, str]) -> list[tupl
 
 def port_view(node, packs):
     """Internal adapter to existing port consumers; never a catalog pack."""
-    from hololab.constants import OPERATIONS, is_constant
+    from hololab.constants import (
+        OPERATIONS,
+        is_conditional,
+        is_constant,
+        is_portal_in,
+        is_portal_out,
+    )
     from hololab.gateway.workflows import InputPortView, OutputPortView, PackHandle
 
     if is_constant(node):
@@ -110,6 +116,24 @@ def port_view(node, packs):
         return PackHandle(
             inputs={},
             outputs={port: OutputPortView(tags=(tag,), arrayed=True, dim_labels=("layer",))},
+        )
+    if is_conditional(node):
+        return PackHandle(
+            inputs={
+                "true": InputPortView(tags=("any",), required=False, arrayed=False),
+                "false": InputPortView(tags=("any",), required=False, arrayed=False),
+            },
+            outputs={"out": OutputPortView(tags=("any",), arrayed=False)},
+        )
+    if is_portal_in(node):
+        return PackHandle(
+            inputs={"in": InputPortView(tags=("any",), required=False, arrayed=False)},
+            outputs={},
+        )
+    if is_portal_out(node):
+        return PackHandle(
+            inputs={},
+            outputs={"out": OutputPortView(tags=("any",), arrayed=False)},
         )
     if node.kind != "intrinsic":
         from hololab.gateway.logical_arrays import logical_port_view

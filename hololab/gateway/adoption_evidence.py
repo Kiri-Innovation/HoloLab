@@ -107,7 +107,13 @@ async def verified_adoptions(app, workflow_id, graph, candidates, sources, *, co
 
     # A frozen rerun can supply a historical catalog as its graph evidence.
     # Its adoption still requires the currently installed target identity.
-    live_catalog = app.state.registry.catalog_json()
+    from hololab.gateway.preparation import async_catalog_for_keys
+
+    target_keys = {
+        package_key(target.algorithm_name, target.algorithm_version)
+        for _, _, _, target, _ in requests
+    }
+    live_catalog = await async_catalog_for_keys(app.state.registry, target_keys)
     verified = {}
     async with app.state.db.read() if connection is None else nullcontext(connection) as conn:
         # An operator adoption carries the submitted draft CAS timestamp and

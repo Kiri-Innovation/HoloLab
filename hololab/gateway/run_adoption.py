@@ -54,7 +54,7 @@ def check(condition, message):
 
 async def adopt(app, workflow_id, request):
     state = app.state
-    draft = await state.workflows.get_draft(workflow_id)
+    draft = await state.workflows.get_legacy_draft(workflow_id)
     check(
         draft and digest(draft.graph.model_dump(exclude={"execution"})) == request.draft_sha,
         "Draft changed",
@@ -74,10 +74,15 @@ async def adopt(app, workflow_id, request):
         if not j.get("parent_job_id")
     }
     catalog = {(p["name"], p["version"]): p for p in state.registry.catalog_json()}
+    from hololab.constants import is_portal
+    from hololab.gateway.portals import portal_virtual_links
+
+    portal_links = portal_virtual_links(graph)
     closure = set(specs)
     for nid in reversed(topological_order(graph)):
         if nid in closure:
             closure.update(e.source for e in graph.edges if e.target == nid)
+            closure.update(src_id for src_id, dst_id in portal_links if dst_id == nid)
     from hololab.gateway.workflows import packs_by_key_from_catalog, validate_snapshot
 
     scoped_graph = graph.model_copy(
@@ -101,6 +106,8 @@ async def adopt(app, workflow_id, request):
         if nid not in closure:
             continue
         n = nodes[nid]
+        if is_portal(n):
+            continue
         if nid not in specs:
             job = selected.get(nid)
             check(job and job["state"] == "done", f"Missing effective ancestor {nid}")

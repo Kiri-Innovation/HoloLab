@@ -86,9 +86,13 @@ class NodeInfo(BaseModel):
     legacy_workspace_roots: list[str] = Field(
         default_factory=list,
         description=(
-            "Read-only fallback roots the node's file server also searches "
-            "so handles produced under an older workspace stay resolvable."
+            "Additional workspace roots the node's file server searches "
+            "(historical roots and per-workflow artifact storage roots)."
         ),
+    )
+    job_workspace_root: bool = Field(
+        default=False,
+        description="Whether this compute node supports per-workflow artifact storage root overrides.",
     )
     flops_executor_id: str | None = Field(
         default=None,
@@ -429,6 +433,8 @@ class JobRow(BaseModel):
 
     job_id: str
     workflow_id: str
+    snapshot_id: str | None = None
+    case_id: str | None = None
     node_id: str | None = None
     graph_node_id: str | None = None
     algorithm_name: str
@@ -462,7 +468,6 @@ class JobDetail(JobRow):
 
     """Full job detail for ``GET /api/jobs/{id}``."""
 
-    snapshot_id: str | None = None
     params: dict[str, Any] = Field(default_factory=dict)
     input_handles: dict[str, str] = Field(default_factory=dict)
     # Produced handles keyed by output port.  A job is the producer; this
@@ -588,6 +593,8 @@ class GraphNodeOut(BaseModel):
     local_params: list[str] = Field(default_factory=list)
     param_bindings: dict[str, str] = Field(default_factory=dict)
     constant: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
+    conditional: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
+    portal: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
     operation: str | None = None
     assembly: dict[str, Any] | None = None
     id: str
@@ -887,6 +894,7 @@ class SnapshotDetail(BaseModel):
     result_adoption: dict[str, Any] | None = None
     historical_input_reference: dict[str, Any] | None = None
     variable_evidence: dict[str, Any] | None = None
+    conditional_routing: dict[str, Any] | None = None
     published_as: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     code_evidence: dict[str, Any] = Field(default_factory=dict)
     preparation_error: str | None = None

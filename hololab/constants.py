@@ -10,11 +10,33 @@ OPERATIONS = {
     "constant-float-array": ("float-array", "float", "offsets"),
     "constant-vec3-array": ("vec3-array", "vec3", "transforms"),
 }
-EVALUATION = {"array-assemble": "task", **dict.fromkeys(OPERATIONS, "constant")}
+EVALUATION = {
+    "array-assemble": "task",
+    "if": "conditional",
+    "portal-in": "portal",
+    "portal-out": "portal",
+    **dict.fromkeys(OPERATIONS, "constant"),
+}
 
 
 def is_constant(node):
     return node.kind == "intrinsic" and node.operation in OPERATIONS
+
+
+def is_conditional(node):
+    return node.kind == "intrinsic" and node.operation == "if"
+
+
+def is_portal_in(node):
+    return node.kind == "intrinsic" and node.operation == "portal-in"
+
+
+def is_portal_out(node):
+    return node.kind == "intrinsic" and node.operation == "portal-out"
+
+
+def is_portal(node):
+    return node.kind == "intrinsic" and node.operation in ("portal-in", "portal-out")
 
 
 def constant_value(operation, params, version=None):

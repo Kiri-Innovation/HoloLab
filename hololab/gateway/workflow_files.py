@@ -11,22 +11,49 @@ import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
-from pydantic import ConfigDict, Field, StrictInt
+from pydantic import ConfigDict, Field, StrictInt, model_validator
 
-from hololab.gateway.workflows import ExtensionModel, GraphNode, WorkflowGraph, WorkflowRow
+from hololab.gateway.workflows import (
+    ExtensionModel,
+    GraphNode,
+    WorkflowCaseTransfer,
+    WorkflowGraph,
+    WorkflowRow,
+)
 from hololab.logging import get_logger
 
 log = get_logger("gateway.workflow_files")
-CURRENT_VERSION = 1
-MIGRATIONS = {}
+BASE_VERSION = 1
+CASE_TRANSFER_VERSION = 2
+CURRENT_VERSION = CASE_TRANSFER_VERSION
 
 
 class WorkflowDocument(ExtensionModel):
     model_config = ConfigDict(extra="allow")
-    formatVersion: StrictInt = CURRENT_VERSION
+    formatVersion: StrictInt = BASE_VERSION
     id: str = Field(min_length=1)
     name: str
     graph: WorkflowGraph
+    cases: list[WorkflowCaseTransfer] | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def validate_cases(self):
+        if self.formatVersion not in {BASE_VERSION, CASE_TRANSFER_VERSION}:
+            raise ValueError("unsupported workflow formatVersion")
+        if self.formatVersion == BASE_VERSION:
+            if self.cases is not None:
+                raise ValueError("Case transfer requires workflow formatVersion 2")
+            return self
+        if self.cases is None:
+            raise ValueError("Workflow formatVersion 2 requires Cases")
+        names = [case.name.strip().casefold() for case in self.cases]
+        if "" in names or len(set(names)) != len(names):
+            raise ValueError("Case names must be non-empty and unique")
+        if len({case.case_id for case in self.cases}) != len(self.cases):
+            raise ValueError("Case IDs must be unique")
+        if self.graph.variable_values:
+            raise ValueError("A workflow with Cases cannot also contain legacy graph values")
+        return self
 
 
 def read_document(path: Path) -> WorkflowDocument:
@@ -38,9 +65,6 @@ def read_document(path: Path) -> WorkflowDocument:
         raise ValueError("invalid workflow formatVersion")
     if version > CURRENT_VERSION:
         raise ValueError("文件由更新版本的客户端生成")
-    while version < CURRENT_VERSION:
-        data = MIGRATIONS[version](data)
-        version += 1
     return WorkflowDocument.model_validate(data)
 
 
@@ -53,7 +77,6 @@ def serialize(document: WorkflowDocument) -> bytes:
         return value
 
     data = document.model_dump(mode="json", exclude_none=True)
-    data["formatVersion"] = CURRENT_VERSION
     data["graph"]["nodes"].sort(key=lambda node: node["id"])
     # Models already dump schema fields in declaration order. Only free-form
     # mappings lack a schema order, so stabilize those separately.
@@ -126,6 +149,7 @@ class WorkflowFiles:
         self.revisions: dict[str, int] = {}
         self.missing_ids: set[str] = set()
         self.disk_bytes: dict[str, bytes] = {}
+        self._resolved_cache: dict[str, tuple[Path, bytes, float, float, str, WorkflowGraph]] = {}
         self.known_paths: set[Path] = set()
         self._save_tasks: dict[str, asyncio.Task] = {}
         self.on_changed: Callable[[str, WorkflowDocument, int], Awaitable[None]] | None = None
@@ -294,21 +318,96 @@ class WorkflowFiles:
         if entry is None and self.store.file_authority:
             return await self.store.file_authority.get(wid)
         if entry is None or not Path(entry[1]).exists():
+            self._resolved_cache.pop(wid, None)
             return await self.store._get_cached(wid)
+        path = Path(entry[1])
+        if wid not in self._save_tasks:
+            raw_bytes = await asyncio.to_thread(path.read_bytes)
+            async with self.store._db.read() as conn:
+                ts_row = await (
+                    await conn.execute(
+                        "SELECT created_ts, updated_ts FROM workflows WHERE workflow_id=?", (wid,)
+                    )
+                ).fetchone()
+            cached_entry = self._resolved_cache.get(wid)
+            if (
+                ts_row is not None
+                and cached_entry is not None
+                and cached_entry[0] == path
+                and cached_entry[1] == raw_bytes
+                and cached_entry[3] == ts_row[1]
+            ):
+                return WorkflowRow(
+                    wid,
+                    cached_entry[4],
+                    await asyncio.to_thread(cached_entry[5].model_copy, deep=True),
+                    ts_row[0],
+                    ts_row[1],
+                )
+        else:
+            raw_bytes = None
         document = self.documents.get(wid) if wid in self._save_tasks else None
-        document = document or read_document(Path(entry[1]))
+        document = document or read_document(path)
         if document.id != wid:
             raise ValueError("workflow file id does not match registry")
         cached = await self.store._get_cached(wid)
+        graph = document.graph.model_copy(deep=True)
+        graph.variable_values = {}
+        canonical = WorkflowDocument(id=wid, name=document.name, graph=graph)
         if cached and serialize(
             WorkflowDocument(id=wid, name=cached.name, graph=cached.graph)
-        ) != serialize(document):
+        ) != serialize(canonical):
             log.warning("DB draft differs from workflow file", workflow_id=wid, path=entry[1])
         if cached is None:
             cached = await self.store._save_cached(
-                workflow_id=wid, name=document.name, graph=document.graph
+                workflow_id=wid,
+                name=document.name,
+                graph=document.graph,
+                initial_cases=document.cases,
             )
-        return WorkflowRow(wid, document.name, document.graph, cached.created_ts, cached.updated_ts)
+        if raw_bytes is not None:
+            self._resolved_cache[wid] = (
+                path,
+                raw_bytes,
+                cached.created_ts,
+                cached.updated_ts,
+                document.name,
+                graph.model_copy(deep=True),
+            )
+        return WorkflowRow(wid, document.name, graph, cached.created_ts, cached.updated_ts)
+
+    def cached_file_token(self, wid: str, updated_ts: float) -> tuple[Path, bytes] | None:
+        """Return (path, raw_bytes) when ``wid`` was resolved from an idle cached file."""
+        if wid in self.duplicates or wid in self._save_tasks:
+            return None
+        cached_entry = self._resolved_cache.get(wid)
+        if cached_entry is None or cached_entry[3] != updated_ts:
+            return None
+        return (cached_entry[0], cached_entry[1])
+
+    async def matches_file_token(
+        self, wid: str, updated_ts: float, token: tuple[Path, bytes]
+    ) -> bool:
+        """Verify disk file bytes and DB updated_ts are unchanged without deep-copying the graph."""
+        if wid in self.duplicates or wid in self._save_tasks:
+            return False
+        path, raw_bytes = token
+        async with self.store._db.read() as conn:
+            row = await (
+                await conn.execute(
+                    """SELECT f.path, w.updated_ts
+                       FROM workflow_files f JOIN workflows w ON w.workflow_id = f.id
+                       WHERE f.id = ?""",
+                    (wid,),
+                )
+            ).fetchone()
+        if row is None or Path(row[0]) != path or row[1] != updated_ts:
+            return False
+        try:
+            current_bytes = await asyncio.to_thread(path.read_bytes)
+        except OSError:
+            return False
+        return current_bytes == raw_bytes
 
     async def sync_root(self, root):
         root = Path(root).expanduser().resolve()
@@ -326,7 +425,8 @@ class WorkflowFiles:
             if self.stop_event.is_set():
                 break
             try:
-                await self.sync_root(loader().workflows_dir)
+                cfg = await asyncio.to_thread(loader)
+                await self.sync_root(cfg.workflows_dir)
             except (OSError, ValueError) as exc:
                 log.warning("workflow config reload failed", error=str(exc))
 
@@ -433,6 +533,7 @@ class WorkflowFiles:
             self.revisions.pop(wid, None)
             self.missing_ids.discard(wid)
             self.disk_bytes.pop(wid, None)
+            self._resolved_cache.pop(wid, None)
             self.known_paths.discard(path.resolve())
             return True
 
@@ -496,7 +597,12 @@ class WorkflowFiles:
                     ) from exc
                 raise
             await self.register(document, destination)
-            await self.store._save_cached(workflow_id=wid, name=document.name, graph=document.graph)
+            await self.store._save_cached(
+                workflow_id=wid,
+                name=document.name,
+                graph=document.graph,
+                legacy_values_write=False,
+            )
             self.known_paths.discard(source.resolve())
             self.known_paths.add(destination.resolve())
             self.missing_ids.discard(wid)
@@ -511,7 +617,7 @@ class WorkflowFiles:
         Ops deliberately address graph elements rather than JSON offsets so a
         rejected patch can safely be retried against the returned document.
         """
-        async with self.lock:
+        async with self.lock, self.store.case_write_lock:
             if (
                 not isinstance(ops, list)
                 or len(ops) > 2000
@@ -585,7 +691,7 @@ class WorkflowFiles:
                     elif kind == "edge.remove":
                         edges.pop(op["id"], None)
                     elif kind == "edge.set":
-                        edges[op["id"]] = {**edges[op["id"]], **op["value"]}
+                        edges[op["id"]] = {**edges.get(op["id"], {}), **op["value"]}
                     elif kind == "graph.set":
                         if op["field"] not in (
                             "recipe_dependencies",
@@ -627,6 +733,11 @@ class WorkflowFiles:
                 name=updated.name,
                 graph=updated.graph,
                 preserve_updated_ts=cosmetic_only,
+                legacy_values_write=any(
+                    op.get("field") == "variable_values"
+                    and op.get("op") in {"graph.set", "graph.map.set"}
+                    for op in ops
+                ),
             )
             self.documents[wid] = updated
             rev += 1

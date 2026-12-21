@@ -12,6 +12,11 @@ from hololab.gateway.artifact_lifecycle import (
     validate_job_references,
     validate_snapshot_writable,
 )
+from hololab.gateway.case_lineage import (
+    InheritanceProof,
+    OriginAttempt,
+    resolve_member_origin_version,
+)
 from hololab.gateway.preparation import digest, semantic_node
 from hololab.package_identity import offered_identity, package_key
 from hololab.protocol.messages import CaseDataIdentityReq, CodeIdentityReq
@@ -62,7 +67,7 @@ async def incremental_parent(app, attempt_id):
         app.state.db.read() as conn,
         conn.execute(
             """
-            SELECT prior.snapshot_id, prior.version_id, prior.state
+            SELECT prior.snapshot_id, prior.version_id, prior.state, prior.mode
             FROM case_attempts current JOIN case_attempts prior
              ON prior.workflow_id=current.workflow_id AND prior.case_id=current.case_id
             WHERE current.attempt_id=? AND prior.rowid<current.rowid
@@ -74,7 +79,15 @@ async def incremental_parent(app, attempt_id):
     ):
         prior = await cursor.fetchone()
     # Never search past a newer failed or deleted run for an older success.
-    return prior[:2] if prior and prior[0] and prior[2] == "done" else None
+    # Auto-synced shared-canvas snapshots (mode='sync', state='pending') carry
+    # forward verified prior outputs and remain valid incremental parents.
+    return (
+        prior[:2]
+        if prior
+        and prior[0]
+        and (prior[2] == "done" or (prior[2] == "pending" and prior[3] == "sync"))
+        else None
+    )
 
 
 class CaseReuse:
@@ -192,23 +205,150 @@ class CaseReuse:
         async def record(conn):
             async with conn.execute(
                 """
-                SELECT j.snapshot_id, COALESCE(inherited.origin_version_id, origin.version_id)
+                SELECT j.workflow_id, j.graph_node_id, j.snapshot_id, j.state,
+                       j.reused_from_job_id, j.algorithm_name, j.algorithm_version,
+                       parent.version_id, parent.case_revision, parent.mode, parent.target_node_id,
+                       origin.workflow_id, origin.case_id, origin.version_id, origin.case_revision,
+                       EXISTS (SELECT 1 FROM snapshots os WHERE os.snapshot_id=j.snapshot_id),
+                       inherited.source_snapshot_id, inherited.source_version_id,
+                       inherited.origin_snapshot_id, inherited.origin_version_id,
+                       inherited.witness_sha256,
+                       EXISTS (SELECT 1 FROM case_versions cv
+                               WHERE cv.version_id=inherited.origin_version_id
+                                 AND cv.workflow_id=s.workflow_id),
+                       EXISTS (SELECT 1 FROM case_versions cv
+                               WHERE cv.version_id=inherited.source_version_id
+                                 AND cv.workflow_id=s.workflow_id),
+                       witness.witness_json,
+                       jci.record_json,
+                       EXISTS (SELECT 1 FROM handles h
+                               WHERE (h.job_id=j.job_id
+                                      OR h.job_id IN (SELECT child.job_id FROM jobs child
+                                                      WHERE child.parent_job_id=j.job_id))
+                                 AND h.deleted_ts IS NOT NULL),
+                       EXISTS (SELECT 1 FROM jobs child
+                               WHERE child.parent_job_id=j.job_id AND child.state!='done')
                 FROM snapshot_jobs sj JOIN snapshots s USING (snapshot_id)
+                JOIN case_attempts parent ON parent.attempt_id = (
+                  SELECT pa.attempt_id FROM case_attempts pa
+                  WHERE pa.snapshot_id = s.snapshot_id
+                    AND pa.workflow_id = s.workflow_id
+                    AND pa.case_id = s.case_id
+                  ORDER BY pa.created_ts DESC, pa.rowid DESC
+                  LIMIT 1
+                )
                 JOIN jobs j USING (job_id)
                 LEFT JOIN case_inherited_nodes inherited ON inherited.snapshot_id=sj.snapshot_id
                   AND inherited.graph_node_id=sj.graph_node_id AND inherited.job_id=j.job_id
-                LEFT JOIN case_attempts origin ON origin.snapshot_id=j.snapshot_id
-                  AND origin.workflow_id=s.workflow_id AND origin.case_id=s.case_id
+                LEFT JOIN case_attempts origin ON origin.attempt_id = (
+                  SELECT oa.attempt_id FROM case_attempts oa
+                  WHERE oa.snapshot_id = j.snapshot_id
+                  ORDER BY oa.created_ts DESC, oa.rowid DESC
+                  LIMIT 1
+                )
+                LEFT JOIN case_job_witnesses witness ON witness.job_id=j.job_id
+                LEFT JOIN job_code_identities jci ON jci.job_id=j.job_id
                 WHERE sj.snapshot_id=? AND sj.job_id=? AND sj.graph_node_id=?
-                  AND s.workflow_id=? AND s.case_id=? AND origin.snapshot_id IS NOT NULL
-                  AND j.workflow_id=s.workflow_id AND j.state='done'
-                  AND j.parent_job_id IS NULL AND j.reused_from_job_id IS NULL
+                  AND s.workflow_id=? AND s.case_id=?
+                  AND parent.version_id=?
+                  AND j.parent_job_id IS NULL
                 """,
-                (source_id, jid, node.id, self.snapshot.workflow_id, self.snapshot.case_id),
+                (
+                    source_id,
+                    jid,
+                    node.id,
+                    self.snapshot.workflow_id,
+                    self.snapshot.case_id,
+                    source_version,
+                ),
             ) as cursor:
-                origin = await cursor.fetchone()
-            if not origin or not all(origin):
+                row = await cursor.fetchone()
+            if not row:
                 return False
+            (
+                job_workflow_id,
+                job_graph_node_id,
+                job_snapshot_id,
+                job_state,
+                job_reused_from_job_id,
+                job_algorithm_name,
+                job_algorithm_version,
+                parent_version_id,
+                parent_case_revision,
+                parent_mode,
+                parent_target_node_id,
+                origin_workflow_id,
+                origin_case_id,
+                origin_version_id,
+                origin_case_revision,
+                origin_snapshot_exists,
+                proof_source_snapshot_id,
+                proof_source_version_id,
+                proof_origin_snapshot_id,
+                proof_origin_version_id,
+                proof_witness_sha256,
+                proof_origin_version_valid,
+                proof_source_version_valid,
+                job_witness_json,
+                job_code_identity_json,
+                has_deleted_handle,
+                has_non_done_shard,
+            ) = row
+            origin_attempt = (
+                OriginAttempt(
+                    workflow_id=origin_workflow_id,
+                    case_id=origin_case_id,
+                    version_id=origin_version_id,
+                    case_revision=origin_case_revision,
+                )
+                if origin_workflow_id is not None
+                else None
+            )
+            proof = (
+                InheritanceProof(
+                    source_snapshot_id=proof_source_snapshot_id,
+                    source_version_id=proof_source_version_id,
+                    origin_snapshot_id=proof_origin_snapshot_id,
+                    origin_version_id=proof_origin_version_id,
+                    witness_sha256=proof_witness_sha256,
+                )
+                if proof_origin_snapshot_id is not None
+                else None
+            )
+            resolved_origin_version = resolve_member_origin_version(
+                workflow_id=self.snapshot.workflow_id,
+                case_id=self.snapshot.case_id,
+                parent_snapshot_id=source_id,
+                parent_version_id=parent_version_id,
+                parent_revisions={parent_case_revision}
+                if parent_case_revision is not None
+                else set(),
+                parent_mode=parent_mode,
+                parent_target_node_id=parent_target_node_id,
+                graph_node_id=node.id,
+                job_id=jid,
+                job_workflow_id=job_workflow_id,
+                job_graph_node_id=job_graph_node_id,
+                job_snapshot_id=job_snapshot_id,
+                job_state=job_state,
+                job_reused_from_job_id=job_reused_from_job_id,
+                job_algorithm_name=job_algorithm_name,
+                job_algorithm_version=job_algorithm_version,
+                has_deleted_handle=bool(has_deleted_handle),
+                has_non_done_shard=bool(has_non_done_shard),
+                origin=origin_attempt,
+                origin_snapshot_exists=bool(origin_snapshot_exists),
+                proof=proof,
+                proof_origin_version_valid=bool(proof_origin_version_valid),
+                proof_source_version_valid=bool(proof_source_version_valid),
+                job_witness_json=job_witness_json,
+                job_code_identity_json=job_code_identity_json,
+                expected_node=None,
+                require_same_version_or_proof=False,
+            )
+            if not resolved_origin_version:
+                return False
+            origin = (job_snapshot_id, resolved_origin_version)
             await validate_snapshot_writable(conn, sid)
             await validate_job_references(conn, [jid])
             addresses = [*evidence["inputs"].values(), *evidence["outputs"].values()]

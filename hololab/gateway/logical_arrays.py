@@ -6,17 +6,50 @@ from hololab.array_operation import ArrayOperation, LogicalArrayPlan
 from hololab.package_identity import package_key
 
 
-def compile_logical_arrays(graph, catalog, *, issues=None):
+def compile_logical_arrays(graph, catalog, *, issues=None, routing=None, required_nodes=None):
     """Bind logical array operations on a copy of the submitted recipe."""
     result = graph.model_copy(deep=True)
-    plan_logical_arrays(result, catalog, issues)
+    plan_logical_arrays(result, catalog, issues, routing=routing, required_nodes=required_nodes)
     return result
 
 
-def plan_logical_arrays(graph, catalog, issues=None):
+def plan_logical_arrays(graph, catalog, issues=None, *, routing=None, required_nodes=None):
     """Attach only bindings derived from the current trusted catalog."""
+    from hololab.gateway.conditional import (
+        resolve_effective_source,
+        resolve_graph_routing,
+        resolve_target_routing,
+    )
     from hololab.gateway.workflows import execution_topological_order
 
+    if routing is None:
+        routing = resolve_graph_routing(graph, use_frozen=True)
+    allowed_nodes = set(routing.active_nodes)
+    effective_routing = routing
+    if required_nodes:
+        extra = set(required_nodes) - allowed_nodes
+        if extra:
+            from hololab.gateway.portals import portal_virtual_links
+
+            # Also include upstream chain of explicitly targeted inactive nodes
+            # so logical array ops inside unselected branches can be run manually.
+            incoming_by_target: dict[str, list[str]] = {}
+            for e in graph.edges:
+                incoming_by_target.setdefault(e.target, []).append(e.source)
+            for src_id, dst_id in portal_virtual_links(graph):
+                incoming_by_target.setdefault(dst_id, []).append(src_id)
+            stack = list(extra)
+            while stack:
+                nid = stack.pop()
+                if nid in allowed_nodes:
+                    continue
+                allowed_nodes.add(nid)
+                effective_routing = resolve_target_routing(
+                    graph, nid, base_routing=effective_routing
+                )
+                for src_id in incoming_by_target.get(nid, ()):
+                    if src_id not in allowed_nodes:
+                        stack.append(src_id)
     entries = {package_key(p["name"], p["version"]): p for p in catalog}
     nodes = {node.id: node for node in graph.nodes}
     bindings = {}
@@ -24,6 +57,8 @@ def plan_logical_arrays(graph, catalog, issues=None):
         if node.model_extra is not None:
             node.model_extra.pop("logical_array", None)
     for node_id in execution_topological_order(graph):
+        if node_id not in allowed_nodes:
+            continue
         node = nodes[node_id]
         target = entries.get(package_key(node.algorithm_name, node.algorithm_version), {})
         raw = target.get("array_operation")
@@ -36,14 +71,20 @@ def plan_logical_arrays(graph, catalog, issues=None):
         if len(edges) != 1:
             continue
         edge = edges[0]
-        source = nodes[edge.source]
-        inherited = bindings.get((source.id, edge.sourceHandle))
+        resolved = resolve_effective_source(
+            graph, effective_routing, edge.source, edge.sourceHandle
+        )
+        if resolved is None:
+            continue
+        source_id, source_port = resolved
+        source = nodes[source_id]
+        inherited = bindings.get((source.id, source_port))
         source_pack = entries.get(package_key(source.algorithm_name, source.algorithm_version), {})
         try:
             plan = (
                 inherited.model_copy(update={"operation": operation})
                 if inherited
-                else _source_plan(node, source, source_pack, edge.sourceHandle, operation)
+                else _source_plan(node, source, source_pack, source_port, operation)
             )
             if plan is None:
                 continue

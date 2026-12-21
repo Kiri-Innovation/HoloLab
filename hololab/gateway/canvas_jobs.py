@@ -9,15 +9,19 @@ from functools import partial
 from anyio import to_thread
 from fastapi import HTTPException
 
-from hololab.constants import is_constant
+from hololab.constants import is_conditional, is_constant, is_portal
 from hololab.gateway.adoption_evidence import verified_adoptions
+from hololab.gateway.conditional import (
+    resolve_effective_source,
+    resolve_graph_routing,
+)
 from hololab.gateway.parameter_comparison import parameter_comparison_batch, parameters_equal
 from hololab.gateway.preparation import (
     changed_nodes,
     comparison_params,
     historical_execution,
 )
-from hololab.gateway.workflows import downstream_closures, topological_order
+from hololab.gateway.workflows import topological_order
 from hololab.package_identity import same_package
 
 
@@ -104,6 +108,12 @@ def select_canvas_jobs(
     are: a downstream result cannot be combined with a different upstream job.
     Never fall back to an older success after a newer attempt is invalid/failed.
     """
+    from hololab.gateway.conditional import (
+        downstream_closures_within_branches,
+        is_unselected_if_input_edge,
+    )
+
+    routing = resolve_graph_routing(graph, use_frozen=True)
     chosen = {}
     for sid, job in candidates:
         chosen.setdefault(job["graph_node_id"], (sid, job))
@@ -112,11 +122,15 @@ def select_canvas_jobs(
         invalid_by_source = {}
         for sid, (frozen, _) in sources.items():
             dirty = changed_nodes(graph, frozen)
-            dirty |= downstream_closures(graph, dirty) | downstream_closures(frozen, dirty)
+            dirty |= downstream_closures_within_branches(
+                graph, dirty, routing
+            ) | downstream_closures_within_branches(frozen, dirty)
             invalid_by_source[sid] = dirty
     nodes = {n.id: n for n in graph.nodes}
     incoming = defaultdict(list)
     for edge in graph.edges:
+        if is_unselected_if_input_edge(graph, routing, edge, node_by_id=nodes):
+            continue
         incoming[edge.target].append(edge)
     parents_by_source = {}
     for nid in topological_order(graph):
@@ -158,14 +172,19 @@ def select_canvas_jobs(
         valid = True
         inputs = {}
         for edge in incoming[nid]:
-            if is_constant(nodes[edge.source]):
+            resolved = resolve_effective_source(graph, routing, edge.source, edge.sourceHandle)
+            if resolved is None:
+                valid = False
+                break
+            src_id, src_port = resolved
+            if is_constant(nodes[src_id]):
                 continue
-            upstream = accepted.get(edge.source)
-            recorded = source_parents.get(edge.source)
+            upstream = accepted.get(src_id)
+            recorded = source_parents.get(src_id)
             if adopted:
                 # The exact handle on each frozen producer must still be
                 # available through the same selected upstream generation.
-                port = edge.sourceHandle
+                port = src_port
                 handle = (upstream[1].get("output_handles") or {}).get(port) if upstream else None
                 if (
                     not upstream
@@ -186,7 +205,7 @@ def select_canvas_jobs(
             if not recorded and upstream:
                 receipt = (frozen.execution or {}).get("historical_input_reference") or {}
                 origin = (receipt.get("origins") or {}).get(edge.targetHandle) or {}
-                handle = (upstream[1].get("output_handles") or {}).get(edge.sourceHandle)
+                handle = (upstream[1].get("output_handles") or {}).get(src_port)
                 if (
                     receipt.get("consumer") == nid
                     and origin.get("job_id") == upstream[1]["job_id"]
@@ -215,19 +234,32 @@ def select_canvas_jobs(
 async def canvas_jobs(
     app, workflow_id, graph, *, accepted_adoptions=None, for_display=False, required_slots=None
 ):
-    graph_slots = {node.id for node in graph.nodes}
+    from hololab.gateway.conditional import is_unselected_if_input_edge
+    from hololab.gateway.portals import portal_virtual_links
+
+    routing = resolve_graph_routing(graph, use_frozen=True)
+    node_map = {n.id: n for n in graph.nodes}
+    graph_slots = {
+        node.id for node in graph.nodes if not is_conditional(node) and not is_portal(node)
+    }
     live_slots = graph_slots
     if required_slots is not None:
         # Retained results still need their exact upstream generations.
         incoming = defaultdict(set)
         for edge in graph.edges:
+            if is_unselected_if_input_edge(graph, routing, edge, node_by_id=node_map):
+                continue
             incoming[edge.target].add(edge.source)
-        live_slots = graph_slots & required_slots
-        pending = list(live_slots)
+        for src_id, dst_id in portal_virtual_links(graph, node_by_id=node_map):
+            incoming[dst_id].add(src_id)
+        all_nodes = set(node_map)
+        reached = all_nodes & required_slots
+        pending = list(reached)
         while pending:
-            upstream = (incoming[pending.pop()] & graph_slots) - live_slots
-            live_slots.update(upstream)
+            upstream = (incoming[pending.pop()] & all_nodes) - reached
+            reached.update(upstream)
             pending.extend(upstream)
+        live_slots = reached & graph_slots
     if not live_slots:
         return []
     # Both callers use the same evidence-only projection; this keyword

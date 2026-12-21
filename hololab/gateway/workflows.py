@@ -34,6 +34,7 @@ from pydantic import (
     model_validator,
 )
 
+from hololab.constants import is_conditional, is_portal, is_portal_in, is_portal_out
 from hololab.gateway.array_assemble import AssemblySlots, port_view
 from hololab.gateway.handles import Handle
 from hololab.gateway.port_type_ir import (
@@ -90,7 +91,7 @@ class GraphPosition(ExtensionModel):
 
 class VariableDeclaration(ExtensionModel):
     model_config = ConfigDict(extra="allow")
-    type: Literal["path", "int", "float"]
+    type: Literal["path", "int", "float", "bool", "string", "code"]
     description: str = ""
     default: Any = None
 
@@ -124,9 +125,17 @@ class GraphNode(ExtensionModel):
     # never pack instances or execution units.  Old graphs predate the field
     # and are normalized to ``algorithm`` before validation.
     kind: Literal["algorithm", "view", "comment", "intrinsic"] = "algorithm"
-    operation: Literal["array-assemble", "constant-float-array", "constant-vec3-array"] | None = (
-        None
-    )
+    operation: (
+        Literal[
+            "array-assemble",
+            "constant-float-array",
+            "constant-vec3-array",
+            "if",
+            "portal-in",
+            "portal-out",
+        ]
+        | None
+    ) = None
     assembly: AssemblySlots | None = None
     algorithm_name: str | None = None
     algorithm_version: str | None = None
@@ -172,9 +181,14 @@ class GraphNode(ExtensionModel):
     def _serialize_device(self, handler, info):
         data = handler(self)
         self._preserve_null_extensions(data, info)
-        from hololab.constants import is_constant
+        from hololab.constants import is_conditional, is_constant, is_portal
 
-        if self.kind in ("view", "comment") or is_constant(self):
+        if (
+            self.kind in ("view", "comment")
+            or is_constant(self)
+            or is_conditional(self)
+            or is_portal(self)
+        ):
             data.pop("device", None)
         return data
 
@@ -184,6 +198,8 @@ class GraphNode(ExtensionModel):
     # input and dropped on serialize (``exclude=True``), so the on-disk
     # graph stays canonical and callers don't have to strip it manually.
     constant: dict[str, Any] | None = Field(default=None, exclude=True)
+    conditional: dict[str, Any] | None = Field(default=None, exclude=True)
+    portal: dict[str, Any] | None = Field(default=None, exclude=True)
     resolved_outputs: dict[str, Any] | None = Field(default=None, exclude=True)
     port_types: PortTypes | None = Field(default=None, exclude=True)
     # Read-only: computed on every GET by
@@ -245,10 +261,107 @@ class GraphNode(ExtensionModel):
 
     @model_validator(mode="after")
     def _kind_fields(self) -> GraphNode:
-        from hololab.constants import is_constant
+        from hololab.constants import is_conditional, is_constant, is_portal_in, is_portal_out
+        from hololab.gateway.portals import (
+            PORTAL_ALGORITHM_VERSION,
+            PORTAL_ID_PARAM,
+            PORTAL_IN_ALGORITHM_NAME,
+            PORTAL_OUT_ALGORITHM_NAME,
+            validate_portal_node_id,
+        )
 
-        if self.kind != "algorithm" and self.param_bindings:
+        if self.kind != "algorithm" and not is_conditional(self) and self.param_bindings:
             raise ValueError("only algorithm parameters support variable bindings")
+        if is_portal_in(self):
+            id_err = validate_portal_node_id(self.id)
+            if id_err:
+                raise ValueError(id_err)
+            if (
+                self.assembly is not None
+                or self.arrayed_toggle
+                or self.view_type is not None
+                or self.assigned_node_id is not None
+                or self.port_values
+                or self.params
+                or self.local_params
+            ):
+                raise ValueError(
+                    "portal-in intrinsic cannot have params, assembly, fan-out, views, port_values, or device assignment"
+                )
+            if self.algorithm_name not in (
+                None,
+                PORTAL_IN_ALGORITHM_NAME,
+            ) or self.algorithm_version not in (None, PORTAL_ALGORITHM_VERSION):
+                raise ValueError("portal-in intrinsic identity is reserved")
+            self.algorithm_name = PORTAL_IN_ALGORITHM_NAME
+            self.algorithm_version = PORTAL_ALGORITHM_VERSION
+            return self
+        if is_portal_out(self):
+            if (
+                self.assembly is not None
+                or self.arrayed_toggle
+                or self.view_type is not None
+                or self.assigned_node_id is not None
+                or self.port_values
+                or self.local_params
+            ):
+                raise ValueError(
+                    "portal-out intrinsic cannot have assembly, fan-out, views, port_values, or device assignment"
+                )
+            unknown_params = set(self.params) - {PORTAL_ID_PARAM}
+            if unknown_params:
+                raise ValueError(
+                    f"portal-out intrinsic only supports '{PORTAL_ID_PARAM}' parameter, got {sorted(unknown_params)}"
+                )
+            if (
+                PORTAL_ID_PARAM in self.params
+                and self.params[PORTAL_ID_PARAM] is not None
+                and not isinstance(self.params[PORTAL_ID_PARAM], str)
+            ):
+                raise ValueError("portal-out portal_id must be a string")
+            if self.algorithm_name not in (
+                None,
+                PORTAL_OUT_ALGORITHM_NAME,
+            ) or self.algorithm_version not in (None, PORTAL_ALGORITHM_VERSION):
+                raise ValueError("portal-out intrinsic identity is reserved")
+            self.algorithm_name = PORTAL_OUT_ALGORITHM_NAME
+            self.algorithm_version = PORTAL_ALGORITHM_VERSION
+            return self
+        if is_conditional(self):
+            if (
+                self.assembly is not None
+                or self.arrayed_toggle
+                or self.view_type is not None
+                or self.assigned_node_id is not None
+                or self.port_values
+            ):
+                raise ValueError(
+                    "if intrinsic cannot have assembly, fan-out, views, port_values, or device assignment"
+                )
+            unknown_params = set(self.params) - {"condition"}
+            if unknown_params:
+                raise ValueError(
+                    f"if intrinsic only supports 'condition' parameter, got {sorted(unknown_params)}"
+                )
+            if (
+                "condition" in self.params
+                and self.params["condition"] is not None
+                and not isinstance(self.params["condition"], str)
+            ):
+                raise ValueError("if condition must be a string")
+            unknown_bindings = set(self.param_bindings) - {"condition"}
+            if unknown_bindings:
+                raise ValueError(
+                    f"if intrinsic only supports binding 'condition', got {sorted(unknown_bindings)}"
+                )
+            expected = "@builtin/if"
+            if self.algorithm_name not in (None, expected) or self.algorithm_version not in (
+                None,
+                "1",
+            ):
+                raise ValueError("if intrinsic identity is reserved")
+            self.algorithm_name, self.algorithm_version = expected, "1"
+            return self
         if is_constant(self):
             if (
                 self.assembly is not None
@@ -322,9 +435,14 @@ def is_non_executing_node(node: GraphNode) -> bool:
 
 
 def is_task_node(node: GraphNode) -> bool:
-    from hololab.constants import is_constant
+    from hololab.constants import is_conditional, is_constant, is_portal
 
-    return is_algorithm_node(node) and not is_constant(node)
+    return (
+        is_algorithm_node(node)
+        and not is_constant(node)
+        and not is_conditional(node)
+        and not is_portal(node)
+    )
 
 
 def is_algorithm_node(node: GraphNode) -> bool:
@@ -375,6 +493,17 @@ class WorkflowGraph(ExtensionModel):
     edges: list[GraphEdge] = Field(default_factory=list)
     is_dag: bool | None = Field(default=None, exclude=True)
     topology_text: str | None = Field(default=None, exclude=True)
+
+    @model_validator(mode="after")
+    def _unique_node_ids(self) -> WorkflowGraph:
+        seen: set[str] = set()
+        for node in self.nodes:
+            if not node.id or not node.id.strip():
+                raise ValueError("graph node id must not be empty")
+            if node.id in seen:
+                raise ValueError(f"duplicate graph node id: {node.id!r}")
+            seen.add(node.id)
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -491,16 +620,17 @@ class SnapshotRow:
 def draft_graph(graph: WorkflowGraph) -> WorkflowGraph:
     # Draft-only cleanup: a connected input has no stored inline backup.
     # Snapshot creation/replay deliberately keeps its historical semantics.
-    graph = graph.model_copy(deep=True)
     inline_values = (graph.execution or {}).get("parameter_inline_values", {})
+    # Strip execution before deep-copying so a 1 MB frozen execution payload is
+    # never copied just to be discarded immediately below.
+    graph = graph.model_copy(update={"execution": None}).model_copy(deep=True)
     for node in graph.nodes:
         if node.id in inline_values:
             for name in node.param_bindings:
                 if name in inline_values[node.id]:
-                    node.params[name] = inline_values[node.id][name]
+                    node.params[name] = copy.deepcopy(inline_values[node.id][name])
                 else:
                     node.params.pop(name, None)
-    graph.execution = None
     by_id = {node.id: node for node in graph.nodes}
     for edge in graph.edges:
         if edge.target in by_id:
@@ -508,11 +638,22 @@ def draft_graph(graph: WorkflowGraph) -> WorkflowGraph:
     return graph
 
 
+class WorkflowCaseTransfer(BaseModel):
+    """An ordered workflow export carries Case identity and values without runs."""
+
+    case_id: str = Field(min_length=1)
+    name: str = Field(min_length=1, max_length=100)
+    values: dict[str, Any]
+    revision: int = Field(ge=0, strict=True)
+
+
 class WorkflowStore:
     """CRUD for ``workflows`` (drafts) and ``snapshots``."""
 
     def __init__(self, db: Database, *, recipe_root=None, catalog=None) -> None:
         self._db = db
+        self._snapshot_node_counts: dict[str, int] = {}
+        self.case_write_lock = asyncio.Lock()
         self.file_authority = None
         self.workflow_files = None
         if recipe_root is not None:
@@ -526,8 +667,15 @@ class WorkflowStore:
             if previous:
                 kwargs["graph"] = preserve_graph_extensions(previous.graph, kwargs["graph"])
         if self.file_authority:
-            return await self.file_authority.save(**kwargs)
-        return await self._save_cached(**kwargs)
+            row = await self.file_authority.save(**kwargs)
+        else:
+            async with self.case_write_lock:
+                row = await self._save_cached(**kwargs)
+        if kwargs["graph"].variable_values or "variable_values" in kwargs["graph"].model_fields_set:
+            from hololab.gateway.legacy_case_input import project_graph
+
+            row.graph = await project_graph(self, row)
+        return row
 
     async def get_draft(self, workflow_id: str) -> WorkflowRow | None:
         if self.workflow_files is not None:
@@ -535,6 +683,14 @@ class WorkflowStore:
         if self.file_authority:
             return await self.file_authority.get(workflow_id)
         return await self._get_cached(workflow_id)
+
+    async def get_legacy_draft(self, workflow_id: str) -> WorkflowRow | None:
+        from hololab.gateway.legacy_case_input import project_graph
+
+        row = await self.get_draft(workflow_id)
+        if row is not None:
+            row.graph = await project_graph(self, row)
+        return row
 
     # -- drafts --------------------------------------------------------------
 
@@ -547,6 +703,8 @@ class WorkflowStore:
         base_updated_ts: float | None = None,
         require_base_updated_ts: bool = False,
         preserve_updated_ts: bool = False,
+        initial_cases: list[WorkflowCaseTransfer] | None = None,
+        legacy_values_write: bool = True,
     ) -> WorkflowRow:
         """Upsert a workflow draft. Returns the persisted row.
 
@@ -579,7 +737,7 @@ class WorkflowStore:
         # A binding row is also the format marker, including an empty map.
         devices = {n.id: n.assigned_node_id for n in graph.nodes if not is_non_executing_node(n)}
         bindings = (
-            {"_format": 2, "devices": devices, "variable_values": graph.variable_values}
+            {"_format": 2, "devices": devices}
             if graph.variables or graph.variable_values
             else devices
         )
@@ -593,7 +751,6 @@ class WorkflowStore:
                 bindings = {
                     "_format": 2,
                     "devices": devices,
-                    "variable_values": graph.variable_values,
                 }
             bindings["parameter_values"] = local_parameters
         stored = graph.model_dump(exclude_none=True)
@@ -661,6 +818,43 @@ class WorkflowStore:
                 "DO UPDATE SET bindings_json=excluded.bindings_json",
                 (wid, json.dumps(bindings)),
             )
+            if not await conn.execute_fetchall(
+                "SELECT 1 FROM workflow_cases WHERE workflow_id=? LIMIT 1",
+                (wid,),
+            ):
+                from hololab.gateway.legacy_case_input import values_by_key
+
+                case_values = values_by_key(graph)
+                seeds = initial_cases or [
+                    WorkflowCaseTransfer(
+                        case_id=str(uuid.uuid4()), name="Case 1", values=case_values, revision=0
+                    )
+                ]
+                await conn.executemany(
+                    "INSERT INTO workflow_cases VALUES (?, ?, ?, ?, ?, ?)",
+                    [
+                        (
+                            case.case_id,
+                            wid,
+                            case.name,
+                            json.dumps(case.values, allow_nan=False),
+                            case.revision,
+                            pos,
+                        )
+                        for pos, case in enumerate(seeds)
+                    ],
+                )
+                if initial_cases is None and graph.variable_values:
+                    await conn.execute(
+                        "INSERT INTO workflow_graph_case_compat VALUES (?, ?, ?, 0)",
+                        (wid, seeds[0].case_id, json.dumps(case_values, allow_nan=False)),
+                    )
+            elif legacy_values_write and (
+                graph.variable_values or "variable_values" in graph.model_fields_set
+            ):
+                from hololab.gateway.legacy_case_input import write_graph_values
+
+                await write_graph_values(conn, wid, graph)
 
         await self._db.write(_write)
         if precondition_row is not None:
@@ -697,8 +891,7 @@ class WorkflowStore:
         if row[5] is not None:
             local = json.loads(row[5])
             devices = local.get("devices", {}) if local.get("_format") == 2 else local
-            if local.get("_format") == 2:
-                graph.variable_values = local.get("variable_values", {})
+            graph.variable_values = {}
             for node in graph.nodes:
                 node.assigned_node_id = devices.get(node.id)
                 if local.get("_format") == 2:
@@ -881,7 +1074,7 @@ class WorkflowStore:
         if self.file_authority and (graph.execution or {}).get("draft_updated_ts") is not None:
             await self.get_draft(workflow_id)
         if not owns_prepared_graph or graph.execution is None:
-            graph = graph.model_copy(deep=True)
+            graph = await to_thread.run_sync(lambda: graph.model_copy(deep=True))
         input_bindings = (graph.execution or {}).get("inline_values", {})
         if graph.execution is None:
             packs = packs_by_key_from_catalog(catalog or [])
@@ -892,7 +1085,7 @@ class WorkflowStore:
                     for port, (_, payload) in input_bindings[node.id].items():
                         node.port_values[port] = payload["value"]
         snapshot_id = str(uuid.uuid4())
-        graph_json = graph.model_dump_json(exclude_none=True)
+        graph_json = await to_thread.run_sync(lambda: graph.model_dump_json(exclude_none=True))
         now = time.time()
 
         async def _write(conn: aiosqlite.Connection) -> None:
@@ -1027,6 +1220,9 @@ class WorkflowStore:
                 )
 
         await self._db.write(_write)
+        if len(self._snapshot_node_counts) >= 4096:
+            self._snapshot_node_counts.clear()
+        self._snapshot_node_counts[snapshot_id] = len(graph.nodes)
         return SnapshotRow(
             snapshot_id=snapshot_id,
             workflow_id=workflow_id,
@@ -1164,6 +1360,216 @@ class WorkflowStore:
                 await validate_value_references(conn, [r[0] for r in await cur.fetchall()])
 
         await self._db.write(write)
+
+    async def extend_case_snapshot(
+        self,
+        baseline: SnapshotRow,
+        graph: WorkflowGraph,
+        *,
+        protected: set[str],
+        workflow_id: str,
+        case_id: str,
+        attempt_id: str,
+        version_id: str,
+        target_node_id: str,
+        check_inputs: Callable[[aiosqlite.Connection], Awaitable[None]] | None = None,
+    ) -> SnapshotRow | None:
+        """Atomically append an unrun downstream Case node onto ``baseline``.
+
+        Mirrors pre-Cases ``extend_snapshot`` Continue semantics while preserving
+        Case head isolation, attempt traceability, immutability of prior
+        protected nodes, and cleanup fencing. Returns the updated ``SnapshotRow``
+        on commit, or ``None`` if a concurrent change disqualifies in-place
+        Continue (caller should then cleanly Fork via ``create_snapshot``).
+        """
+        from hololab.constants import OPERATIONS, constant_value, is_constant
+        from hololab.gateway.artifact_lifecycle import (
+            validate_snapshot_writable,
+            validate_value_references,
+        )
+
+        sid = baseline.snapshot_id
+        baseline_json = await to_thread.run_sync(
+            lambda: baseline.graph.model_dump_json(exclude_none=True)
+        )
+        cosmetic_keys = ("position", "preview_open", "comment")
+
+        def _without_node_cosmetics(doc: dict[str, Any]) -> dict[str, Any]:
+            out = dict(doc)
+            if isinstance(doc.get("nodes"), list):
+                out["nodes"] = [
+                    {k: v for k, v in node.items() if k not in cosmetic_keys}
+                    if isinstance(node, dict)
+                    else node
+                    for node in doc["nodes"]
+                ]
+            return out
+
+        committed_graph: WorkflowGraph | None = None
+
+        async def write(conn: aiosqlite.Connection) -> bool:
+            nonlocal committed_graph
+            # Guard against deletion/cleanup claims and dead input handles first.
+            await validate_snapshot_writable(conn, sid)
+            if check_inputs is not None:
+                await check_inputs(conn)
+
+            # Only the Case's current head Run may be extended in place;
+            # historical non-head Runs remain strictly immutable.
+            async with conn.execute(
+                "SELECT snapshot_id FROM snapshots WHERE workflow_id=? AND case_id=? "
+                "ORDER BY created_ts DESC, rowid DESC LIMIT 1",
+                (workflow_id, case_id),
+            ) as cur:
+                head = await cur.fetchone()
+            if not head or head[0] != sid:
+                return False
+
+            async with conn.execute(
+                "SELECT 1 FROM snapshot_preparation_errors WHERE snapshot_id=? LIMIT 1",
+                (sid,),
+            ) as cur:
+                if await cur.fetchone() is not None:
+                    return False
+
+            async with conn.execute(
+                "SELECT attempt_id, state, mode, version_id "
+                "FROM case_attempts WHERE snapshot_id=? AND attempt_id!=?",
+                (sid, attempt_id),
+            ) as cur:
+                prior_attempts = await cur.fetchall()
+            if not prior_attempts:
+                return False
+            for _, p_state, p_mode, p_version in prior_attempts:
+                if p_version != version_id or p_mode == "incremental":
+                    return False
+                if p_state != "done" and not (p_state == "pending" and p_mode == "sync"):
+                    return False
+
+            # Target slot must still be unrun and all existing jobs on the Run
+            # must be cleanly done (no concurrent dispatch, failure, or rerun).
+            async with conn.execute(
+                """
+                SELECT 1 FROM (
+                    SELECT j.graph_node_id, j.state
+                    FROM snapshot_jobs sj JOIN jobs j ON j.job_id = sj.job_id
+                    WHERE sj.snapshot_id = ?
+                    UNION ALL
+                    SELECT j.graph_node_id, j.state
+                    FROM jobs j
+                    WHERE j.snapshot_id = ?
+                )
+                WHERE graph_node_id = ? OR state != 'done'
+                LIMIT 1
+                """,
+                (sid, sid, target_node_id),
+            ) as cur:
+                if await cur.fetchone() is not None:
+                    return False
+
+            async with conn.execute(
+                "SELECT graph_json FROM snapshots WHERE snapshot_id=? AND workflow_id=? AND case_id=?",
+                (sid, workflow_id, case_id),
+            ) as cur:
+                row = await cur.fetchone()
+            if not row:
+                return False
+
+            live_doc: dict[str, Any] | None = None
+            if row[0] != baseline_json:
+                live_doc = json.loads(row[0])
+                baseline_doc = json.loads(baseline_json)
+                if json.dumps(_without_node_cosmetics(live_doc), sort_keys=True) != json.dumps(
+                    _without_node_cosmetics(baseline_doc), sort_keys=True
+                ):
+                    return False
+
+            to_write = graph
+            if live_doc is not None and isinstance(live_doc.get("nodes"), list):
+                live_cosmetics = {
+                    node["id"]: {k: node[k] for k in cosmetic_keys if k in node}
+                    for node in live_doc["nodes"]
+                    if isinstance(node, dict) and isinstance(node.get("id"), str)
+                }
+                if live_cosmetics:
+                    to_write = graph.model_copy(deep=True)
+                    for node in to_write.nodes:
+                        patched = live_cosmetics.get(node.id)
+                        if not patched:
+                            continue
+                        if "position" in patched and isinstance(patched["position"], dict):
+                            node.position = GraphPosition.model_validate(patched["position"])
+                        if "preview_open" in patched:
+                            node.preview_open = patched["preview_open"]
+                        if "comment" in patched:
+                            node.comment = patched["comment"]
+
+            await conn.execute(
+                "UPDATE snapshots SET graph_json=? WHERE snapshot_id=?",
+                (to_write.model_dump_json(exclude_none=True), sid),
+            )
+            for table in ("snapshot_input_values", "snapshot_constants"):
+                async with conn.execute(
+                    f"SELECT DISTINCT graph_node_id FROM {table} WHERE snapshot_id=?", (sid,)
+                ) as cur:
+                    ids = [r[0] for r in await cur.fetchall()]
+                for nid in ids:
+                    if nid not in protected:
+                        await conn.execute(
+                            f"DELETE FROM {table} WHERE snapshot_id=? AND graph_node_id=?",
+                            (sid, nid),
+                        )
+            for nid, bindings in (graph.execution or {}).get("inline_values", {}).items():
+                if nid in protected:
+                    continue
+                for port, (digest, value) in bindings.items():
+                    await conn.execute(
+                        "INSERT OR IGNORE INTO constant_values VALUES (?, ?)",
+                        (digest, json.dumps(value)),
+                    )
+                    await conn.execute(
+                        "INSERT OR IGNORE INTO snapshot_input_values VALUES (?, ?, ?, ?)",
+                        (sid, nid, port, digest),
+                    )
+            for node in graph.nodes:
+                if is_constant(node):
+                    digest, value = constant_value(node.operation, node.params)
+                    await conn.execute(
+                        "INSERT OR IGNORE INTO constant_values VALUES (?, ?)",
+                        (digest, json.dumps(value)),
+                    )
+                    await conn.execute(
+                        "INSERT OR IGNORE INTO snapshot_constants VALUES (?, ?, ?, ?)",
+                        (sid, node.id, OPERATIONS[node.operation][2], digest),
+                    )
+            async with conn.execute(
+                "SELECT digest FROM snapshot_value_bindings WHERE snapshot_id=?", (sid,)
+            ) as cur:
+                await validate_value_references(conn, [r[0] for r in await cur.fetchall()])
+
+            cur = await conn.execute(
+                "UPDATE case_attempts SET snapshot_id=?, snapshot_published=1 "
+                "WHERE attempt_id=? AND snapshot_id IS NULL",
+                (sid, attempt_id),
+            )
+            if cur.rowcount != 1:
+                return False
+
+            committed_graph = to_write
+            return True
+
+        ok = await self._db.write(write)
+        if not ok or committed_graph is None:
+            return None
+        self._snapshot_node_counts[sid] = len(committed_graph.nodes)
+        return SnapshotRow(
+            snapshot_id=sid,
+            workflow_id=workflow_id,
+            graph=committed_graph,
+            created_ts=baseline.created_ts,
+            parent_snapshot_id=baseline.parent_snapshot_id,
+            case_id=case_id,
+        )
 
     async def get_snapshot(
         self, snapshot_id: str, *, for_display: bool = False
@@ -1362,6 +1768,8 @@ def topological_order(graph: WorkflowGraph) -> list[str]:
     order reproducible across runs on the same snapshot.
     """
 
+    from hololab.gateway.portals import portal_virtual_links
+
     node_ids = [n.id for n in graph.nodes]
     incoming: dict[str, set[str]] = {nid: set() for nid in node_ids}
     outgoing: dict[str, set[str]] = defaultdict(set)
@@ -1370,6 +1778,10 @@ def topological_order(graph: WorkflowGraph) -> list[str]:
         if e.source in incoming and e.target in incoming:
             incoming[e.target].add(e.source)
             outgoing[e.source].add(e.target)
+    for src_id, dst_id in portal_virtual_links(graph):
+        if src_id in incoming and dst_id in incoming:
+            incoming[dst_id].add(src_id)
+            outgoing[src_id].add(dst_id)
 
     ready: deque[str] = deque(sorted(nid for nid, ins in incoming.items() if not ins))
     ordered: list[str] = []
@@ -1392,14 +1804,20 @@ def execution_topological_order(graph: WorkflowGraph) -> list[str]:
     View edges describe observation, not data dependency.  Keeping this
     separate from :func:`topological_order` means canvas validation still
     catches malformed cycles while a sticker can never create a Job.
+    Conditional (``if``) nodes are kept while sorting so transitive data
+    dependencies through them are preserved, then omitted from the returned
+    task list because they execute as zero-copy routing rather than Jobs.
     """
 
     algorithms = {n.id for n in graph.nodes if is_task_node(n)}
+    routed_nodes = {
+        n.id for n in graph.nodes if is_task_node(n) or is_conditional(n) or is_portal(n)
+    }
     execution_graph = WorkflowGraph(
-        nodes=[n for n in graph.nodes if n.id in algorithms],
-        edges=[e for e in graph.edges if e.source in algorithms and e.target in algorithms],
+        nodes=[n for n in graph.nodes if n.id in routed_nodes],
+        edges=[e for e in graph.edges if e.source in routed_nodes and e.target in routed_nodes],
     )
-    return topological_order(execution_graph)
+    return [nid for nid in topological_order(execution_graph) if nid in algorithms]
 
 
 # ---------------------------------------------------------------------------
@@ -1565,6 +1983,16 @@ def effective_output_tags(
         from hololab.gateway.array_assemble import legacy, resolve
 
         return legacy(resolve(node, graph, node_by_id, packs_by_key))["tags"]
+    if node.kind == "intrinsic" and node.operation == "if":
+        from hololab.gateway.conditional import resolve_if_port_types
+
+        _, outs = resolve_if_port_types(node, graph, node_by_id, packs_by_key)
+        return list(outs.get(port_name, {}).get("tags", []))
+    if is_portal(node):
+        from hololab.gateway.portals import resolve_portal_port_types
+
+        _, outs = resolve_portal_port_types(node, graph, node_by_id, packs_by_key)
+        return list(outs.get(port_name, {}).get("tags", []))
 
     visited: set[tuple[str, str]] = set() if _visited is None else _visited
     key = (node.id, port_name)
@@ -1687,6 +2115,16 @@ def effective_output_dim_labels(
         from hololab.gateway.array_assemble import legacy, resolve
 
         return legacy(resolve(node, graph, node_by_id, packs_by_key))["dim_labels"]
+    if node.kind == "intrinsic" and node.operation == "if":
+        from hololab.gateway.conditional import resolve_if_port_types
+
+        _, outs = resolve_if_port_types(node, graph, node_by_id, packs_by_key)
+        return list(outs.get(port_name, {}).get("dim_labels", []))
+    if is_portal(node):
+        from hololab.gateway.portals import resolve_portal_port_types
+
+        _, outs = resolve_portal_port_types(node, graph, node_by_id, packs_by_key)
+        return list(outs.get(port_name, {}).get("dim_labels", []))
     visited = set() if _visited is None else set(_visited)
     key = (node.id, port_name)
     if key in visited:
@@ -1862,19 +2300,131 @@ def validate_snapshot(
     packs_by_key: dict[tuple[str, str], PackHandle],
     online_node_ids: set[str],
     packs_offered_by_node: dict[str, set[tuple[str, str]]],
+    target_node_id: str | None = None,
 ) -> list[ValidationIssue]:
     """Run every validation rule from ``docs/workflow-schema.md#validation-rules``.
 
     Empty list = OK. Non-empty = collect and return; caller renders 4xx.
+    When ``target_node_id`` is provided, checks global DAG validity plus the
+    target node and its incoming edges, matching a full validation filtered to
+    ``{"graph", f"node:{target_node_id}", *(f"edge:{e.id}" for incoming)}``.
     """
+
+    from hololab.constants import (
+        is_conditional,
+        is_constant,
+        is_portal,
+        is_portal_in,
+        is_portal_out,
+    )
+    from hololab.gateway.conditional import (
+        IF_FALSE_PORT,
+        IF_TRUE_PORT,
+        evaluate_if_node,
+        resolve_graph_routing,
+        resolve_graph_variables,
+    )
+    from hololab.gateway.port_type_ir import UnknownType
+    from hololab.gateway.portals import (
+        PORTAL_IN_PORT,
+        portal_out_reference_error,
+        portal_source_id,
+    )
 
     issues: list[ValidationIssue] = []
     node_by_id = {n.id: n for n in graph.nodes}
+    routing = resolve_graph_routing(graph, use_frozen=True)
+    aliases = alias_index(packs_by_key)
+    offered_counts_by_node: dict[str, dict[tuple[str, str], int]] = {}
+    for nid, offered_packs in packs_offered_by_node.items():
+        counts: dict[tuple[str, str], int] = defaultdict(int)
+        for p in offered_packs:
+            counts[package_key(*p)] += 1
+        offered_counts_by_node[nid] = counts
 
-    # Rules 1 + 2: pack exists on assigned node (views have neither).
-    for node in graph.nodes:
-        from hololab.constants import constant_value, is_constant
+    if target_node_id is not None:
+        from hololab.gateway.conditional import (
+            is_unselected_if_input_edge,
+            resolve_target_routing,
+        )
 
+        target_routing = (
+            resolve_target_routing(graph, target_node_id, base_routing=routing)
+            if target_node_id in routing.inactive_nodes
+            else routing
+        )
+        checked_ids: set[str] = {target_node_id} if target_node_id in node_by_id else set()
+        # Include any IF and portal nodes feeding into target_node_id (transitively) so
+        # condition errors, broken portal refs, or unconnected inputs surface clearly.
+        stack = list(checked_ids)
+        while stack:
+            cur_id = stack.pop()
+            cur_node = node_by_id.get(cur_id)
+            if cur_node is not None and is_portal_out(cur_node):
+                src_portal_id = portal_source_id(cur_node)
+                if (
+                    src_portal_id
+                    and src_portal_id in node_by_id
+                    and src_portal_id not in checked_ids
+                ):
+                    checked_ids.add(src_portal_id)
+                    stack.append(src_portal_id)
+            for e in graph.edges:
+                if e.target == cur_id and not is_unselected_if_input_edge(
+                    graph, target_routing, e, node_by_id=node_by_id
+                ):
+                    src = node_by_id.get(e.source)
+                    if (
+                        src is not None
+                        and (is_conditional(src) or is_portal(src))
+                        and src.id not in checked_ids
+                    ):
+                        checked_ids.add(src.id)
+                        stack.append(src.id)
+        nodes_to_check = [node_by_id[nid] for nid in checked_ids if nid in node_by_id]
+    else:
+        target_routing = routing
+        nodes_to_check = [n for n in graph.nodes if n.id not in routing.inactive_nodes]
+
+    checked_node_ids = {n.id for n in nodes_to_check}
+
+    def _portal_out_has_consumer(portal_out_id: str) -> bool:
+        if target_node_id is not None:
+            return portal_out_id != target_node_id and portal_out_id in checked_node_ids
+        return any(
+            e.source == portal_out_id
+            and e.id not in routing.inactive_edges
+            and e.target in node_by_id
+            for e in graph.edges
+        )
+
+    # Rules 1 + 2: pack exists on assigned node (views, constants, portals, and IF have neither).
+    for node in nodes_to_check:
+        from hololab.constants import constant_value
+
+        if is_portal_in(node):
+            continue
+        if is_portal_out(node):
+            ref_err = portal_out_reference_error(
+                node, node_by_id, require_bound=_portal_out_has_consumer(node.id)
+            )
+            if ref_err:
+                issues.append(ValidationIssue(where=f"node:{node.id}", message=ref_err))
+            continue
+
+        if is_conditional(node):
+            decision = target_routing.decisions.get(node.id)
+            if decision is None:
+                resolved_vars, declared_vars = resolve_graph_variables(graph)
+                decision = evaluate_if_node(node, graph, resolved_vars, declared_vars)
+            if decision.status != "resolved":
+                issues.append(
+                    ValidationIssue(
+                        where=f"node:{node.id}",
+                        message=decision.error or "IF 条件表达式无效",
+                    )
+                )
+            continue
         if is_constant(node):
             try:
                 constant_value(node.operation, node.params)
@@ -1884,21 +2434,16 @@ def validate_snapshot(
         if not is_algorithm_node(node):
             continue
         key = package_key(node.algorithm_name, node.algorithm_version)
-        if node.kind != "intrinsic":
-            matches = {
-                p
-                for p in packs_offered_by_node.get(node.assigned_node_id, set())
-                if package_key(*p) == key
-            }
-            if len(matches) > 1:
-                issues.append(
-                    ValidationIssue(
-                        where=f"node:{node.id}",
-                        message=f"ambiguous package aliases for {key[0]}@{key[1]}",
-                    )
+        node_offered = offered_counts_by_node.get(node.assigned_node_id or "", {})
+        if node.kind != "intrinsic" and node_offered.get(key, 0) > 1:
+            issues.append(
+                ValidationIssue(
+                    where=f"node:{node.id}",
+                    message=f"ambiguous package aliases for {key[0]}@{key[1]}",
                 )
-                continue
-        if node.kind != "intrinsic" and key not in alias_index(packs_by_key):
+            )
+            continue
+        if node.kind != "intrinsic" and key not in aliases:
             issues.append(
                 ValidationIssue(
                     where=f"node:{node.id}",
@@ -1922,8 +2467,7 @@ def validate_snapshot(
                 )
             )
             continue
-        offered = {package_key(*p) for p in packs_offered_by_node.get(node.assigned_node_id, set())}
-        if node.kind != "intrinsic" and key not in offered:
+        if node.kind != "intrinsic" and key not in node_offered:
             issues.append(
                 ValidationIssue(
                     where=f"node:{node.id}",
@@ -1934,7 +2478,7 @@ def validate_snapshot(
                 )
             )
 
-    for node in graph.nodes:
+    for node in nodes_to_check:
         if node.kind == "intrinsic" and node.operation == "array-assemble":
             from hololab.gateway.array_assemble import resolve
 
@@ -1950,8 +2494,28 @@ def validate_snapshot(
         issues.append(ValidationIssue(where="graph", message=str(exc)))
 
     # Rules 4 + 5: edge endpoints resolve, tag compatibility.
+    if target_node_id is not None:
+        from hololab.gateway.conditional import is_unselected_if_input_edge
+
+        edges_to_check = [
+            e
+            for e in graph.edges
+            if e.target in checked_node_ids
+            and not is_unselected_if_input_edge(graph, target_routing, e, node_by_id=node_by_id)
+        ]
+    else:
+        edges_to_check = [e for e in graph.edges if e.id not in routing.inactive_edges]
+    resolved_types_cache: dict[str, Any] = {}
+
+    def _port_types(n, pack):
+        cached = resolved_types_cache.get(n.id)
+        if cached is None:
+            cached, _ = resolved_port_types(n, pack, graph, node_by_id, packs_by_key)
+            resolved_types_cache[n.id] = cached
+        return cached
+
     incoming_edges: dict[tuple[str, str], list[str]] = defaultdict(list)
-    for edge in graph.edges:
+    for edge in edges_to_check:
         src = node_by_id.get(edge.source)
         tgt = node_by_id.get(edge.target)
         if src is None or tgt is None:
@@ -1980,7 +2544,7 @@ def validate_snapshot(
                         where=f"edge:{edge.id}", message="view target handle must be 'in'"
                     )
                 )
-            if not is_algorithm_node(src):
+            if not is_algorithm_node(src) or is_portal_in(src):
                 issues.append(
                     ValidationIssue(
                         where=f"edge:{edge.id}",
@@ -1992,6 +2556,22 @@ def validate_snapshot(
         if src.kind == "view":
             issues.append(
                 ValidationIssue(where=f"edge:{edge.id}", message="view nodes have no output ports")
+            )
+            continue
+        if is_portal_in(src):
+            issues.append(
+                ValidationIssue(
+                    where=f"edge:{edge.id}",
+                    message="传送门入口没有输出端口，请使用传送门出口引用该入口",  # noqa: RUF001
+                )
+            )
+            continue
+        if is_portal_out(tgt):
+            issues.append(
+                ValidationIssue(
+                    where=f"edge:{edge.id}",
+                    message="传送门出口没有输入端口，请通过选择入口节点建立引用",  # noqa: RUF001
+                )
             )
             continue
         src_pack = port_view(src, packs_by_key)
@@ -2024,8 +2604,8 @@ def validate_snapshot(
         tgt_in = tgt_pack.inputs[edge.targetHandle]
         # Compare structured aggregate values. Broadcasting preserves the
         # invocation declaration rather than relaxing its required shape.
-        source_types, _ = resolved_port_types(src, src_pack, graph, node_by_id, packs_by_key)
-        target_types, _ = resolved_port_types(tgt, tgt_pack, graph, node_by_id, packs_by_key)
+        source_types = _port_types(src, src_pack)
+        target_types = _port_types(tgt, tgt_pack)
         source_type = source_types.outputs[edge.sourceHandle].views.aggregate
         target_type = target_types.inputs[edge.targetHandle].views.aggregate
         from hololab.gateway.port_type_ir import ArrayType, UnionType, mapped_union_matches
@@ -2060,6 +2640,29 @@ def validate_snapshot(
                 require_axis_label_match=tgt_in.require_axis_label_match,
             )
         if not matches_type:
+            if isinstance(source_type, UnknownType) and is_portal_out(src):
+                ref_err = portal_out_reference_error(src, node_by_id, require_bound=True)
+                if ref_err:
+                    msg = ref_err
+                elif source_type.reason == "portal-cycle":
+                    msg = f"传送门 {src.id} 存在循环引用"
+                else:
+                    src_pid = portal_source_id(src)
+                    msg = f"传送门入口 {src_pid!r} 未连接有效上游输入"
+                issues.append(ValidationIssue(where=f"edge:{edge.id}", message=msg))
+                incoming_edges[(edge.target, edge.targetHandle)].append(edge.id)
+                continue
+            if isinstance(source_type, UnknownType) and is_conditional(src):
+                decision = routing.decisions.get(src.id)
+                if decision is not None and decision.status != "resolved" and decision.error:
+                    msg = f"IF 节点 {src.id} 条件错误：{decision.error}"  # noqa: RUF001
+                elif decision is not None and decision.selected_port:
+                    msg = f"IF 节点 {src.id} 选中分支 {decision.selected_port!r} 未连接有效上游输入"
+                else:
+                    msg = f"IF 节点 {src.id} 输出类型无法解析"
+                issues.append(ValidationIssue(where=f"edge:{edge.id}", message=msg))
+                incoming_edges[(edge.target, edge.targetHandle)].append(edge.id)
+                continue
             src_arr = source_type.kind == "array"
             tgt_arr = target_type.kind == "array"
             reason = (
@@ -2074,8 +2677,77 @@ def validate_snapshot(
         incoming_edges[(edge.target, edge.targetHandle)].append(edge.id)
 
     # Rule 6: required inputs wired exactly once.
-    for node in graph.nodes:
+    for node in nodes_to_check:
         if node.kind == "comment":
+            continue
+        if is_portal_out(node):
+            continue
+        if is_portal_in(node):
+            all_portal_in: dict[str, list[str]] = defaultdict(list)
+            for edge in graph.edges:
+                if edge.target == node.id:
+                    all_portal_in[edge.targetHandle].append(edge.id)
+            for port_name, wires in all_portal_in.items():
+                if port_name != PORTAL_IN_PORT:
+                    issues.append(
+                        ValidationIssue(
+                            where=f"node:{node.id}",
+                            message=f"传送门入口不支持输入端口 {port_name!r}（仅支持 '{PORTAL_IN_PORT}'）",  # noqa: RUF001
+                        )
+                    )
+                elif len(wires) > 1:
+                    issues.append(
+                        ValidationIssue(
+                            where=f"node:{node.id}",
+                            message=f"input {port_name!r} has {len(wires)} incoming edges (exactly one is allowed)",
+                        )
+                    )
+            used_by_active_out = any(
+                is_portal_out(other)
+                and portal_source_id(other) == node.id
+                and _portal_out_has_consumer(other.id)
+                for other in nodes_to_check
+            )
+            if used_by_active_out and not all_portal_in.get(PORTAL_IN_PORT):
+                issues.append(
+                    ValidationIssue(
+                        where=f"node:{node.id}",
+                        message=f"传送门入口 {node.id!r} 未连接上游输入",
+                    )
+                )
+            continue
+        if is_conditional(node):
+            all_if_in: dict[str, list[str]] = defaultdict(list)
+            for edge in graph.edges:
+                if edge.target == node.id:
+                    all_if_in[edge.targetHandle].append(edge.id)
+            for port_name, wires in all_if_in.items():
+                if port_name not in (IF_TRUE_PORT, IF_FALSE_PORT):
+                    issues.append(
+                        ValidationIssue(
+                            where=f"node:{node.id}",
+                            message=(
+                                f"IF 节点不支持输入端口 {port_name!r}（仅支持 'true' / 'false'）"  # noqa: RUF001
+                            ),
+                        )
+                    )
+                elif len(wires) > 1:
+                    issues.append(
+                        ValidationIssue(
+                            where=f"node:{node.id}",
+                            message=f"input {port_name!r} has {len(wires)} incoming edges (exactly one is allowed)",
+                        )
+                    )
+            decision = routing.decisions.get(node.id)
+            if decision is not None and decision.status == "resolved" and decision.selected_port:
+                selected_wires = all_if_in.get(decision.selected_port, [])
+                if not selected_wires:
+                    issues.append(
+                        ValidationIssue(
+                            where=f"node:{node.id}",
+                            message=f"IF 节点选中分支 {decision.selected_port!r} 未连接输入",
+                        )
+                    )
             continue
         if node.kind == "view":
             wires = incoming_edges.get((node.id, "in"), [])
@@ -2144,6 +2816,8 @@ def downstream_closure(graph: WorkflowGraph, start_id: str) -> set[str]:
 
 def downstream_closures(graph: WorkflowGraph, start_ids: set[str]) -> set[str]:
     """Union of individual downstream closures using one adjacency index."""
+    from hololab.gateway.portals import portal_virtual_links
+
     if not start_ids:
         return set()
     node_ids = {n.id for n in graph.nodes if is_algorithm_node(n)}
@@ -2154,6 +2828,9 @@ def downstream_closures(graph: WorkflowGraph, start_ids: set[str]) -> set[str]:
     for e in graph.edges:
         if e.source in node_ids and e.target in node_ids:
             outgoing[e.source].append(e.target)
+    for src_id, dst_id in portal_virtual_links(graph):
+        if src_id in node_ids and dst_id in node_ids:
+            outgoing[src_id].append(dst_id)
     seen: set[str] = set()
     stack = list(roots)
     while stack:
@@ -2198,6 +2875,15 @@ def _mermaid_labels(graph: WorkflowGraph) -> dict[str, str]:
     by_algo: dict[str, int] = {}
     labels: dict[str, str] = {}
     for n in graph.nodes:
+        if is_portal_in(n):
+            labels[n.id] = f"portal-in:{n.id}"
+            continue
+        if is_portal_out(n):
+            from hololab.gateway.portals import portal_source_id
+
+            pid = portal_source_id(n)
+            labels[n.id] = f"portal-out({pid or 'unbound'}):{n.id}"
+            continue
         base = n.title or n.algorithm_name or ("comment" if n.kind == "comment" else "view")
         seen = by_algo.get(base, 0)
         by_algo[base] = seen + 1
@@ -2220,7 +2906,14 @@ def _topology_text(graph: WorkflowGraph, labels: dict[str, str]) -> str:
     this is uglier but unambiguous, and agents don't need pretty output.
     """
 
-    if not graph.edges:
+    from hololab.gateway.portals import portal_virtual_links
+
+    portal_links = [
+        (src_id, dst_id)
+        for src_id, dst_id in portal_virtual_links(graph)
+        if src_id in labels and dst_id in labels
+    ]
+    if not graph.edges and not portal_links:
         if not graph.nodes:
             return ""
         # Standalone nodes — just list them.
@@ -2232,7 +2925,7 @@ def _topology_text(graph: WorkflowGraph, labels: dict[str, str]) -> str:
     # still in the array (race, partial save, or legacy import).
     # topological_order already guards this way (line 414); we mirror it here.
     valid_edges = [e for e in graph.edges if e.source in labels and e.target in labels]
-    if not valid_edges:
+    if not valid_edges and not portal_links:
         # All edges are dangling — fall back to isolated-node listing.
         return "\n".join(f"[isolated] {labels[n.id]}" for n in graph.nodes)
 
@@ -2243,8 +2936,8 @@ def _topology_text(graph: WorkflowGraph, labels: dict[str, str]) -> str:
         outgoing[e.source].append(e)
         incoming[e.target].append(e)
 
-    # If every node has in-degree ≤ 1 and out-degree ≤ 1 → true linear chain.
-    is_linear = all(
+    # If every node has in-degree ≤ 1 and out-degree ≤ 1 (and no portals) → true linear chain.
+    is_linear = not portal_links and all(
         len(incoming.get(n.id, [])) <= 1 and len(outgoing.get(n.id, [])) <= 1 for n in graph.nodes
     )
 
@@ -2293,6 +2986,8 @@ def _topology_text(graph: WorkflowGraph, labels: dict[str, str]) -> str:
             f"{labels.get(e.source, e.source)}[{e.sourceHandle}] "
             f"→ {labels.get(e.target, e.target)}[{e.targetHandle}]"
         )
+    for src_id, dst_id in portal_links:
+        lines.append(f"{labels.get(src_id, src_id)}[portal] ⇢ {labels.get(dst_id, dst_id)}[out]")
     return "\n".join(lines)
 
 
@@ -2365,6 +3060,14 @@ def resolved_port_types(
         from hololab.gateway.array_assemble import resolved_ports
 
         return resolved_ports(node, graph, node_by_id, packs_by_key)
+    if node.kind == "intrinsic" and node.operation == "if":
+        from hololab.gateway.conditional import resolve_if_port_types
+
+        return resolve_if_port_types(node, graph, node_by_id, packs_by_key)
+    if is_portal(node):
+        from hololab.gateway.portals import resolve_portal_port_types
+
+        return resolve_portal_port_types(node, graph, node_by_id, packs_by_key)
     outputs = _effective_output_fields(node, pack, graph, node_by_id, packs_by_key)
     fanout = pack.arrayable and node.arrayed_toggle
     groups = {}
@@ -2495,7 +3198,7 @@ def agent_graph_dict(
                 types, legacy_outputs = resolved_port_types(n, pack, graph, by_id, packs_by_key)
                 d["resolved_outputs"] = legacy_outputs
                 d["port_types"] = types.model_dump()
-        from hololab.constants import constant_value, is_constant
+        from hololab.constants import constant_value, is_conditional, is_constant
 
         if is_constant(n):
             try:
@@ -2503,7 +3206,34 @@ def agent_graph_dict(
                 d["constant"] = {"status": "ready", "digest": digest, "value": value}
             except ValueError as exc:
                 d["constant"] = {"status": "invalid", "error": str(exc)}
-        if latest_runs is not None and not is_constant(n):
+        if is_conditional(n):
+            from hololab.gateway.conditional import (
+                evaluate_if_node,
+                resolve_graph_routing,
+                resolve_graph_variables,
+            )
+
+            routing = resolve_graph_routing(graph, use_frozen=True)
+            decision = routing.decisions.get(n.id)
+            if decision is None:
+                resolved_vars, declared_vars = resolve_graph_variables(graph)
+                decision = evaluate_if_node(n, graph, resolved_vars, declared_vars)
+            d["conditional"] = {
+                **decision.to_dict(),
+                "active": n.id in routing.active_nodes,
+            }
+        if is_portal(n):
+            from hololab.gateway.conditional import resolve_graph_routing
+            from hololab.gateway.portals import describe_portal_node
+
+            routing = resolve_graph_routing(graph, use_frozen=True)
+            d["portal"] = describe_portal_node(n, graph, routing=routing, node_by_id=by_id)
+        if (
+            latest_runs is not None
+            and not is_constant(n)
+            and not is_conditional(n)
+            and not is_portal(n)
+        ):
             # Explicit ``None`` on absence so the field is always present
             # on the wire — agents can then rely on ``node.latest_run``
             # existing without a ``hasattr``/``in`` dance.
@@ -2755,9 +3485,11 @@ async def latest_runs_for_workflow(
             rows = await cur.fetchall()
 
     if graph is not None:
-        from hololab.constants import is_constant
+        from hololab.constants import is_conditional, is_constant
 
-        visible_slots = {node.id for node in graph.nodes if not is_constant(node)}
+        visible_slots = {
+            node.id for node in graph.nodes if not is_constant(node) and not is_conditional(node)
+        }
         rows = [row for row in rows if row[0] in visible_slots]
 
     with phase("workflow_handle_lookup"):
@@ -2903,8 +3635,10 @@ async def latest_runs_for_snapshot(
     return out
 
 
-def freeze_parameter_pins(graph: WorkflowGraph, catalog: list[dict[str, Any]]) -> WorkflowGraph:
-    """Freeze defaults without mutating the editable draft or explicit overrides."""
+def frozen_parameter_pins(
+    graph: WorkflowGraph, catalog: list[dict[str, Any]]
+) -> dict[str, list[str]]:
+    """Compute explicit and default parameter pins without mutating the input."""
     pins = {key: list(names) for key, names in graph.pinned_params.items()}
     packs = {package_key(pack["name"], pack["version"]): pack for pack in catalog}
     from hololab.constants import is_constant
@@ -2950,4 +3684,11 @@ def freeze_parameter_pins(graph: WorkflowGraph, catalog: list[dict[str, Any]]) -
             ):
                 defaults = [name for name in params if name in defaults or name in group]
             pins[key] = defaults
-    return graph.model_copy(update={"pinned_params": pins}, deep=True)
+    return pins
+
+
+def freeze_parameter_pins(graph: WorkflowGraph, catalog: list[dict[str, Any]]) -> WorkflowGraph:
+    """Freeze defaults without mutating the editable draft or explicit overrides."""
+    return graph.model_copy(
+        update={"pinned_params": frozen_parameter_pins(graph, catalog)}, deep=True
+    )
