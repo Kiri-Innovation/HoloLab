@@ -474,3 +474,244 @@ def test_rgb_resolution_mismatch_and_multicam_budget_and_depth_invalidation(tmp_
                 )
             )
             assert np.allclose(pts2[0][1:4], [0.0, 0.0, 5.0], atol=1e-5)
+
+
+def test_real_ray_depth_sdk_end_to_end_both_encodings_crop_rgb_and_c4dep_invalidation(
+    tmp_path, monkeypatch
+):
+    """End-to-end test against the REAL colmap4d.ray_depth SDK (zero mocks)."""
+    pytest.importorskip("colmap4d.preview")
+    rd = pytest.importorskip("colmap4d.ray_depth")
+    pm_mod = pytest.importorskip("colmap4d.point_map")
+    monkeypatch.setenv("HOLOLAB_HOME", str(tmp_path / "node-state"))
+    library_identity.cache_clear()
+
+    # 3 frames (first=1, middle=2, last=3) with non-trivial poses:
+    # Frame 1: z_normalized + z_depth, identity pose, identity PixelDomain (6x4)
+    # Frame 2: unit_xyz + ray_distance, 90 deg Z rotation + translation, cropped PixelDomain on 12x8 source RGB
+    # Frame 3: z_normalized + z_depth, shifted translation, identity PixelDomain (6x4)
+    s = math.sqrt(0.5)
+    poses = [
+        (1, [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0], "f1.png"),
+        (2, [s, 0.0, 0.0, s], [1.0, 2.0, 3.0], "f2.png"),
+        (3, [1.0, 0.0, 0.0, 0.0], [-2.0, 0.5, -1.0], "f3.png"),
+    ]
+    times = {1: 0, 2: 80_000_000, 3: 160_000_000}
+
+    # Build RGB images: f1 & f3 are 6x4; f2 is 12x8 with distinct right-bottom crop quadrant
+    img1 = np.zeros((4, 6, 3), dtype=np.uint8)
+    for y in range(4):
+        for x in range(6):
+            img1[y, x] = [50, y * 40, x * 30]
+    img2 = np.zeros((8, 12, 3), dtype=np.uint8)
+    img2[:4, :6] = [10, 10, 10]
+    img2[4:8, 6:12] = [200, 100, 50]  # crop region: x in [6,12), y in [4,8)
+    img3 = np.full((4, 6, 3), [33, 66, 99], dtype=np.uint8)
+
+    root = tmp_path / "w" / "wf" / "real_rd"
+    sparse = _write_minimal_colmap_model(
+        root,
+        poses=poses,
+        times=times,
+        points3d_count=0,
+        width=6,
+        height=4,
+        rgb_images={"f1.png": img1, "f2.png": img2, "f3.png": img3},
+    )
+    # Update camera 2 source dimensions to 12x8 to match cropped PixelDomain
+    (sparse / "cameras.txt").write_text(
+        "1 PINHOLE 6 4 10.0 10.0 3.0 2.0\n"
+        "2 PINHOLE 12 8 20.0 20.0 6.0 4.0\n"
+        "3 PINHOLE 6 4 10.0 10.0 3.0 2.0\n",
+        encoding="utf-8",
+    )
+
+    # Also write a legacy point_map for frame 1 to prove ray_grid_depth takes precedence over point_map!
+    pm_mod.write_point_map(sparse, 1, np.ones((4, 6, 3), dtype="<f4"), meters_per_unit=1.0)
+
+    # Construct real camera-local XYZ grids and decompose via real SDK local_xyz_to_ray_depth
+    gt_local: dict[int, np.ndarray] = {}
+    for iid in (1, 2, 3):
+        xyz = np.zeros((4, 6, 3), dtype=np.float32)
+        for y in range(4):
+            for x in range(6):
+                z = float(iid + 1.0) + 0.05 * x + 0.02 * y
+                xyz[y, x] = [(x - 2.5) * 0.2 * z, (y - 1.5) * 0.2 * z, z]
+        gt_local[iid] = xyz
+
+    # Frame 1: z_normalized + z_depth with 1 invalid pixel at (0, 0)
+    mask1 = np.ones((4, 6), dtype=bool)
+    mask1[0, 0] = False
+    r1, d1, v1, _ = rd.local_xyz_to_ray_depth(
+        gt_local[1], ray_encoding="z_normalized", depth_kind="z_depth", valid_mask=mask1
+    )
+    dom1 = rd.PixelDomain.identity(6, 4)
+    rd.write_ray_grid(
+        sparse,
+        ray_grid_id="cam_1",
+        binding=rd.RayGridBinding(scope="camera", camera_id=1),
+        pixel_domain=dom1,
+        rays=r1,
+        ray_encoding="z_normalized",
+        valid_mask=v1,
+    )
+    rd.write_depth_map(
+        sparse,
+        image_id=1,
+        camera_id=1,
+        ray_grid_id="cam_1",
+        depth_kind="z_depth",
+        pixel_domain=dom1,
+        values=d1,
+        valid_mask=v1,
+    )
+
+    # Frame 2: unit_xyz + ray_distance + cropped PixelDomain on 12x8 source RGB
+    r2, d2, v2, _ = rd.local_xyz_to_ray_depth(
+        gt_local[2], ray_encoding="unit_xyz", depth_kind="ray_distance"
+    )
+    dom2 = rd.PixelDomain.cropped_and_resized(
+        6, 4, 12, 8, crop_x=6.0, crop_y=4.0, crop_w=6.0, crop_h=4.0
+    )
+    rd.write_ray_grid(
+        sparse,
+        ray_grid_id="cam_2_crop",
+        binding=rd.RayGridBinding(scope="image", camera_id=2, image_id=2),
+        pixel_domain=dom2,
+        rays=r2,
+        ray_encoding="unit_xyz",
+    )
+    rd.write_depth_map(
+        sparse,
+        image_id=2,
+        camera_id=2,
+        ray_grid_id="cam_2_crop",
+        depth_kind="ray_distance",
+        pixel_domain=dom2,
+        values=d2,
+        valid_mask=v2,
+    )
+
+    # Frame 3: z_normalized + z_depth
+    r3, d3, _v3, _ = rd.local_xyz_to_ray_depth(
+        gt_local[3], ray_encoding="z_normalized", depth_kind="z_depth"
+    )
+    dom3 = rd.PixelDomain.identity(6, 4)
+    rd.write_ray_grid(
+        sparse,
+        ray_grid_id="cam_3",
+        binding=rd.RayGridBinding(scope="camera", camera_id=3),
+        pixel_domain=dom3,
+        rays=r3,
+        ray_encoding="z_normalized",
+    )
+    rd.write_depth_map(
+        sparse,
+        image_id=3,
+        camera_id=3,
+        ray_grid_id="cam_3",
+        depth_kind="z_depth",
+        pixel_domain=dom3,
+        values=d3,
+    )
+
+    with (
+        patch.object(rd, "read_image_ray_depth", wraps=rd.read_image_ray_depth) as spy_read,
+        TestClient(create_fileserver_app(workspace_root=tmp_path)) as http,
+    ):
+        # 1) metadata uses zero-dep manifests ONLY (0 binary .c4ray/.c4dep reads!), prefers ray_grid_depth over point_map
+        meta = http.get("/_format/colmap4d/w/wf/real_rd?part=metadata").json()["result"]
+        assert meta["point_source"] == "ray_grid_depth"
+        assert meta["points3d_count"] == 0
+        assert meta["dense_image_count"] == 3
+        assert meta["dense_sources"] == ["ray_grid_depth", "point_map"]
+        assert spy_read.call_count == 0
+
+        # 2) First, middle, last frame reconstruction + exact coordinates, colors, real times
+        for iid, expected_t, expected_count in [
+            (1, 0, 23),
+            (2, 80_000_000, 24),
+            (3, 160_000_000, 24),
+        ]:
+            r = http.get(
+                f"/_format/colmap4d/w/wf/real_rd?part=frame&image_ids={iid}&max_points=100"
+            )
+            assert r.status_code == 200, r.text
+            res = r.json()["result"]
+            assert res["source"] == "ray_grid_depth"
+            assert res["shown"] == expected_count
+            assert res["timed_points"] == expected_count
+            assert res["color_source"] == "images"
+
+            by_name = {f["name"]: base64.b64decode(f["base64"]) for f in res["files"]}
+            pts = _decode_points3d_bin(by_name["points3D.bin"])
+            pt_times = _decode_points_t_bin(by_name["points_t.bin"])
+            assert set(pt_times.values()) == {expected_t}
+
+            # Verify exact world XYZ & RGB
+            if iid == 1:
+                # pixel (x=1, y=0) is index 0 because (0, 0) is masked invalid
+                assert np.allclose(pts[0][1:4], gt_local[1][0, 1], atol=1e-5)
+                assert pts[0][4:7] == (50, 0, 30)
+            elif iid == 2:
+                # Cropped PixelDomain maps into right-bottom quadrant [200, 100, 50]
+                assert pts[0][4:7] == (200, 100, 50)
+                expected_w2 = rd.local_xyz_to_world_xyz(
+                    gt_local[2][0, 0], [s, 0.0, 0.0, s], [1.0, 2.0, 3.0]
+                )
+                assert np.allclose(pts[0][1:4], expected_w2, atol=1e-4)
+            else:
+                expected_w3 = rd.local_xyz_to_world_xyz(
+                    gt_local[3][0, 0], [1.0, 0.0, 0.0, 0.0], [-2.0, 0.5, -1.0]
+                )
+                assert np.allclose(pts[0][1:4], expected_w3, atol=1e-5)
+                assert pts[0][4:7] == (33, 66, 99)
+
+        assert spy_read.call_count == 3
+
+        # 3) Cache hit on frame 2 does not call SDK again
+        r2_hit = http.get("/_format/colmap4d/w/wf/real_rd?part=frame&image_ids=2&max_points=100")
+        assert r2_hit.status_code == 200
+        assert spy_read.call_count == 3
+
+        # 4) Updating frame 2's .c4dep binary file in place invalidates ONLY frame 2 (not frame 1!)
+        d2_new = d2 + 10.0
+        rd.write_depth_map_file(
+            sparse / "depth_maps" / "image_2.c4dep",
+            image_id=2,
+            camera_id=2,
+            ray_grid_id="cam_2_crop",
+            depth_kind="ray_distance",
+            values=d2_new,
+            valid_mask=v2,
+        )
+        r1_still_hit = http.get(
+            "/_format/colmap4d/w/wf/real_rd?part=frame&image_ids=1&max_points=100"
+        )
+        assert r1_still_hit.status_code == 200
+        assert spy_read.call_count == 3  # Frame 1 stayed cached!
+
+        r2_updated = http.get(
+            "/_format/colmap4d/w/wf/real_rd?part=frame&image_ids=2&max_points=100"
+        )
+        assert r2_updated.status_code == 200
+        assert spy_read.call_count == 4  # Frame 2 recomputed!
+        assert r2_updated.content != r2_hit.content
+
+        # 5) Rewriting depth_maps.json manifest also safely invalidates cached frames.
+        rd.write_depth_map(
+            sparse,
+            image_id=2,
+            camera_id=2,
+            ray_grid_id="cam_2_crop",
+            depth_kind="ray_distance",
+            pixel_domain=dom2,
+            values=d2_new + 1.0,
+            valid_mask=v2,
+        )
+        r2_manifest_updated = http.get(
+            "/_format/colmap4d/w/wf/real_rd?part=frame&image_ids=2&max_points=100"
+        )
+        assert r2_manifest_updated.status_code == 200
+        assert spy_read.call_count == 5
+        assert r2_manifest_updated.content != r2_updated.content

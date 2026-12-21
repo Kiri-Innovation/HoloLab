@@ -31,7 +31,18 @@ _MAX_FRAME_POINTS = 200_000
 _DEFAULT_FALLBACK_RGB = (200, 200, 200)
 
 _DENSE_SIDE_PREFIXES = ("ray_grid", "ray_depth", "depth_map", "point_map")
-_DENSE_FILE_EXTS = (".npy", ".npz", ".png", ".tif", ".tiff", ".exr", ".bin", ".json")
+_DENSE_FILE_EXTS = (
+    ".c4ray",
+    ".c4dep",
+    ".npy",
+    ".npz",
+    ".png",
+    ".tif",
+    ".tiff",
+    ".exr",
+    ".bin",
+    ".json",
+)
 
 DenseSourceKind = Literal["ray_grid_depth", "point_map", "none"]
 
@@ -180,6 +191,8 @@ def _dir_has_ray_depth_markers(sparse: Path) -> bool:
 def _probe_ray_depth(library, sparse: Path) -> tuple[bool, int | None, str | None]:
     """Probe whether ``sparse`` has readable ``ray_grid + depth_map`` via SDK.
 
+    Uses zero-dep ``colmap4d.ray_depth.load_ray_depth_manifests`` when available so
+    ``part=metadata`` stays O(1) without decoding binary ``.c4ray``/``.c4dep`` arrays.
     Returns ``(available, indexed_count_or_None, diagnostic_error_or_None)``.
     """
     rd = _import_optional_module("colmap4d.ray_depth")
@@ -193,37 +206,34 @@ def _probe_ray_depth(library, sparse: Path) -> tuple[bool, int | None, str | Non
             )
         return False, None, None
 
-    # Prefer an explicit SDK index reader when available.
-    for index_fn_name in ("read_ray_depth_index", "read_depth_map_index", "read_index"):
-        index_fn = getattr(rd, index_fn_name, None)
-        if callable(index_fn):
-            try:
-                index = index_fn(sparse)
-            except FileNotFoundError:
-                return False, None, None
-            except Exception as exc:
-                return False, None, f"Invalid ray_grid/depth_map index: {exc}"
-            if isinstance(index, dict):
-                images = index.get("images")
-                if isinstance(images, dict) and len(images) > 0:
-                    return True, len(images), None
-                if isinstance(images, list) and len(images) > 0:
-                    return True, len(images), None
-                return False, 0, None
+    load_manifests = getattr(rd, "load_ray_depth_manifests", None)
+    if callable(load_manifests):
+        ray_json_name = getattr(rd, "RAY_GRIDS_JSON", "ray_grids.json")
+        dep_json_name = getattr(rd, "DEPTH_MAPS_JSON", "depth_maps.json")
+        has_ray_json = (sparse / ray_json_name).exists()
+        has_dep_json = (sparse / dep_json_name).exists()
+        if not has_ray_json and not has_dep_json:
+            return False, None, None
+        try:
+            manifests = load_manifests(sparse)
+        except Exception as exc:
+            return False, None, f"Invalid {ray_json_name}/{dep_json_name}: {exc}"
+        depth_maps = getattr(manifests, "depth_maps", {}) or {}
+        ray_grids = getattr(manifests, "ray_grids", {}) or {}
+        if not depth_maps:
+            return False, 0, None
+        ref_grids = {meta.ray_grid_id for meta in depth_maps.values()}
+        missing_grids = sorted(rg_id for rg_id in ref_grids if rg_id not in ray_grids)
+        if len(missing_grids) == len(ref_grids):
+            return (
+                False,
+                len(depth_maps),
+                f"{dep_json_name} references missing ray_grid_id(s) {missing_grids[:3]} "
+                f"in {ray_json_name}",
+            )
+        return True, len(depth_maps), None
 
-    for list_fn_name in ("list_ray_depth_image_ids", "list_depth_image_ids"):
-        list_fn = getattr(rd, list_fn_name, None)
-        if callable(list_fn):
-            try:
-                ids = list(list_fn(sparse))
-            except FileNotFoundError:
-                return False, None, None
-            except Exception as exc:
-                return False, None, f"Invalid ray_grid/depth_map listing: {exc}"
-            return (len(ids) > 0), len(ids), None
-
-    # Fallback probe using ONLY the guaranteed contract function:
-    # read_image_ray_depth(model_dir, image_id) on the first registered image.
+    # Fallback probe for minimal stubs exposing only read_image_ray_depth(model_dir, image_id).
     read_fn = getattr(rd, "read_image_ray_depth", None)
     if not callable(read_fn):
         return (
@@ -355,7 +365,14 @@ def _camera_local_to_world(xyz_cam, qvec: list[float], tvec: list[float], np_mod
 
 
 def _depth_hw(depth: Any) -> tuple[int, int]:
-    """Extract ``(height, width)`` from a depth array or SDK depth descriptor."""
+    """Extract ``(height, width)`` from a ``DepthMap`` or raw depth array."""
+    meta = getattr(depth, "meta", None)
+    pixel_domain = getattr(meta, "pixel_domain", None) if meta is not None else None
+    if pixel_domain is not None:
+        ph = getattr(pixel_domain, "height", None)
+        pw = getattr(pixel_domain, "width", None)
+        if isinstance(ph, int) and isinstance(pw, int) and ph > 0 and pw > 0:
+            return ph, pw
     shape = getattr(depth, "shape", None)
     if isinstance(shape, tuple) and len(shape) >= 2:
         h, w = int(shape[0]), int(shape[1])
@@ -365,7 +382,7 @@ def _depth_hw(depth: Any) -> tuple[int, int]:
     width = getattr(depth, "width", None)
     if isinstance(height, int) and isinstance(width, int) and height > 0 and width > 0:
         return height, width
-    for attr in ("depth", "values", "data", "array"):
+    for attr in ("values", "depth", "data", "array"):
         inner = getattr(depth, attr, None)
         if inner is not None and inner is not depth:
             return _depth_hw(inner)
@@ -390,11 +407,14 @@ def _sample_image_rgb(
     height: int,
     width: int,
     np_mod,
+    *,
+    pixel_domain: Any | None = None,
 ) -> tuple[Any, bool]:
     """Read only the requested image's RGB and sample colors for ``(xs, ys)``.
 
-    Returns ``(rgb_u8[N, 3], matched_real_image)``. Falls back cleanly to a
-    neutral gray when the image file or Pillow is unavailable.
+    Honors ``pixel_domain.grid_index_to_source_colmap`` when present (covering
+    cropped and resized grids accurately). Falls back cleanly to a neutral gray
+    when the image file or Pillow is unavailable.
     """
     n = len(xs)
     pil_image = _import_pil_image()
@@ -410,6 +430,38 @@ def _sample_image_rgb(
     img_h, img_w = int(rgb_img.shape[0]), int(rgb_img.shape[1])
     if img_h <= 0 or img_w <= 0:
         return np_mod.full((n, 3), _DEFAULT_FALLBACK_RGB, dtype=np_mod.uint8), False
+
+    grid_to_src = (
+        getattr(pixel_domain, "grid_index_to_source_colmap", None)
+        if pixel_domain is not None
+        else None
+    )
+    if callable(grid_to_src):
+        src_w = int(getattr(pixel_domain, "source_width", width))
+        src_h = int(getattr(pixel_domain, "source_height", height))
+        mapping = getattr(pixel_domain, "mapping_to_source", None)
+        is_identity = (
+            img_h == height
+            and img_w == width
+            and src_h == height
+            and src_w == width
+            and mapping is not None
+            and mapping.scale_x == 1.0
+            and mapping.scale_y == 1.0
+            and mapping.offset_x == 0.0
+            and mapping.offset_y == 0.0
+        )
+        if is_identity:
+            return rgb_img[ys, xs], True
+        sx_colmap, sy_colmap = grid_to_src(xs.astype(np_mod.float64), ys.astype(np_mod.float64))
+        if img_w != src_w and src_w > 0:
+            sx_colmap = sx_colmap * (img_w / src_w)
+        if img_h != src_h and src_h > 0:
+            sy_colmap = sy_colmap * (img_h / src_h)
+        rx = np_mod.clip(np_mod.floor(sx_colmap).astype(np_mod.int64), 0, img_w - 1)
+        ry = np_mod.clip(np_mod.floor(sy_colmap).astype(np_mod.int64), 0, img_h - 1)
+        return rgb_img[ry, rx], True
+
     if img_h == height and img_w == width:
         return rgb_img[ys, xs], True
 
@@ -523,6 +575,16 @@ def parse_image_ids_param(raw: str) -> list[int]:
     return out
 
 
+def _resolve_manifest_relpath(sparse: Path, relpath: str) -> Path | None:
+    """Resolve a manifest-declared relative path strictly within ``sparse``."""
+    if not relpath or relpath.startswith("/") or "\\" in relpath:
+        return None
+    parts = relpath.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    return sparse.joinpath(*parts)
+
+
 def dense_frame_extra_paths(
     library,
     path: Path,
@@ -531,12 +593,20 @@ def dense_frame_extra_paths(
     """Return O(1) stat paths for cache fingerprinting a per-frame dense request.
 
     Never walks full 300-frame directories: stats only top-level dense indices/dirs
-    in ``sparse`` plus the specific requested ``image_id`` / ``camera_id`` files
-    and their corresponding single RGB image files.
+    in ``sparse``, the exact manifest-referenced ``.c4dep``/``.c4ray`` files (via
+    ``load_ray_depth_manifests``) plus legacy ``point_maps/<id>.npy`` files, and
+    the specific requested single RGB image files.
     """
     sparse = library._directory(path)
     extra: list[Path] = []
+    seen_paths: set[str] = set()
     dense_dirs: list[Path] = []
+
+    def add_path(p: Path) -> None:
+        key = str(p)
+        if key not in seen_paths:
+            seen_paths.add(key)
+            extra.append(p)
 
     try:
         entries = sorted(os.scandir(sparse), key=lambda e: e.name)
@@ -547,17 +617,48 @@ def dense_frame_extra_paths(
         lower = entry.name.lower()
         p = Path(entry.path)
         if any(lower.startswith(pref) for pref in _DENSE_SIDE_PREFIXES):
-            extra.append(p)
+            add_path(p)
             if entry.is_dir(follow_symlinks=False):
                 dense_dirs.append(p)
 
-    # Include per-image and per-camera candidate files inside dense subdirectories.
+    # Exact manifest-driven paths for colmap4d.ray_depth (.c4dep and .c4ray).
+    rd_mod = _import_optional_module("colmap4d.ray_depth")
+    load_manifests = getattr(rd_mod, "load_ray_depth_manifests", None) if rd_mod else None
+    if callable(load_manifests):
+        ray_json = sparse / getattr(rd_mod, "RAY_GRIDS_JSON", "ray_grids.json")
+        dep_json = sparse / getattr(rd_mod, "DEPTH_MAPS_JSON", "depth_maps.json")
+        add_path(ray_json)
+        add_path(dep_json)
+        if ray_json.exists() or dep_json.exists():
+            try:
+                manifests = load_manifests(sparse)
+            except Exception:
+                manifests = None
+            if manifests is not None:
+                for iid in image_ids:
+                    dep_meta = manifests.depth_maps.get(iid)
+                    if dep_meta is not None:
+                        dep_path = _resolve_manifest_relpath(sparse, dep_meta.path)
+                        if dep_path is not None:
+                            add_path(dep_path)
+                        rg_meta = manifests.ray_grids.get(dep_meta.ray_grid_id)
+                        if rg_meta is not None:
+                            rg_path = _resolve_manifest_relpath(sparse, rg_meta.path)
+                            if rg_path is not None:
+                                add_path(rg_path)
+
+    # Include per-image and per-camera candidate files inside dense subdirectories
+    # (covers legacy point_maps/<id>.npy and custom layouts).
     selected = _select_images(library, sparse, list(image_ids))
     images_root = _resolve_images_root(path, sparse)
     id_stems: list[str] = []
     seen_stems: set[str] = set()
     for iid in image_ids:
-        for stem in (str(iid), str(selected[iid].camera_id) if iid in selected else None):
+        for stem in (
+            str(iid),
+            f"image_{iid}",
+            str(selected[iid].camera_id) if iid in selected else None,
+        ):
             if stem is not None and stem not in seen_stems:
                 seen_stems.add(stem)
                 id_stems.append(stem)
@@ -567,17 +668,14 @@ def dense_frame_extra_paths(
             for ext in _DENSE_FILE_EXTS:
                 cand = d / f"{stem}{ext}"
                 if cand.exists() or cand.is_symlink():
-                    extra.append(cand)
+                    add_path(cand)
 
     # Include ONLY the requested images' RGB files.
     for iid in image_ids:
         im = selected.get(iid)
         if im is not None:
             rgb_path = _safe_image_file(images_root, im.name)
-            if rgb_path is not None:
-                extra.append(rgb_path)
-            else:
-                extra.append(images_root / im.name)
+            add_path(rgb_path if rgb_path is not None else (images_root / im.name))
 
     return extra
 
@@ -705,6 +803,7 @@ def build_dense_frame_preview(
 
     for iid in image_ids:
         im = selected[iid]
+        pixel_domain = None
         if effective_source == "ray_grid_depth":
             assert rd_mod is not None
             if iid in prefetched_rd:
@@ -721,6 +820,16 @@ def build_dense_frame_preview(
                 rays, depth = res[0], res[1]
                 if rays is None or depth is None:
                     raise FileNotFoundError(f"Empty ray_grid/depth_map for image_id={iid}")
+
+            depth_meta = getattr(depth, "meta", None)
+            if depth_meta is not None:
+                dep_cam_id = getattr(depth_meta, "camera_id", None)
+                if dep_cam_id is not None and int(dep_cam_id) != int(im.camera_id):
+                    raise ValueError(
+                        f"depth_map camera_id ({dep_cam_id}) != COLMAP image {iid} "
+                        f"camera_id ({im.camera_id})"
+                    )
+                pixel_domain = getattr(depth_meta, "pixel_domain", None)
 
             height, width = _depth_hw(depth)
             total_pixels += height * width
@@ -778,7 +887,11 @@ def build_dense_frame_preview(
             xs_valid = xs_valid[idx]
             ys_valid = ys_valid[idx]
 
-        xyz_world = _camera_local_to_world(xyz_valid, im.qvec, im.tvec, np)
+        sdk_to_world = getattr(rd_mod, "local_xyz_to_world_xyz", None) if rd_mod else None
+        if effective_source == "ray_grid_depth" and callable(sdk_to_world):
+            xyz_world = np.asarray(sdk_to_world(xyz_valid, im.qvec, im.tvec), dtype=np.float64)
+        else:
+            xyz_world = _camera_local_to_world(xyz_valid, im.qvec, im.tvec, np)
         finite_world = np.isfinite(xyz_world).all(axis=1)
         if not finite_world.all():
             xyz_world = xyz_world[finite_world]
@@ -788,7 +901,14 @@ def build_dense_frame_preview(
             continue
 
         rgb, matched_rgb = _sample_image_rgb(
-            images_root, im.name, xs_valid, ys_valid, height, width, np
+            images_root,
+            im.name,
+            xs_valid,
+            ys_valid,
+            height,
+            width,
+            np,
+            pixel_domain=pixel_domain,
         )
         if matched_rgb:
             rgb_hits += 1
