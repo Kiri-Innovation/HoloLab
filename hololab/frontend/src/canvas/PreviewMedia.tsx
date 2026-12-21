@@ -163,8 +163,12 @@ function QualityVideo({ source, preview, activeRef, showResolution, style, contr
     if (showResolution && videoWidth && videoHeight) setSize({ width: videoWidth, height: videoHeight });
     props.onLoadedMetadata?.(event);
   };
-  const lowProps = sourceVisible ? { ...props, onTimeUpdate: undefined, onEnded: undefined, onLoadedMetadata: undefined } : { ...props, onLoadedMetadata };
-  const highProps = sourceVisible ? { ...props, onLoadedMetadata } : { ...props, onTimeUpdate: undefined, onEnded: undefined, onLoadedMetadata: undefined };
+  const lowProps = sourceVisible
+    ? { ...props, onTimeUpdate: undefined, onEnded: undefined, onLoadedMetadata: undefined, onDurationChange: undefined, onEmptied: undefined }
+    : { ...props, onLoadedMetadata };
+  const highProps = sourceVisible
+    ? { ...props, onLoadedMetadata }
+    : { ...props, onTimeUpdate: undefined, onEnded: undefined, onLoadedMetadata: undefined, onDurationChange: undefined, onEmptied: undefined };
   return <>
     <video {...lowProps} data-preview-load-failed={previewFailed && !sourceVisible ? "" : undefined}
       onError={event => { setPreviewFailed(true); props.onError?.(event); }}

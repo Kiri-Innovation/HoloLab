@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import { usePreviewIsParallel } from "./PreviewFullscreenContext";
+import { formatVideoDuration } from "./videoDuration";
 // The Viewer bus is optional in frontend builds for older hosts.
 const busModules = import.meta.glob<{ useViewerBusFrame: (frame: RefObject<HTMLIFrameElement>) => () => void }>(
   "./ViewerBus.tsx", { eager: true },
@@ -91,16 +92,20 @@ export function NativeVideoControls({ video }: { video: RefObject<HTMLVideoEleme
   const element = video.current;
   useLayoutEffect(() => {
     const element = video.current;
-    if (!element) return;
+    if (!element) {
+      setDuration(0);
+      setTime(0);
+      return;
+    }
     const sync = () => {
-      setDuration(Number.isFinite(element.duration) ? element.duration : 0);
+      setDuration(Number.isFinite(element.duration) && element.duration > 0 ? element.duration : 0);
       setTime(element.currentTime);
       if (pendingSeek.current !== undefined && seek(pendingSeek.current) !== false) pendingSeek.current = undefined;
       progress.retry();
     };
     const controls = () => refresh(value => value + 1);
-    const timingEvents = ["loadedmetadata", "durationchange", "timeupdate", "progress", "canplay", "seeked"];
-    const controlEvents = ["play", "pause", "ended", "volumechange", "loadedmetadata"];
+    const timingEvents = ["loadedmetadata", "durationchange", "timeupdate", "progress", "canplay", "seeked", "emptied"];
+    const controlEvents = ["play", "pause", "ended", "volumechange", "loadedmetadata", "emptied"];
     for (const event of timingEvents) element.addEventListener(event, sync);
     for (const event of controlEvents) element.addEventListener(event, controls);
     element.textTracks.addEventListener("change", controls);
@@ -133,6 +138,9 @@ export function NativeVideoControls({ video }: { video: RefObject<HTMLVideoEleme
         start: progress.start, finish: progress.finish, change,
       })}
       onChange={event => change(event.currentTarget.valueAsNumber)} />
+    <span className="hl-video-duration" data-hl-video-duration="" aria-label="视频总时长">
+      {formatVideoDuration(duration)}
+    </span>
     <button type="button" aria-label={element?.muted ? "取消静音" : "静音"}
       onClick={() => { if (element) element.muted = !element.muted; }}>{element?.muted ? "🔇" : "🔊"}</button>
     <input type="range" aria-label="音量" min={0} max={1} step={0.05} value={element?.muted ? 0 : element?.volume ?? 1}

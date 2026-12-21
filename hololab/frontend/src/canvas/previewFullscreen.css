@@ -230,6 +230,15 @@
   touch-action: none;
 }
 
+.hl-video-duration {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: var(--inverse-muted, currentColor);
+}
+
 .hl-video-controls input[aria-label="音量"] {
   width: 3rem;
 }
