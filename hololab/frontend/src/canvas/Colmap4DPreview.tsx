@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
+import { useCanvasContext } from './CanvasContext';
 import { useViewerInteraction, ViewerInteractionShield } from './ViewerInteraction';
 import { useViewerBusFrame } from './ViewerBus';
 import { versionedViewerUrl } from './viewerBuild';
+import type { WorkflowViewerView } from '../api';
+import {
+  buildColmap4dBoundsView,
+  buildColmap4dCameraMessage,
+  parseViewerCameraDefaultEvent,
+} from './colmap4dCameraView';
 import {
   loadColmap4dMetadata,
   loadColmap4dPayload,
@@ -41,11 +48,19 @@ const CONSECUTIVE_404_CUTOFF = 8;
 export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshToken = 0}: {
   baseUrl: string; imagesUrl: string; camsOnly?: boolean; refreshToken?: number;
 }) {
+  const {
+    viewer_view,
+    viewer_view_loaded,
+    viewer_view_managed,
+    setViewerDefault,
+  } = useCanvasContext();
   const {wrapperRef, activated, activate} = useViewerInteraction();
   const frame = useRef<HTMLIFrameElement>(null);
   const [handshaken, setHandshaken] = useState(false);
+  const [cameraReady, setCameraReady] = useState(false);
   const connectViewerBus = useViewerBusFrame(frame, 0);
-  const [camerasReady, setCamerasReady] = useState(false);
+  const [loadedCameras, setLoadedCameras] = useState<{baseUrl: string; boundsView: WorkflowViewerView | null} | null>(null);
+  const camerasReady = loadedCameras?.baseUrl === baseUrl;
   const [fatalError, setFatalError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
   const [points, setPoints] = useState<PointsStatus>({state: 'idle', shown: 0, total: 0});
@@ -53,7 +68,9 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
     state: 'idle', loaded: 0, windowTotal: 0, windowDone: 0, totalImages: 0,
   });
 
-  const cameraView = useRef<{v: number; mode: string; yaw: number; pitch: number; fov: number; orbitTarget: number[]; orbitRadius: number}>();
+  const sentWorkflowDefaultRef = useRef(false);
+  const setViewerDefaultRef = useRef(setViewerDefault);
+  setViewerDefaultRef.current = setViewerDefault;
   const pendingMessages = useRef<Array<Record<string, unknown>>>([]);
   const handshakenRef = useRef(false);
   const onTimeWindowRef = useRef<(win: TimeWindowState) => void>(() => {});
@@ -74,11 +91,12 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
       if (event.source !== frame.current?.contentWindow || event.origin !== location.origin) return;
       const data = event.data as Record<string, unknown> | null;
       if (!data || typeof data !== 'object') return;
-      if (data.type === 'hololab-viewer-ready' && cameraView.current) {
-        frame.current?.contentWindow?.postMessage(
-          {type: 'hololab-viewer-camera', managed: true, has_default: true, view: cameraView.current},
-          location.origin,
-        );
+      if (data.type === 'hololab-viewer-ready') {
+        setCameraReady(true);
+        return;
+      }
+      if (data.type === 'hololab-viewer-camera-default') {
+        setViewerDefaultRef.current?.(parseViewerCameraDefaultEvent(data.view));
         return;
       }
       if (data.type === 'colmap-time-window') {
@@ -108,12 +126,39 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
   }, []);
 
   useEffect(() => {
+    if (!viewer_view_loaded) sentWorkflowDefaultRef.current = false;
+  }, [viewer_view_loaded]);
+
+  useEffect(() => {
+    sentWorkflowDefaultRef.current = false;
+  }, [baseUrl]);
+
+  // Apply the workflow's saved default view (or per-artifact camera bounds when
+  // unset) once per artifact/workflow load, after both the iframe camera and
+  // the workflow-view lookup are ready. Never overwrite later interactive orbits.
+  useEffect(() => {
+    const target = frame.current?.contentWindow;
+    if (!target || !cameraReady || !camerasReady || !viewer_view_loaded || sentWorkflowDefaultRef.current) {
+      return;
+    }
+    sentWorkflowDefaultRef.current = true;
+    target.postMessage(
+      buildColmap4dCameraMessage({
+        viewerView: viewer_view,
+        viewerViewManaged: viewer_view_managed,
+        boundsView: loadedCameras?.boundsView ?? null,
+      }),
+      location.origin,
+    );
+  }, [cameraReady, camerasReady, loadedCameras, viewer_view_loaded, viewer_view_managed, viewer_view, baseUrl]);
+
+  useEffect(() => {
     const abort = new AbortController();
     let alive = true;
     const cache = refreshToken ? 'reload' : undefined;
 
     pendingMessages.current = [];
-    setCamerasReady(false);
+    setLoadedCameras(null);
     setFatalError(null);
     setPoints({state: camsOnly ? 'loaded' : 'idle', shown: 0, total: 0});
     setThumbs({state: camsOnly ? 'loaded' : 'idle', loaded: 0, windowTotal: 0, windowDone: 0, totalImages: 0});
@@ -289,25 +334,9 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
     ])
       .then(async ([p, metadata]) => {
         if (!alive || abort.signal.aborted) return;
-        cameraView.current = p.cameraBounds
-          ? {
-              v: 2,
-              mode: 'orbit',
-              yaw: 2.365,
-              pitch: 0.485,
-              fov: 60,
-              orbitTarget: p.cameraBounds.center,
-              orbitRadius: Math.max(0.2, p.cameraBounds.radius) * 3,
-            }
-          : undefined;
+        const boundsView = buildColmap4dBoundsView(p.cameraBounds);
         postToViewer({type: 'colmap-load-files', files: p.files, name: 'colmap4d preview'});
-        if (handshakenRef.current && cameraView.current && frame.current?.contentWindow) {
-          frame.current.contentWindow.postMessage(
-            {type: 'hololab-viewer-camera', managed: true, has_default: true, view: cameraView.current},
-            location.origin,
-          );
-        }
-        setCamerasReady(true);
+        setLoadedCameras({baseUrl, boundsView});
 
         if (!camsOnly) {
           if (metadata?.point_source === 'none' && metadata?.dense_diagnostic) {
