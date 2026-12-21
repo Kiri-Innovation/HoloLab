@@ -9,7 +9,12 @@ _SEGMENT = re.compile(r"[a-z0-9][a-z0-9_-]*", re.ASCII)
 _LEGACY = re.compile(r"[a-z0-9_-]+", re.ASCII)
 _VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\+?", re.ASCII)
 INTRINSICS = frozenset(
-    {"@builtin/array-assemble", "@builtin/constant-float-array", "@builtin/constant-vec3-array"}
+    {
+        "@builtin/array-assemble",
+        "@builtin/constant-float-array",
+        "@builtin/constant-vec3-array",
+        "@builtin/if",
+    }
 )
 
 

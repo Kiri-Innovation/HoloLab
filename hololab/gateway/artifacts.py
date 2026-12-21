@@ -22,11 +22,13 @@ surface stays a thin transport shell.
 from __future__ import annotations
 
 import asyncio
+import posixpath
 import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from anyio import to_thread
 from fastapi import HTTPException
 
 from hololab.gateway.handles import Handle
@@ -165,6 +167,36 @@ async def check_handles_live(
     return {row["handle_id"]: row for row in resp.get("results", [])}
 
 
+async def _covered_handle_ids(conn: Any, allocation: Handle) -> list[str]:
+    """Return every handle_id on ``allocation.node_id`` covered by ``allocation``.
+
+    Matches :meth:`ArtifactIndex.covered` exactly using lexical posixpath
+    normalization, without loading the full jobs/handles index into memory.
+    """
+    norm = posixpath.normpath(allocation.path)
+    if allocation.storage == "dir":
+        prefix = norm.rstrip("/") + "/"
+        async with conn.execute(
+            "SELECT handle_id, path FROM handles WHERE node_id=? "
+            "AND (path=? OR substr(path, 1, ?)=? OR instr(path, '//')>0 OR instr(path, '/.')>0)",
+            (allocation.node_id, norm, len(prefix), prefix),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [
+            hid
+            for hid, raw_path in rows
+            if posixpath.normpath(raw_path) == norm
+            or posixpath.normpath(raw_path).startswith(prefix)
+        ]
+    async with conn.execute(
+        "SELECT handle_id, path FROM handles WHERE node_id=? "
+        "AND (path=? OR instr(path, '//')>0 OR instr(path, '/.')>0)",
+        (allocation.node_id, norm),
+    ) as cur:
+        rows = await cur.fetchall()
+    return [hid for hid, raw_path in rows if posixpath.normpath(raw_path) == norm]
+
+
 async def delete_artifact(
     app: Any,
     node_session: Any,
@@ -172,6 +204,7 @@ async def delete_artifact(
     *,
     timeout_s: float = DEFAULT_DELETE_TIMEOUT_S,
     excluding_snapshot: str | None = None,
+    preclaimed: bool = False,
 ) -> dict[str, Any]:
     """One guarded cleanup path for single, bulk and snapshot deletion.
 
@@ -182,42 +215,60 @@ async def delete_artifact(
     from hololab.gateway.artifact_lifecycle import ArtifactIndex
 
     async with app.state.db.artifact_cleanup():
-        async with app.state.db.artifact_mutation():
-            index = await ArtifactIndex.load(app.state.db)
-            handle = index.handles.get(handle.handle_id, handle)
-            handle = index.canonical(handle)
-            if handle.deleted_ts is not None:
+        if preclaimed:
+            async with (
+                app.state.db.read() as conn,
+                conn.execute(
+                    "SELECT deleted_ts FROM handles WHERE handle_id=?", (handle.handle_id,)
+                ) as cur,
+            ):
+                row = await cur.fetchone()
+            if row is not None and row[0] is not None:
                 return {"freed_bytes": 0, "handle_id": handle.handle_id}
-            index.assert_deletable(handle, excluding_snapshot=excluding_snapshot)
             if node_session is None:
                 raise HTTPException(409, f"producing node {handle.node_id!r} is not connected")
-            from hololab.gateway.artifact_lifecycle import claim_cleanup
+        else:
+            async with app.state.db.artifact_mutation():
+                index = await ArtifactIndex.load(app.state.db)
+                handle = index.handles.get(handle.handle_id, handle)
+                handle = index.canonical(handle)
+                if handle.deleted_ts is not None:
+                    return {"freed_bytes": 0, "handle_id": handle.handle_id}
+                await to_thread.run_sync(
+                    lambda: index.assert_deletable(handle, excluding_snapshot=excluding_snapshot)
+                )
+                if node_session is None:
+                    raise HTTPException(409, f"producing node {handle.node_id!r} is not connected")
+                from hololab.gateway.artifact_lifecycle import claim_cleanup
 
-            await claim_cleanup(app.state.db, [handle])
+                await claim_cleanup(app.state.db, [handle])
 
         # Node progress/log writes must remain free to drain while waiting for
         # its ACK on the same websocket. Durable claims reject new references.
         resp = await _delete_artifact_rpc(app, node_session, handle, timeout_s=timeout_s)
-        async with app.state.db.artifact_mutation():
-            index = await ArtifactIndex.load(app.state.db)
-            covered = index.covered(handle)
-            ts = now_ts()
+        ts = now_ts()
 
-            async def mark(conn):
-                await conn.executemany(
-                    "UPDATE handles SET deleted_ts=? WHERE handle_id=?",
-                    [(ts, h.handle_id) for h in covered],
-                )
-                await conn.executemany(
-                    "DELETE FROM artifact_cleanup_claims WHERE handle_id=?",
-                    [(h.handle_id,) for h in covered],
-                )
+        async def mark(conn):
+            covered_ids = await _covered_handle_ids(conn, handle)
+            if handle.handle_id not in covered_ids:
+                covered_ids.append(handle.handle_id)
+            await conn.executemany(
+                "UPDATE handles SET deleted_ts=? WHERE handle_id=?",
+                [(ts, hid) for hid in covered_ids],
+            )
+            await conn.executemany(
+                "DELETE FROM artifact_cleanup_claims WHERE handle_id=?",
+                [(hid,) for hid in covered_ids],
+            )
+            return covered_ids
 
-            await app.state.db.write(mark)
-            cache = getattr(app.state, "summary_cache", None)
-            if cache is not None:
-                for h in covered:
-                    cache.invalidate(h.handle_id)
+        # Claims fence new references right up until this single serialized
+        # write transaction atomically sets deleted_ts and drops the claims.
+        covered_ids = await app.state.db.write(mark)
+        cache = getattr(app.state, "summary_cache", None)
+        if cache is not None:
+            for hid in covered_ids:
+                cache.invalidate(hid)
         return {**resp, "handle_id": handle.handle_id}
 
 

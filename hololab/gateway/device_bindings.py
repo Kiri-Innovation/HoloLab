@@ -211,6 +211,7 @@ async def resolve_devices(
     return {
         "workflow_id": workflow_id,
         "revision": state["revision"],
+        "bindings": bindings,
         "assignments": assignments,
         "routing": routing,
         "reports": reports,

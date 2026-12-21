@@ -338,6 +338,15 @@ async def claim(
 ):
     lib = service(request)
     await authenticate(lib, node_id, authorization)
+    async with (
+        lib.db.read() as conn,
+        conn.execute(
+            "SELECT 1 FROM library_operation_nodes WHERE node_id=? AND state='pending' AND next_retry_ts<=? LIMIT 1",
+            (node_id, time.time()),
+        ) as cur,
+    ):
+        if await cur.fetchone() is None:
+            return {"operation": None}
 
     async def write(conn):
         found = await rows(

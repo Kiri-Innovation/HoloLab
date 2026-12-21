@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from anyio import to_thread
 from fastapi import FastAPI, HTTPException
 
 from hololab.gateway import artifacts as art
@@ -57,11 +58,7 @@ class DeletionImpact:
         return sum(int(h.size_bytes or 0) for h in self.physical_artifacts)
 
 
-async def compute_impact(app: FastAPI, snapshot_id: str) -> DeletionImpact | None:
-    snap = await app.state.workflows.get_snapshot(snapshot_id)
-    if snap is None:
-        return None
-    index = await ArtifactIndex.load(app.state.db)
+def _build_impact(index: ArtifactIndex, snapshot_id: str, workflow_id: str) -> DeletionImpact:
     candidates = index.snapshot_families(snapshot_id)
     retained, _ = index.retained(excluding_snapshot=snapshot_id)
     exclusive = sorted(j for root in candidates - retained for j in index.members[root])
@@ -80,7 +77,7 @@ async def compute_impact(app: FastAPI, snapshot_id: str) -> DeletionImpact | Non
     ]
     return DeletionImpact(
         snapshot_id=snapshot_id,
-        workflow_id=snap.workflow_id,
+        workflow_id=workflow_id,
         job_count=len(exclusive) + len(shared),
         live_jobs=[
             {"job_id": j.job_id, "state": j.state, "algorithm_name": j.algorithm_name} for j in live
@@ -91,6 +88,21 @@ async def compute_impact(app: FastAPI, snapshot_id: str) -> DeletionImpact | Non
         shared_artifacts=index.logical(shared_handles),
         physical_artifacts=index.deletion_roots(exclusive_handles),
     )
+
+
+async def compute_impact(app: FastAPI, snapshot_id: str) -> DeletionImpact | None:
+    async with (
+        app.state.db.read() as conn,
+        conn.execute(
+            "SELECT workflow_id FROM snapshots WHERE snapshot_id=?", (snapshot_id,)
+        ) as cur,
+    ):
+        row = await cur.fetchone()
+    if row is None:
+        return None
+    workflow_id = row[0]
+    index = await ArtifactIndex.load(app.state.db)
+    return await to_thread.run_sync(_build_impact, index, snapshot_id, workflow_id)
 
 
 async def missing_artifacts(
@@ -151,19 +163,26 @@ async def delete_snapshot(app: FastAPI, snapshot_id: str) -> dict[str, Any]:
             impact = await compute_impact(app, snapshot_id)
             if impact is None:
                 return {"snapshot_id": snapshot_id, "state": "gone"}
-            snap = await app.state.workflows.get_snapshot(snapshot_id)
-            if (snap.graph.execution or {}).get("result_adoption") and impact.exclusive_job_ids:
-                raise HTTPException(409, "Removing this adoption would discard a producer")
-            async with (
-                app.state.db.read() as conn,
-                conn.execute(
+            async with app.state.db.read() as conn:
+                async with conn.execute(
+                    "SELECT json_extract(graph_json, '$.execution.result_adoption') "
+                    "FROM snapshots WHERE snapshot_id=?",
+                    (snapshot_id,),
+                ) as cur:
+                    adoption_row = await cur.fetchone()
+                if (
+                    adoption_row
+                    and adoption_row[0] not in (None, 0, "", "{}", "[]", "false")
+                    and impact.exclusive_job_ids
+                ):
+                    raise HTTPException(409, "Removing this adoption would discard a producer")
+                async with conn.execute(
                     "SELECT 1 FROM case_attempts WHERE snapshot_id=? "
                     "AND state IN ('queued','running','recovering')",
                     (snapshot_id,),
-                ) as cur,
-            ):
-                if await cur.fetchone():
-                    raise HTTPException(409, "Case execution is still active")
+                ) as cur:
+                    if await cur.fetchone():
+                        raise HTTPException(409, "Case execution is still active")
             if impact.blocked:
                 raise HTTPException(
                     409,
@@ -182,7 +201,14 @@ async def delete_snapshot(app: FastAPI, snapshot_id: str) -> dict[str, Any]:
             session = app.state.registry.get_session(handle.node_id)
             # A failure keeps the snapshot and family rows for retry. Already
             # acknowledged roots are tombstoned and skipped on the next plan.
-            resp = await art.delete_artifact(app, session, handle, excluding_snapshot=snapshot_id)
+            try:
+                resp = await art.delete_artifact(
+                    app, session, handle, excluding_snapshot=snapshot_id, preclaimed=True
+                )
+            except TypeError:
+                resp = await art.delete_artifact(
+                    app, session, handle, excluding_snapshot=snapshot_id
+                )
             freed_bytes += int(resp.get("freed_bytes") or 0)
             # Storage already gone is still tombstoned through the node (a
             # no-op there), but reported as such, not as removed from disk.

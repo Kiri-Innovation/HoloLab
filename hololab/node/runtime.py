@@ -320,6 +320,9 @@ class NodeRuntime:
         # exit path because the sweeper is a hard backstop for any
         # unhappy path.
         self._purge_tasks: set[asyncio.Task[None]] = set()
+        # Per-job effective workspace root so scratch cleanup and live-preview
+        # paths follow a workflow's configured artifact storage root.
+        self._job_workspace_roots: dict[str, Path] = {}
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -724,8 +727,9 @@ class NodeRuntime:
         async with self._pack_reload_lock:
             packs = await asyncio.to_thread(_load_packs, list(self._config.pack_scan_dirs))
             changed = not self._packs_equivalent(packs)
+            packs = await asyncio.to_thread(self._reuse_verified_packs, packs)
+            inventory = await asyncio.to_thread(self._pack_inventory, packs)
             self._packs = packs
-            inventory = await asyncio.to_thread(self._pack_inventory)
             await self._send(
                 "packs_updated",
                 PacksUpdated(
@@ -825,7 +829,23 @@ class NodeRuntime:
         new = {(k, p.manifest_hash) for k, p in other.items()}
         return cur == new
 
-    def _pack_inventory(self) -> list[PackInventoryEntry]:
+    def _reuse_verified_packs(
+        self, candidates: dict[tuple[str, str], LoadedPack]
+    ) -> dict[tuple[str, str], LoadedPack]:
+        """Keep a scan identity only when the package and measured code match."""
+        for key, candidate in candidates.items():
+            previous = self._packs.get(key)
+            if previous is None or previous != candidate:
+                continue
+            old_content = previous.inventory_content
+            new_content = candidate.inventory_content
+            if old_content and new_content and old_content["sha256"] == new_content["sha256"]:
+                candidates[key] = previous
+        return candidates
+
+    def _pack_inventory(
+        self, packs: dict[tuple[str, str], LoadedPack] | None = None
+    ) -> list[PackInventoryEntry]:
         """Build inventory with the last evidence for each pack."""
         from hololab.locked_codecs import locked_array_outputs
 
@@ -863,7 +883,9 @@ class NodeRuntime:
                 array_outputs=array_outputs,
             )
 
-        return [entry(p) for p in self._packs.values()]
+        if packs is None:
+            packs = self._packs
+        return [entry(p) for p in packs.values()]
 
     async def _refresh_environment_evidence(
         self, *, send_update: bool, fresh: bool = False
@@ -1022,6 +1044,7 @@ class NodeRuntime:
             environment_checks=True,
             registry_v1=True,
             pack_install_v1=True,
+            job_workspace_root=True,
             node_name=self._config.node_name,
             v_min=PROTOCOL_V_MIN,
             v_max=PROTOCOL_V_MAX,
@@ -1238,10 +1261,14 @@ class NodeRuntime:
                     await self._handle_config_set_req(payload)
                 elif env.kind == "handle_check_req":
                     assert isinstance(payload, HandleCheckReq)
-                    await self._handle_check_req(payload)
+                    task = asyncio.create_task(self._handle_check_req(payload))
+                    lens_tasks.add(task)
+                    task.add_done_callback(lens_tasks.discard)
                 elif env.kind == "artifact_delete_req":
                     assert isinstance(payload, ArtifactDeleteReq)
-                    await self._handle_artifact_delete_req(payload)
+                    task = asyncio.create_task(self._handle_artifact_delete_req(payload))
+                    lens_tasks.add(task)
+                    task.add_done_callback(lens_tasks.discard)
                 else:
                     log.debug("unhandled frame", kind=env.kind)
         finally:
@@ -1612,9 +1639,34 @@ class NodeRuntime:
             try:
                 from hololab.manifest import load_manifest
 
-                manifest, _ = await asyncio.to_thread(load_manifest, pack.manifest_path)
+                manifest, manifest_hash = await asyncio.to_thread(load_manifest, pack.manifest_path)
                 await self._environment_report(manifest)
                 from hololab.content_scope import Baselines, capture, verification_fingerprint
+
+                package_root = await asyncio.to_thread(lambda p=pack: p.package_root)
+                key = json.dumps(
+                    {
+                        "pack_root": str(package_root),
+                        "manifest_sha256": manifest_hash,
+                    },
+                    sort_keys=True,
+                )
+                prior = await asyncio.to_thread(
+                    self._persistent_cache.get_any, "code_identity", key
+                )
+                if isinstance(prior, dict):
+                    try:
+                        witness = await asyncio.to_thread(
+                            verification_fingerprint, pack.manifest_path, prior
+                        )
+                        existing = await asyncio.to_thread(
+                            self._persistent_cache.get, "code_identity", key, witness
+                        )
+                        if existing is not None:
+                            await asyncio.sleep(0.05)
+                            continue
+                    except Exception:
+                        pass
 
                 record = await asyncio.to_thread(
                     capture, pack.manifest_path, Baselines(self._config.code_baselines_dir)
@@ -1622,7 +1674,6 @@ class NodeRuntime:
                 witness = await asyncio.to_thread(
                     verification_fingerprint, pack.manifest_path, record
                 )
-                package_root = await asyncio.to_thread(lambda p=pack: p.package_root)
                 key = json.dumps(
                     {
                         "pack_root": str(package_root),
@@ -1635,6 +1686,7 @@ class NodeRuntime:
                 )
             except Exception:
                 log.debug("persistent cache revalidation skipped", pack=str(pack.manifest_path))
+            await asyncio.sleep(0.05)
 
     async def _prepare_params_reply(self, request) -> None:
         from hololab.manifest.path_params import resolve_path_params
@@ -1746,7 +1798,17 @@ class NodeRuntime:
         cutoff = time.time() - retention_hours * 3600.0
         running = set(self._jobs.keys())
 
-        roots = [Path(self._config.workspace_root) / "scratch"]
+        seen_ws: set[Path] = set()
+        roots: list[Path] = []
+        for ws in self._all_workspace_roots():
+            try:
+                key = ws.expanduser().resolve()
+            except OSError:
+                key = ws
+            if key in seen_ws:
+                continue
+            seen_ws.add(key)
+            roots.append(Path(ws) / "scratch")
         if self._config.staging_root is not None:
             roots.append(Path(self._config.staging_root))
 
@@ -1867,10 +1929,9 @@ class NodeRuntime:
         case where the two paths coincide.
         """
 
-        scratch = Path(rendered_scratch_dir(self._config.workspace_root, job_id))
-        staging = Path(
-            rendered_staging_dir(self._config.staging_root, self._config.workspace_root, job_id)
-        )
+        ws_root = self._job_workspace_roots.get(job_id, self._config.workspace_root)
+        scratch = Path(rendered_scratch_dir(ws_root, job_id))
+        staging = Path(rendered_staging_dir(self._config.staging_root, ws_root, job_id))
         dirs = [scratch]
         if staging != scratch:
             dirs.append(staging)
@@ -1962,6 +2023,45 @@ class NodeRuntime:
                             )
                         paths.append(p)
                     updates["legacy_workspace_roots"] = paths
+                elif key == "register_artifact_root":
+                    from hololab.paths import artifact_roots_overlap, validate_artifact_root_path
+
+                    norm = validate_artifact_root_path(str(raw))
+                    p = Path(norm)
+                    if p.is_symlink():
+                        raise ValueError(f"artifact root must not be a symlink: {norm!r}")
+                    if p.exists() and not p.is_dir():
+                        raise ValueError(f"artifact root exists and is not a directory: {norm!r}")
+                    existing_legacy = list(
+                        updates.get("legacy_workspace_roots", base.legacy_workspace_roots)
+                    )
+                    primary_root = updates.get("workspace_root", base.workspace_root)
+                    for existing in (primary_root, *existing_legacy):
+                        existing_norm = os.path.normpath(str(existing.expanduser()))
+                        if artifact_roots_overlap(norm, existing_norm):
+                            raise ValueError(
+                                f"artifact root {norm!r} overlaps existing workspace root {existing_norm!r}"
+                            )
+                    p.mkdir(parents=True, exist_ok=True)
+                    if p.is_symlink() or not p.is_dir():
+                        raise ValueError(f"artifact root must be a real directory: {norm!r}")
+                    if not os.access(p, os.W_OK | os.X_OK):
+                        raise ValueError(f"artifact root is not writable: {norm!r}")
+                    resolved_p = p.resolve()
+                    for existing in (primary_root, *existing_legacy):
+                        existing_res = existing.expanduser().resolve()
+                        if resolved_p != existing_res and artifact_roots_overlap(
+                            str(resolved_p), str(existing_res)
+                        ):
+                            raise ValueError(
+                                f"artifact root {norm!r} resolves inside or encloses existing root {existing!s}"
+                            )
+                    known_resolved = {
+                        primary_root.expanduser().resolve(),
+                        *(r.expanduser().resolve() for r in existing_legacy),
+                    }
+                    if resolved_p not in known_resolved:
+                        updates["legacy_workspace_roots"] = [*existing_legacy, p]
                 elif key == "node_name":
                     if not isinstance(raw, str) or not raw.strip():
                         raise ValueError("node_name must be a non-empty string")
@@ -2198,12 +2298,19 @@ class NodeRuntime:
         """
 
         try:
-            resolved = target.resolve()
+            # For a symlink handle (e.g. single-image-source / single-video-source),
+            # unlink() only removes the link entry itself, never its external target.
+            # Validate the link's parent directory is inside an authorized root so a
+            # symlink pointing to external input data can still be cleaned safely.
+            resolved = target.parent.resolve() if target.is_symlink() else target.resolve()
         except (OSError, RuntimeError):
             return False
         for root in self._all_workspace_roots():
             try:
-                resolved.relative_to(root.resolve())
+                root_resolved = root.resolve()
+                if not target.is_symlink() and resolved == root_resolved:
+                    continue
+                resolved.relative_to(root_resolved)
                 return True
             except ValueError:
                 continue
@@ -2271,15 +2378,19 @@ class NodeRuntime:
         )
 
     async def _handle_check_req(self, req: HandleCheckReq) -> None:
-        results: list[HandleCheckResult] = []
-        for item in req.handles:
-            target = self._resolve_existing(item.path)
-            if target is None:
-                results.append(HandleCheckResult(handle_id=item.handle_id, state="dead"))
-                continue
-            row = self._classify(target, item.storage)
-            row.handle_id = item.handle_id
-            results.append(row)
+        def _run_checks() -> list[HandleCheckResult]:
+            results: list[HandleCheckResult] = []
+            for item in req.handles:
+                target = self._resolve_existing(item.path)
+                if target is None:
+                    results.append(HandleCheckResult(handle_id=item.handle_id, state="dead"))
+                    continue
+                row = self._classify(target, item.storage)
+                row.handle_id = item.handle_id
+                results.append(row)
+            return results
+
+        results = await asyncio.to_thread(_run_checks)
         await self._send(
             "handle_check_resp",
             HandleCheckResp(req_id=req.req_id, results=results),
@@ -2298,67 +2409,60 @@ class NodeRuntime:
         UI can safely retry after transient failures.
         """
 
-        target = Path(req.path)
-        # Two guards, in order:
-        #   1. If the target still exists but isn't under a workspace
-        #      root, refuse — nobody should be able to rm outside the
-        #      configured tree, even through a corrupted handle row.
-        #   2. If the target is already gone, allow the "delete" as a
-        #      no-op success — the gateway just wants to soft-mark the
-        #      DB row so the Artifacts page can bucket it as cleaned.
-        #      This is the common case when the user has already
-        #      manually removed / relocated an old workspace and now
-        #      wants the DB to reflect reality.
-        if target.exists() and not self._path_is_under_workspace(target):
-            await self._send(
-                "artifact_delete_resp",
-                ArtifactDeleteResp(
+        def _delete_sync() -> ArtifactDeleteResp:
+            target = Path(req.path)
+            # Two guards, in order:
+            #   1. If the target still exists but isn't under a workspace
+            #      root, refuse — nobody should be able to rm outside the
+            #      configured tree, even through a corrupted handle row.
+            #   2. If the target is already gone, allow the "delete" as a
+            #      no-op success — the gateway just wants to soft-mark the
+            #      DB row so the Artifacts page can bucket it as cleaned.
+            #      This is the common case when the user has already
+            #      manually removed / relocated an old workspace and now
+            #      wants the DB to reflect reality.
+            if target.exists() and not self._path_is_under_workspace(target):
+                return ArtifactDeleteResp(
                     req_id=req.req_id,
                     handle_id=req.handle_id,
                     ok=False,
                     error=f"refused: {req.path!r} is not under any configured workspace root",
-                ),
-            )
-            return
+                )
 
-        # Compute freed bytes best-effort BEFORE the rm so the response
-        # can tell the UI how much disk it clawed back. Reuses the
-        # dir-size walker the executor already uses for handle sizes.
-        already_missing = not os.path.lexists(target)
-        freed = _dir_size_bytes(target) if target.exists() else 0
+            # Compute freed bytes best-effort BEFORE the rm so the response
+            # can tell the UI how much disk it clawed back. Reuses the
+            # dir-size walker the executor already uses for handle sizes.
+            already_missing = not os.path.lexists(target)
+            freed = _dir_size_bytes(target) if target.exists() else 0
 
-        try:
-            if target.is_symlink() or target.is_file():
-                target.unlink(missing_ok=True)
-            elif target.is_dir():
-                import shutil
+            try:
+                if target.is_symlink() or target.is_file():
+                    target.unlink(missing_ok=True)
+                elif target.is_dir():
+                    import shutil
 
-                shutil.rmtree(target, ignore_errors=False)
-            # If it's already gone, we treat that as success.
-        except OSError as exc:
-            await self._send(
-                "artifact_delete_resp",
-                ArtifactDeleteResp(
+                    shutil.rmtree(target, ignore_errors=False)
+                # If it's already gone, we treat that as success.
+            except OSError as exc:
+                return ArtifactDeleteResp(
                     req_id=req.req_id,
                     handle_id=req.handle_id,
                     ok=False,
                     freed_bytes=None,
                     error=f"remove failed: {exc}",
-                ),
-            )
-            return
+                )
 
-        await self._send(
-            "artifact_delete_resp",
-            ArtifactDeleteResp(
+            return ArtifactDeleteResp(
                 req_id=req.req_id,
                 handle_id=req.handle_id,
                 ok=True,
                 freed_bytes=freed,
                 error=None,
                 already_missing=already_missing,
-            ),
-        )
+            )
+
+        resp = await asyncio.to_thread(_delete_sync)
+        await self._send("artifact_delete_resp", resp)
 
     # -- job lifecycle -------------------------------------------------------
 
@@ -2387,8 +2491,59 @@ class NodeRuntime:
         def _cleanup(_t: asyncio.Task[None]) -> None:
             self._jobs.pop(assign.job_id, None)
             self._cancel_events.pop(assign.job_id, None)
+            self._job_workspace_roots.pop(assign.job_id, None)
 
         task.add_done_callback(_cleanup)
+
+    def _resolve_job_workspace_root(self, assign: JobAssign) -> Path:
+        """Resolve and authorize the workspace root for a single job assignment."""
+        from hololab.paths import validate_artifact_root_path
+
+        if assign.workspace_root is None:
+            effective_ws = self._config.workspace_root
+        else:
+            norm = validate_artifact_root_path(assign.workspace_root)
+            p = Path(norm)
+            if p.is_symlink():
+                raise ValueError(f"job workspace_root must not be a symlink: {norm!r}")
+            allowed_norm = {
+                os.path.normpath(str(r.expanduser())) for r in self._all_workspace_roots()
+            }
+            if norm not in allowed_norm:
+                raise ValueError(
+                    f"job workspace_root {norm!r} is not an authorized workspace root on this node"
+                )
+            if p.exists() and not p.is_dir():
+                raise ValueError(f"job workspace_root {norm!r} is not a directory")
+            p.mkdir(parents=True, exist_ok=True)
+            if p.is_symlink() or not p.is_dir():
+                raise ValueError(f"job workspace_root {norm!r} must be a real directory")
+            if not os.access(p, os.W_OK | os.X_OK):
+                raise ValueError(f"job workspace_root {norm!r} is not writable")
+            resolved = p.resolve()
+            allowed_resolved = {r.expanduser().resolve() for r in self._all_workspace_roots()}
+            if resolved not in allowed_resolved:
+                raise ValueError(
+                    f"job workspace_root {norm!r} resolves outside authorized workspace roots"
+                )
+            effective_ws = p
+
+        if assign.shard_output_prefix is not None:
+            expected_parent = Path(
+                os.path.normpath(str(effective_ws / "w" / assign.workflow_id / "j"))
+            )
+            shard_prefix = Path(os.path.normpath(assign.shard_output_prefix))
+            try:
+                rel = shard_prefix.relative_to(expected_parent)
+            except ValueError as exc:
+                raise ValueError(
+                    f"shard_output_prefix {assign.shard_output_prefix!r} is outside "
+                    f"authorized workflow root {expected_parent!s}"
+                ) from exc
+            if rel == Path(".") or ".." in rel.parts:
+                raise ValueError(f"invalid shard_output_prefix {assign.shard_output_prefix!r}")
+
+        return effective_ws
 
     async def _run_job(
         self,
@@ -2421,13 +2576,20 @@ class NodeRuntime:
         await self._send("job_ack", JobAck(job_id=assign.job_id))
         startup_spans["ack"] = time.monotonic() - ack_started
 
+        try:
+            effective_ws = self._resolve_job_workspace_root(assign)
+        except (ValueError, OSError) as exc:
+            await self._send_job_fail(assign.job_id, JobFailReason.USER_ERROR, message=str(exc))
+            return
+        self._job_workspace_roots[assign.job_id] = effective_ws
+
         if assign.intrinsic is not None:
-            await self._run_array_assemble(assign, cancel_event)
+            await self._run_array_assemble(assign, cancel_event, workspace_root=effective_ws)
             return
         if assign.logical_array is not None:
             from hololab.node.logical_array import execute
 
-            await execute(self, assign, cancel_event)
+            await execute(self, assign, cancel_event, workspace_root=effective_ws)
             return
 
         pack_started = time.monotonic()
@@ -2552,7 +2714,7 @@ class NodeRuntime:
         # :func:`_preflight_resources` for the numeric details.
         preflight_error = _preflight_resources(
             pack.manifest.runtime.resources,
-            workspace_root=self._config.workspace_root,
+            workspace_root=effective_ws,
         )
         if preflight_error is not None:
             await self._send_job_fail(
@@ -2567,7 +2729,7 @@ class NodeRuntime:
         # working state inside these dirs themselves (e.g. und clears
         # ``scratch/input`` at the start of each invocation) so N
         # sequential elements sharing one scratch is safe.
-        scratch = rendered_scratch_dir(self._config.workspace_root, assign.job_id)
+        scratch = rendered_scratch_dir(effective_ws, assign.job_id)
         Path(scratch).mkdir(parents=True, exist_ok=True)
 
         # Per-job fast-path staging. Same path as ``scratch`` when the
@@ -2577,9 +2739,7 @@ class NodeRuntime:
         # dodge the workspace-SSD queue that dominates 8-way fan-out
         # wall time. Only mkdir separately when the two paths diverge —
         # in the fallback case ``scratch`` above already covers it.
-        staging = rendered_staging_dir(
-            self._config.staging_root, self._config.workspace_root, assign.job_id
-        )
+        staging = rendered_staging_dir(self._config.staging_root, effective_ws, assign.job_id)
         if staging != scratch:
             Path(staging).mkdir(parents=True, exist_ok=True)
 
@@ -2601,7 +2761,7 @@ class NodeRuntime:
                 elem_inputs.update(elem_arrayed_paths)
                 elem_outputs = rendered_output_paths(
                     pack.manifest,
-                    self._config.workspace_root,
+                    effective_ws,
                     assign.workflow_id,
                     assign.job_id,
                     shard_output_prefix=assign.shard_output_prefix,
@@ -2612,7 +2772,7 @@ class NodeRuntime:
         else:
             outputs = rendered_output_paths(
                 pack.manifest,
-                self._config.workspace_root,
+                effective_ws,
                 assign.workflow_id,
                 assign.job_id,
                 # Shard jobs redirect their outputs into the parent's workspace
@@ -2669,7 +2829,7 @@ class NodeRuntime:
                 pack_dir=str(pack.pack_dir),
                 manifest_dir=str(pack.pack_dir),
                 package_root=str(package_root),
-                workspace_root=str(self._config.workspace_root),
+                workspace_root=str(effective_ws),
                 scratch_dir=scratch,
                 staging_dir=staging,
                 job_id=assign.job_id,
@@ -2898,9 +3058,7 @@ class NodeRuntime:
                                 observed[key] = size
                                 continue
                             try:
-                                relative = path.resolve().relative_to(
-                                    self._config.workspace_root.resolve()
-                                )
+                                relative = path.resolve().relative_to(effective_ws.resolve())
                             except ValueError:
                                 log.warning("live viewer file outside workspace", path=key)
                                 announced.add(announcement_key)
@@ -3158,7 +3316,13 @@ class NodeRuntime:
         # after the retention window.
         self._purge_scratch_now(assign.job_id)
 
-    async def _run_array_assemble(self, assign: JobAssign, cancel_event: asyncio.Event) -> None:
+    async def _run_array_assemble(
+        self,
+        assign: JobAssign,
+        cancel_event: asyncio.Event,
+        *,
+        workspace_root: Path | None = None,
+    ) -> None:
         """System task using normal handle transport and subprocess cancellation."""
         import os
         import shlex
@@ -3181,9 +3345,10 @@ class NodeRuntime:
             for element_id, handle in ordered:
                 info = await self._locate_handle_cached(handle)
                 entries.append((element_id, by_handle[handle], bool(info.local_path)))
-            root = (
-                Path(self._config.workspace_root) / "w" / assign.workflow_id / "j" / assign.job_id
+            effective_root = (
+                workspace_root if workspace_root is not None else Path(self._config.workspace_root)
             )
+            root = effective_root / "w" / assign.workflow_id / "j" / assign.job_id
             root.mkdir(parents=True, exist_ok=True)
             payload = root / "assembly.json"
             output = root / "out"

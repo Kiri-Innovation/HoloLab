@@ -1044,6 +1044,104 @@ ALTER TABLE case_attempts ADD COLUMN snapshot_published INTEGER NOT NULL DEFAULT
 )
 
 
+MIGRATIONS.append((39, ""))  # Transactional Case data migration.
+
+
+# V40 — gateway-local per-workflow artifact storage root overrides, keyed by
+# (workflow_id, node_id). Deliberately outside workflow recipes (like
+# workflow_device_bindings) because filesystem paths belong to each compute
+# node's local mounts.
+MIGRATIONS.append(
+    (
+        40,
+        """
+CREATE TABLE IF NOT EXISTS workflow_artifact_roots (
+ workflow_id TEXT NOT NULL REFERENCES workflows(workflow_id) ON DELETE CASCADE,
+ node_id TEXT NOT NULL,
+ artifact_root TEXT NOT NULL,
+ updated_ts REAL NOT NULL,
+ PRIMARY KEY (workflow_id, node_id)
+);
+CREATE TABLE IF NOT EXISTS workflow_artifact_root_revisions (
+ workflow_id TEXT PRIMARY KEY REFERENCES workflows(workflow_id) ON DELETE CASCADE,
+ revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0)
+);
+""",
+    )
+)
+
+# V41 — lightweight persisted per-Case IF selection cache, keyed by
+# (workflow_id, case_id, node_id). Purely additive: never creates Jobs,
+# Runs, or Snapshots, and stays 100% rollback-safe for older releases.
+MIGRATIONS.append(
+    (
+        41,
+        """
+CREATE TABLE IF NOT EXISTS case_if_selections (
+ workflow_id TEXT NOT NULL REFERENCES workflows(workflow_id) ON DELETE CASCADE,
+ case_id TEXT NOT NULL,
+ node_id TEXT NOT NULL,
+ condition_expr TEXT NOT NULL,
+ input_signature TEXT NOT NULL,
+ status TEXT NOT NULL,
+ result_json TEXT NOT NULL,
+ updated_ts REAL NOT NULL,
+ PRIMARY KEY (workflow_id, case_id, node_id)
+);
+CREATE INDEX IF NOT EXISTS idx_case_if_selections_wf
+ ON case_if_selections(workflow_id, case_id);
+""",
+    )
+)
+
+# V42 — allow multiple traceable case_attempts rows to share one Run
+# (snapshots.snapshot_id) when continuing an unrun downstream node in place.
+# legacy_alter_table=ON allows rebuilding case_attempts without breaking views
+# such as production's case_attempt_revisions during DROP/RENAME.
+MIGRATIONS.append(
+    (
+        42,
+        """
+PRAGMA legacy_alter_table = ON;
+CREATE TABLE case_attempts_v42 (
+ attempt_id TEXT PRIMARY KEY,
+ workflow_id TEXT NOT NULL,
+ case_id TEXT NOT NULL,
+ version_id TEXT NOT NULL REFERENCES case_versions(version_id),
+ batch_id TEXT NOT NULL,
+ case_revision TEXT NOT NULL,
+ values_json TEXT NOT NULL,
+ snapshot_id TEXT REFERENCES snapshots(snapshot_id) ON DELETE SET NULL,
+ state TEXT NOT NULL,
+ error TEXT,
+ created_ts REAL NOT NULL,
+ mode TEXT NOT NULL DEFAULT 'full',
+ target_node_id TEXT,
+ snapshot_published INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO case_attempts_v42 (
+ attempt_id, workflow_id, case_id, version_id, batch_id,
+ case_revision, values_json, snapshot_id, state, error,
+ created_ts, mode, target_node_id, snapshot_published
+)
+SELECT
+ attempt_id, workflow_id, case_id, version_id, batch_id,
+ case_revision, values_json, snapshot_id, state, error,
+ created_ts, mode, target_node_id, snapshot_published
+FROM case_attempts
+ORDER BY rowid ASC;
+DROP TABLE case_attempts;
+ALTER TABLE case_attempts_v42 RENAME TO case_attempts;
+PRAGMA legacy_alter_table = OFF;
+CREATE INDEX case_attempts_workflow ON case_attempts(workflow_id, created_ts DESC);
+CREATE UNIQUE INDEX case_attempts_active ON case_attempts(version_id, case_id)
+ WHERE state IN ('queued', 'running', 'recovering');
+CREATE INDEX case_attempts_snapshot ON case_attempts(snapshot_id);
+""",
+    )
+)
+
+
 async def current_schema_version(conn: aiosqlite.Connection) -> int:
     """Return the DB's applied schema version, or 0 for a fresh database."""
 
@@ -1067,10 +1165,20 @@ async def apply_migrations(conn: aiosqlite.Connection) -> int:
     for version, sql in MIGRATIONS:
         if version <= current:
             continue
-        await conn.executescript(sql)
-        # Upsert schema_version. The row is always singleton.
-        await conn.execute("DELETE FROM schema_version")
-        await conn.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
-        await conn.commit()
+        if version == 39:
+            from hololab.persistence.case_migration import migrate_cases
+
+            await conn.execute("BEGIN IMMEDIATE")
+        else:
+            await conn.executescript(sql)
+        try:
+            if version == 39:
+                await migrate_cases(conn)
+            await conn.execute("DELETE FROM schema_version")
+            await conn.execute("INSERT INTO schema_version (version) VALUES (?)", (version,))
+            await conn.commit()
+        except BaseException:
+            await conn.rollback()
+            raise
 
     return target

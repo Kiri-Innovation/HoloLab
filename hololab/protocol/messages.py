@@ -146,6 +146,7 @@ class Register(BaseModel):
     environment_checks: bool = False
     registry_v1: bool = False
     pack_install_v1: bool = False
+    job_workspace_root: bool = False
     node_name: str
     v_min: int
     v_max: int
@@ -347,6 +348,10 @@ class JobAssign(BaseModel):
     graph_node_id: str | None = None
     shard_element_id: str | None = None
     shard_output_prefix: str | None = None
+    # Optional per-job workspace root override (from gateway-local workflow
+    # artifact storage preferences). Must match an authorized workspace root
+    # on the compute node. None preserves the node's default workspace_root.
+    workspace_root: str | None = None
     # Optional per-port shortcut: absolute local path on the assigned node
     # for each input the gateway already knows will resolve there. Fan-out
     # dispatch fills this for arrayed sub-handles (path = parent.path /

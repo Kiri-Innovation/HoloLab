@@ -44,6 +44,7 @@ class ParamType(str, Enum):
     FLOAT = "float"
     BOOL = "bool"
     STRING = "string"
+    CODE = "code"
     PATH = "path"
     ENUM = "enum"
     # Small ordered list of strings — used by structural knobs like
@@ -352,6 +353,7 @@ class ParamSpec(BaseModel):
             label = f"{name}[{index}]"
             valid = {
                 ParamType.STRING: isinstance(item, str),
+                ParamType.CODE: isinstance(item, str),
                 ParamType.PATH: isinstance(item, str),
                 ParamType.INT: type(item) is int,
                 ParamType.FLOAT: type(item) in (int, float),
@@ -946,7 +948,7 @@ def load_manifest(
         return previous
 
     try:
-        data = yaml.safe_load(raw)
+        data = yaml.load(raw, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
     except yaml.YAMLError as exc:
         raise ValueError(f"manifest YAML parse error in {path}: {exc}") from exc
 

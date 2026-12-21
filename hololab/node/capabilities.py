@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import ctypes
 import hashlib
 import json
 import os
@@ -38,12 +39,16 @@ print(json.dumps({"python":sys.version.split()[0],
 """
 
 
-def stamp(path: Path):
+def _stamp_path(path_str: str):
     try:
-        s = path.stat()
-        return str(path), s.st_ino, s.st_mtime_ns, s.st_ctime_ns, s.st_size
+        s = os.stat(path_str)
+        return path_str, s.st_ino, s.st_mtime_ns, s.st_ctime_ns, s.st_size
     except FileNotFoundError:
-        return str(path), None
+        return path_str, None
+
+
+def stamp(path: Path):
+    return _stamp_path(str(path))
 
 
 def fingerprint(prefix: Path, paths: list[str]) -> str:
@@ -52,19 +57,36 @@ def fingerprint(prefix: Path, paths: list[str]) -> str:
     roots.update(Path(p) for p in paths if p and Path(p).is_absolute())
     stamps = [stamp(prefix), stamp(prefix / "bin/python")]
     for root in sorted(roots):
-        stamps.append(stamp(root))
-        if not root.is_dir():
+        root_str = str(root)
+        stamps.append(_stamp_path(root_str))
+        try:
+            with os.scandir(root_str) as it:
+                entries = sorted(it, key=lambda entry: entry.name)
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
             continue
-        for p in sorted(root.iterdir()):
-            if (
-                p.name.endswith((".dist-info", ".egg-info", ".egg-link", ".pth"))
-                or root.name == "conda-meta"
+        is_conda_meta = root.name == "conda-meta"
+        for entry in entries:
+            name = entry.name
+            if not (
+                is_conda_meta or name.endswith((".dist-info", ".egg-info", ".egg-link", ".pth"))
             ):
-                stamps.append(stamp(p))
-                if p.is_dir():
-                    stamps.extend(
-                        stamp(p / name) for name in ("METADATA", "PKG-INFO", "direct_url.json")
-                    )
+                continue
+            try:
+                s = entry.stat(follow_symlinks=True)
+                stamps.append((entry.path, s.st_ino, s.st_mtime_ns, s.st_ctime_ns, s.st_size))
+                is_dir = (
+                    os.path.isdir(entry.path)
+                    if entry.is_symlink()
+                    else entry.is_dir(follow_symlinks=False)
+                )
+            except FileNotFoundError:
+                stamps.append((entry.path, None))
+                is_dir = False
+            if is_dir:
+                stamps.extend(
+                    _stamp_path(f"{entry.path}/{meta}")
+                    for meta in ("METADATA", "PKG-INFO", "direct_url.json")
+                )
     return hashlib.sha256(json.dumps(stamps).encode()).hexdigest()
 
 
@@ -103,7 +125,99 @@ def probe_environment(prefix: Path, conda_bin: str, activated: dict | None) -> d
     return data
 
 
+_NVML_LOCK = threading.Lock()
+_NVML_LIB: ctypes.CDLL | None = None
+_NVML_FAILED = False
+
+
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [
+        ("total", ctypes.c_ulonglong),
+        ("free", ctypes.c_ulonglong),
+        ("used", ctypes.c_ulonglong),
+    ]
+
+
+def _probe_gpus_nvml(visible: str | None) -> dict | None:
+    """Query live GPU/driver metadata directly via NVML without spawning nvidia-smi."""
+    global _NVML_LIB, _NVML_FAILED
+    with _NVML_LOCK:
+        if _NVML_FAILED:
+            return None
+        if _NVML_LIB is None:
+            try:
+                lib = ctypes.CDLL("libnvidia-ml.so.1")
+                if lib.nvmlInit_v2() != 0:
+                    _NVML_FAILED = True
+                    return None
+                _NVML_LIB = lib
+            except OSError:
+                _NVML_FAILED = True
+                return None
+        lib = _NVML_LIB
+        try:
+            count = ctypes.c_uint()
+            if lib.nvmlDeviceGetCount_v2(ctypes.byref(count)) != 0:
+                return None
+            driver_buf = ctypes.create_string_buffer(80)
+            if lib.nvmlSystemGetDriverVersion(driver_buf, len(driver_buf)) != 0:
+                return None
+            driver = driver_buf.value.decode("utf-8", errors="replace").strip()
+            cuda_ver = ctypes.c_int()
+            cuda: str | None = None
+            if lib.nvmlSystemGetCudaDriverVersion_v2(ctypes.byref(cuda_ver)) == 0:
+                cuda = f"{cuda_ver.value // 1000}.{(cuda_ver.value % 1000) // 10}"
+            visible_set = set(visible.split(",")) if visible is not None else None
+            gpus = []
+            for idx in range(count.value):
+                handle = ctypes.c_void_p()
+                if lib.nvmlDeviceGetHandleByIndex_v2(idx, ctypes.byref(handle)) != 0:
+                    return None
+                uuid_buf = ctypes.create_string_buffer(80)
+                name_buf = ctypes.create_string_buffer(96)
+                mem = _NvmlMemory()
+                if (
+                    lib.nvmlDeviceGetUUID(handle, uuid_buf, len(uuid_buf)) != 0
+                    or lib.nvmlDeviceGetName(handle, name_buf, len(name_buf)) != 0
+                    or lib.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem)) != 0
+                ):
+                    return None
+                index_str = str(idx)
+                uuid_str = uuid_buf.value.decode("utf-8", errors="replace").strip()
+                if (
+                    visible_set is not None
+                    and index_str not in visible_set
+                    and uuid_str not in visible_set
+                ):
+                    continue
+                major, minor = ctypes.c_int(), ctypes.c_int()
+                arch = None
+                if (
+                    lib.nvmlDeviceGetCudaComputeCapability(
+                        handle, ctypes.byref(major), ctypes.byref(minor)
+                    )
+                    == 0
+                ):
+                    arch = f"sm{major.value}{minor.value}"
+                gpus.append(
+                    {
+                        "index": index_str,
+                        "uuid": uuid_str,
+                        "name": name_buf.value.decode("utf-8", errors="replace").strip(),
+                        "vram_gb": mem.total / (1024 * 1024 * 1024),
+                        "driver": driver,
+                        "arch": arch,
+                    }
+                )
+            return {"gpus": gpus, "driver_cuda": cuda}
+        except (AttributeError, OSError, ValueError):
+            return None
+
+
 def probe_gpus(visible: str | None) -> dict:
+    nvml_result = _probe_gpus_nvml(visible)
+    if nvml_result is not None:
+        return nvml_result
     gpus = []
     for row in resource_lens.query("index,uuid,name,memory.total,driver_version", "gpu"):
         index, uuid, name, memory, driver = (v.strip() for v in row)

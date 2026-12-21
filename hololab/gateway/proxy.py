@@ -41,7 +41,14 @@ def strip_workspace_prefix(session: NodeSession | None, absolute_path: str) -> s
     if session.workspace_root:
         candidates.append(session.workspace_root)
     candidates.extend(session.legacy_workspace_roots or [])
-    for root in candidates:
+    # Longest-prefix first ensures a more specific registered root wins over
+    # any broader ancestor if both ever appear, while preserving order on ties.
+    ordered = sorted(
+        dict.fromkeys(r for r in candidates if r),
+        key=lambda r: len(r.rstrip("/")),
+        reverse=True,
+    )
+    for root in ordered:
         stripped = root.rstrip("/")
         if absolute_path == stripped:
             return ""
@@ -67,9 +74,12 @@ def normalize_proxy_subpath(session: NodeSession, path: str) -> str:
 
     relative = path.lstrip("/")
     roots = [session.workspace_root, *(session.legacy_workspace_roots or [])]
-    for root in roots:
-        if not root:
-            continue
+    ordered = sorted(
+        dict.fromkeys(r for r in roots if r),
+        key=lambda r: len(r.strip("/")),
+        reverse=True,
+    )
+    for root in ordered:
         root_relative = root.strip("/")
         if relative.startswith(root_relative + "/"):
             return relative[len(root_relative) + 1 :]

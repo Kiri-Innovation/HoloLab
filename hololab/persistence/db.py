@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -35,6 +37,16 @@ T = TypeVar("T")
 # writer can't hold a single transaction open indefinitely (each batch is
 # still bounded by the queue snapshot at loop wake-up).
 _MAX_WRITER_BATCH = 128
+_MAX_IDLE_READERS = 8
+# Raise SQLite's synchronous autocheckpoint threshold from 1000 pages (4 MB)
+# to 16384 pages (64 MB) so multi-hundred-KB snapshot writes do not block the
+# hot write queue for seconds on every 3rd-4th commit. A background PASSIVE
+# checkpointer flushes the WAL once it crosses 4 MB without blocking readers
+# or writers.
+_WAL_AUTOCHECKPOINT_PAGES = 16384
+_WAL_BACKGROUND_THRESHOLD_BYTES = 4 * 1024 * 1024
+_WAL_URGENT_THRESHOLD_BYTES = 16 * 1024 * 1024
+_WAL_QUIET_WINDOW_SECONDS = 1.0
 
 
 class Database:
@@ -54,12 +66,17 @@ class Database:
         self._closed = False
         self._readers: dict[aiosqlite.Connection, asyncio.Future[Any]] = {}
         self._reader_closers: dict[aiosqlite.Connection, asyncio.Task[None]] = {}
+        self._idle_readers: list[aiosqlite.Connection] = []
         self._mutation_condition = asyncio.Condition()
         self._active_writes = 0
         self._exclusive_waiters = 0
         self._mutation_owner: asyncio.Task | None = None
         self._cleanup_lock = asyncio.Lock()
         self._cleanup_owner: asyncio.Task | None = None
+        self._checkpoint_event = asyncio.Event()
+        self._checkpoint_task: asyncio.Task[None] | None = None
+        self._checkpoint_inflight: asyncio.Future[None] | None = None
+        self._last_write_ts = 0.0
 
     @asynccontextmanager
     async def artifact_cleanup(self):
@@ -116,7 +133,12 @@ class Database:
         self._writer_conn = await aiosqlite.connect(self._path)
         # WAL is persistent for the database. Readers own separate connections;
         # sharing one would also share snapshots held by unfinished SELECTs.
-        for pragma in ("journal_mode=WAL", "foreign_keys=ON", "synchronous=NORMAL"):
+        for pragma in (
+            "journal_mode=WAL",
+            "foreign_keys=ON",
+            "synchronous=NORMAL",
+            f"wal_autocheckpoint={_WAL_AUTOCHECKPOINT_PAGES}",
+        ):
             async with self._writer_conn.execute(f"PRAGMA {pragma}"):
                 pass
 
@@ -124,6 +146,10 @@ class Database:
 
         # Start the serialized writer loop.
         self._writer_task = asyncio.create_task(self._writer_loop(), name="hololab-db-writer")
+        if str(self._path) != ":memory:":
+            self._checkpoint_task = asyncio.create_task(
+                self._checkpoint_loop(), name="hololab-db-wal-checkpoint"
+            )
 
     async def close(self) -> None:
         """Drain the writer queue and close both connections."""
@@ -131,6 +157,16 @@ class Database:
         if self._closed:
             return
         self._closed = True
+
+        if self._checkpoint_task is not None:
+            self._checkpoint_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._checkpoint_task
+            self._checkpoint_task = None
+        if self._checkpoint_inflight is not None:
+            with contextlib.suppress(Exception):
+                await self._checkpoint_inflight
+            self._checkpoint_inflight = None
 
         if self._writer_task is not None:
             await self._writer_queue.put(
@@ -140,7 +176,12 @@ class Database:
 
         # Background requests may still hold read contexts at shutdown. Drain
         # their connections before the event loop (and worker callbacks) stops.
-        await asyncio.gather(*(self._close_reader(conn) for conn in list(self._readers)))
+        idle = self._idle_readers[:]
+        self._idle_readers.clear()
+        await asyncio.gather(
+            *(self._close_reader(conn) for conn in list(self._readers)),
+            *(conn.close() for conn in idle),
+        )
         if self._writer_conn is not None:
             await self._writer_conn.close()
 
@@ -148,6 +189,51 @@ class Database:
     async def _sentinel_stop(_conn: aiosqlite.Connection) -> None:  # pragma: no cover
         # Sentinel for the writer loop; the loop breaks out before calling this.
         return None
+
+    def _wal_size_bytes(self) -> int:
+        try:
+            return os.path.getsize(f"{self._path}-wal")
+        except OSError:
+            return 0
+
+    def _run_passive_checkpoint(self) -> None:
+        conn = sqlite3.connect(self._path, timeout=0.0)
+        try:
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+
+    async def _checkpoint_loop(self) -> None:
+        """Flush WAL frames off the hot write path without blocking readers/writers."""
+        while not self._closed:
+            await self._checkpoint_event.wait()
+            self._checkpoint_event.clear()
+            if self._closed:
+                break
+            wal_bytes = self._wal_size_bytes()
+            if wal_bytes < _WAL_BACKGROUND_THRESHOLD_BYTES:
+                continue
+            if wal_bytes < _WAL_URGENT_THRESHOLD_BYTES:
+                for _ in range(3):
+                    await asyncio.sleep(_WAL_QUIET_WINDOW_SECONDS)
+                    if self._closed:
+                        return
+                    if time.monotonic() - self._last_write_ts >= _WAL_QUIET_WINDOW_SECONDS:
+                        break
+                    if self._wal_size_bytes() >= _WAL_URGENT_THRESHOLD_BYTES:
+                        break
+            if self._closed:
+                break
+            if self._wal_size_bytes() >= _WAL_BACKGROUND_THRESHOLD_BYTES:
+                fut = asyncio.ensure_future(asyncio.to_thread(self._run_passive_checkpoint))
+                self._checkpoint_inflight = fut
+                try:
+                    await asyncio.shield(fut)
+                finally:
+                    if self._checkpoint_inflight is fut and fut.done():
+                        self._checkpoint_inflight = None
 
     async def _writer_loop(self) -> None:
         """Drain queued writes against the writer connection, batching commits.
@@ -195,6 +281,9 @@ class Database:
 
             if work:
                 results = await self._execute_batch(conn, work)
+                self._last_write_ts = time.monotonic()
+                if self._checkpoint_task is not None:
+                    self._checkpoint_event.set()
                 # Fulfill futures in queue order. Any exception raised by
                 # ``fn`` was captured per-savepoint; any exception from
                 # the batch-wide commit is applied to every entry.
@@ -233,6 +322,19 @@ class Database:
         transaction cannot begin, roll back a savepoint or commit, every
         result receives the transaction error and the writer loop stays alive.
         """
+
+        if len(work) == 1:
+            fn, _future = work[0]
+            try:
+                async with conn.execute("BEGIN IMMEDIATE"):
+                    pass
+                result = await fn(conn)
+                await conn.commit()
+                return [(result, None)]
+            except BaseException as exc:
+                with contextlib.suppress(Exception):
+                    await conn.rollback()
+                return [(None, exc)]
 
         results: list[tuple[Any, BaseException | None]] = []
         try:
@@ -359,25 +461,57 @@ class Database:
         """
         if self._writer_conn is None or self._closed:
             raise RuntimeError("database is not open")
-        conn = aiosqlite.connect(self._path, isolation_level=None)
-        opening = asyncio.ensure_future(conn)
-        self._readers[conn] = opening
+        pooled = self._idle_readers.pop() if self._idle_readers else None
+        if pooled is not None:
+            conn = pooled
+            opening = asyncio.get_running_loop().create_future()
+            opening.set_result(conn)
+            self._readers[conn] = opening
+        else:
+            conn = aiosqlite.connect(self._path, isolation_level=None)
+            opening = asyncio.ensure_future(conn)
+            self._readers[conn] = opening
+        reusable = False
         try:
-            await asyncio.shield(opening)
+            if pooled is None:
+                await asyncio.shield(opening)
             if self._closed:
                 raise RuntimeError("database is not open")
             from hololab.persistence.diagnostics import current, enabled, instrument_reader
 
-            if current.get() is not None or enabled():
+            if (current.get() is not None or enabled()) and not getattr(
+                conn, "_hl_instrumented", False
+            ):
                 instrument_reader(conn)
-            # This connection is newly opened and owns no transaction yet.
-            # Initialize the read snapshot in one worker call before yielding.
-            async with conn.executescript("PRAGMA foreign_keys=ON; PRAGMA query_only=ON; BEGIN;"):
-                pass
+                conn._hl_instrumented = True
+            if pooled is None:
+                # Newly opened connection: configure pragmas and start fresh snapshot.
+                async with conn.executescript(
+                    "PRAGMA foreign_keys=ON; PRAGMA query_only=ON; BEGIN;"
+                ):
+                    pass
+            else:
+                # Reused clean idle connection: start a fresh isolated WAL snapshot.
+                async with conn.execute("BEGIN"):
+                    pass
+            conn.row_factory = None
             yield conn
+            reusable = True
         finally:
-            # Closing rolls back this read transaction and releases its cursors.
-            await self._close_reader(conn)
+            if reusable and not self._closed and len(self._idle_readers) < _MAX_IDLE_READERS:
+                try:
+                    # Roll back the read transaction and reset row_factory so
+                    # this idle connection never leaks state or pins a WAL snapshot.
+                    conn.row_factory = None
+                    async with conn.execute("ROLLBACK"):
+                        pass
+                    self._readers.pop(conn, None)
+                    self._idle_readers.append(conn)
+                except Exception:
+                    await self._close_reader(conn)
+            else:
+                # Closing rolls back this read transaction and releases its cursors.
+                await self._close_reader(conn)
 
 
 async def open_database(path: Path) -> Database:

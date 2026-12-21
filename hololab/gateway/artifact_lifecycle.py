@@ -16,6 +16,7 @@ from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from anyio import to_thread
 from fastapi import HTTPException
 
 from hololab.gateway.handles import Handle, HandleBook
@@ -40,31 +41,49 @@ class ArtifactIndex:
     """One consistent database survey; no node or gateway filesystem access."""
 
     @classmethod
-    async def load(cls, db: Database) -> ArtifactIndex:
+    def _from_rows(
+        cls,
+        job_rows: list[tuple],
+        handle_rows: list[tuple],
+        refs: list[tuple],
+        snapshots: set[str],
+        constant_refs: list[tuple],
+        constants: set[str],
+    ) -> ArtifactIndex:
         self = cls()
+        self.jobs = {r[0]: RecordedJob(*r[:7], json.loads(r[7])) for r in job_rows}
+        self.handles = {r[0]: HandleBook._row_to_handle(r) for r in handle_rows}
+        self.refs = refs
+        self.snapshots = snapshots
+        self.constant_refs = constant_refs
+        self.constants = constants
+        self._build()
+        return self
+
+    @classmethod
+    async def load(cls, db: Database) -> ArtifactIndex:
         async with db.read() as conn:
             async with conn.execute(
                 "SELECT job_id,parent_job_id,reused_from_job_id,snapshot_id,"
                 "graph_node_id,state,algorithm_name,input_handles_json FROM jobs"
             ) as cur:
-                self.jobs = {
-                    r[0]: RecordedJob(*r[:7], json.loads(r[7])) for r in await cur.fetchall()
-                }
+                job_rows = list(await cur.fetchall())
             async with conn.execute(f"SELECT {HandleBook._COLS} FROM handles") as cur:
-                self.handles = {r[0]: HandleBook._row_to_handle(r) for r in await cur.fetchall()}
+                handle_rows = list(await cur.fetchall())
             async with conn.execute("SELECT snapshot_id,job_id FROM snapshot_jobs") as cur:
-                self.refs = list(await cur.fetchall())
+                refs = list(await cur.fetchall())
             async with conn.execute("SELECT snapshot_id FROM snapshots") as cur:
-                self.snapshots = {r[0] for r in await cur.fetchall()}
+                snapshots = {r[0] for r in await cur.fetchall()}
             async with conn.execute(
                 "SELECT sc.snapshot_id,cm.handle_id FROM snapshot_value_bindings sc "
                 "JOIN constant_materializations cm ON cm.digest=sc.digest"
             ) as cur:
-                self.constant_refs = list(await cur.fetchall())
+                constant_refs = list(await cur.fetchall())
             async with conn.execute("SELECT handle_id FROM constant_materializations") as cur:
-                self.constants = {r[0] for r in await cur.fetchall()}
-        self._build()
-        return self
+                constants = {r[0] for r in await cur.fetchall()}
+        return await to_thread.run_sync(
+            cls._from_rows, job_rows, handle_rows, refs, snapshots, constant_refs, constants
+        )
 
     @classmethod
     async def load_for_workflow(cls, db: Database, workflow_id: str) -> ArtifactIndex:
@@ -75,7 +94,6 @@ class ArtifactIndex:
         this scoped read preserves the same family rules for the requested
         workflow without making a small history panel scan every artifact.
         """
-        self = cls()
         async with db.read() as conn:
             async with conn.execute(
                 "SELECT job_id,parent_job_id,reused_from_job_id,snapshot_id,"
@@ -83,9 +101,7 @@ class ArtifactIndex:
                 "WHERE workflow_id=?",
                 (workflow_id,),
             ) as cur:
-                self.jobs = {
-                    r[0]: RecordedJob(*r[:7], json.loads(r[7])) for r in await cur.fetchall()
-                }
+                job_rows = list(await cur.fetchall())
             async with conn.execute(
                 f"SELECT {HandleBook._COLS} FROM handles WHERE job_id IN "
                 "(SELECT job_id FROM jobs WHERE workflow_id=?) OR handle_id IN ("
@@ -94,33 +110,34 @@ class ArtifactIndex:
                 "JOIN snapshots s ON s.snapshot_id=sv.snapshot_id WHERE s.workflow_id=?)",
                 (workflow_id, workflow_id),
             ) as cur:
-                self.handles = {r[0]: HandleBook._row_to_handle(r) for r in await cur.fetchall()}
+                handle_rows = list(await cur.fetchall())
             async with conn.execute(
                 "SELECT sj.snapshot_id,sj.job_id FROM snapshot_jobs sj "
                 "JOIN snapshots s ON s.snapshot_id=sj.snapshot_id WHERE s.workflow_id=?",
                 (workflow_id,),
             ) as cur:
-                self.refs = list(await cur.fetchall())
+                refs = list(await cur.fetchall())
             async with conn.execute(
                 "SELECT snapshot_id FROM snapshots WHERE workflow_id=?", (workflow_id,)
             ) as cur:
-                self.snapshots = {r[0] for r in await cur.fetchall()}
+                snapshots = {r[0] for r in await cur.fetchall()}
             async with conn.execute(
                 "SELECT sv.snapshot_id,cm.handle_id FROM snapshot_value_bindings sv "
                 "JOIN constant_materializations cm ON cm.digest=sv.digest "
                 "JOIN snapshots s ON s.snapshot_id=sv.snapshot_id WHERE s.workflow_id=?",
                 (workflow_id,),
             ) as cur:
-                self.constant_refs = list(await cur.fetchall())
+                constant_refs = list(await cur.fetchall())
             async with conn.execute(
                 "SELECT cm.handle_id FROM constant_materializations cm "
                 "JOIN snapshot_value_bindings sv ON sv.digest=cm.digest "
                 "JOIN snapshots s ON s.snapshot_id=sv.snapshot_id WHERE s.workflow_id=?",
                 (workflow_id,),
             ) as cur:
-                self.constants = {r[0] for r in await cur.fetchall()}
-        self._build()
-        return self
+                constants = {r[0] for r in await cur.fetchall()}
+        return await to_thread.run_sync(
+            cls._from_rows, job_rows, handle_rows, refs, snapshots, constant_refs, constants
+        )
 
     def _build(self):
         # Undirected components include legacy reused-row pointers, even when
@@ -163,10 +180,12 @@ class ArtifactIndex:
         self.outputs = defaultdict(list)
         self.by_path = defaultdict(list)
         self.paths = defaultdict(list)
+        self._norm_path: dict[str, str] = {}
         for h in self.handles.values():
             if h.job_id in self.family:
                 self.outputs[self.family[h.job_id]].append(h)
-            path = self.path(h)
+            path = posixpath.normpath(h.path)
+            self._norm_path[h.handle_id] = path
             self.by_path[(h.node_id, path)].append(h.handle_id)
         for node, path in self.by_path:
             self.paths[node].append(path)
@@ -179,9 +198,16 @@ class ArtifactIndex:
         # gateway disk, which is not necessarily the producer's filesystem.
         return posixpath.normpath(h.path)
 
+    def _norm(self, h: Handle) -> str:
+        cached = self._norm_path.get(h.handle_id)
+        if cached is not None:
+            return cached
+        return posixpath.normpath(h.path)
+
     def overlaps(self, handle: Handle) -> set[str]:
-        path = self.path(handle)
-        result = set(self.by_path.get((handle.node_id, path), ()))
+        norm = self._norm(handle)
+        result = set(self.by_path.get((handle.node_id, norm), ()))
+        path = norm
         parent = posixpath.dirname(path)
         while parent and parent != path:
             result.update(
@@ -191,7 +217,7 @@ class ArtifactIndex:
             )
             path, parent = parent, posixpath.dirname(parent)
         if handle.storage == "dir":
-            prefix = self.path(handle).rstrip("/") + "/"
+            prefix = norm.rstrip("/") + "/"
             paths = self.paths[handle.node_id]
             start = bisect.bisect_left(paths, prefix)
             for candidate in paths[start:]:
@@ -205,6 +231,7 @@ class ArtifactIndex:
         root = self.family.get(h.job_id)
         if root is None:
             return h
+        h_norm = self._norm(h)
         matches = [
             a
             for a in self.outputs[root]
@@ -214,7 +241,7 @@ class ArtifactIndex:
             and a.node_id == h.node_id
             and (
                 a.handle_id == h.handle_id
-                or (a.storage == "dir" and self.path(h).startswith(self.path(a).rstrip("/") + "/"))
+                or (a.storage == "dir" and h_norm.startswith(self._norm(a).rstrip("/") + "/"))
             )
         ]
         return max(matches, key=lambda a: (a.created_ts, a.handle_id)) if matches else h
@@ -345,72 +372,107 @@ class ArtifactIndex:
             for h in self.handles.values()
             if h.job_id is not None and h.job_id not in self.jobs and h.deleted_ts is None
         )
-        pending = deque(("family", root) for root in roots)
-        pending.extend(("handle", hid) for hid in handles)
-        visited = set()
-        while pending:
-            kind, key = pending.popleft()
-            if (kind, key) in visited:
-                continue
-            visited.add((kind, key))
-            if kind == "family":
+        seen_families = set(roots)
+        seen_handles = set(handles)
+        pending_families = deque(roots)
+        pending_handles = deque(handles)
+        expanded_exact: set[tuple[str, str]] = set()
+        expanded_dirs: set[tuple[str, str]] = set()
+        checked_ancestors: set[tuple[str, str]] = set()
+        handles_map = self.handles
+        by_path = self.by_path
+        all_paths = self.paths
+        family_map = self.family
+        norm_map = self._norm_path
+
+        def _enqueue_handle(hid: str) -> None:
+            if hid not in seen_handles:
+                seen_handles.add(hid)
+                pending_handles.append(hid)
+
+        while pending_families or pending_handles:
+            while pending_families:
+                key = pending_families.popleft()
                 roots.add(key)
-                pending.extend(
-                    ("handle", h.handle_id) for h in self.outputs[key] if h.deleted_ts is None
-                )
-                pending.extend(
-                    ("handle", hid)
-                    for jid in self.members[key]
-                    for hid in self.jobs[jid].inputs.values()
-                )
-            else:
-                h = self.handles.get(key)
+                for h in self.outputs[key]:
+                    if h.deleted_ts is None:
+                        _enqueue_handle(h.handle_id)
+                for jid in self.members[key]:
+                    for hid in self.jobs[jid].inputs.values():
+                        _enqueue_handle(hid)
+            while pending_handles:
+                key = pending_handles.popleft()
+                h = handles_map.get(key)
                 if h is None:
                     continue
                 handles.add(key)
-                root = self.family.get(h.job_id)
-                if root is not None:
-                    pending.append(("family", root))
-                pending.extend(
-                    ("handle", hid)
-                    for hid in self.overlaps(h)
-                    if self.handles[hid].deleted_ts is None
-                )
+                root = family_map.get(h.job_id)
+                if root is not None and root not in seen_families:
+                    seen_families.add(root)
+                    pending_families.append(root)
+                node_id = h.node_id
+                norm = norm_map.get(key) or posixpath.normpath(h.path)
+                exact_key = (node_id, norm)
+                if exact_key not in expanded_exact:
+                    expanded_exact.add(exact_key)
+                    for hid in by_path.get(exact_key, ()):
+                        if handles_map[hid].deleted_ts is None:
+                            _enqueue_handle(hid)
+                cur_path = norm
+                parent = posixpath.dirname(cur_path)
+                while parent and parent != cur_path:
+                    anc_key = (node_id, parent)
+                    if anc_key in checked_ancestors:
+                        break
+                    checked_ancestors.add(anc_key)
+                    for hid in by_path.get(anc_key, ()):
+                        candidate_h = handles_map[hid]
+                        if candidate_h.storage == "dir" and candidate_h.deleted_ts is None:
+                            _enqueue_handle(hid)
+                    cur_path, parent = parent, posixpath.dirname(parent)
+                if h.storage == "dir" and exact_key not in expanded_dirs:
+                    expanded_dirs.add(exact_key)
+                    prefix = norm.rstrip("/") + "/"
+                    paths = all_paths[node_id]
+                    start = bisect.bisect_left(paths, prefix)
+                    for candidate in paths[start:]:
+                        if not candidate.startswith(prefix):
+                            break
+                        for hid in by_path[(node_id, candidate)]:
+                            if handles_map[hid].deleted_ts is None:
+                                _enqueue_handle(hid)
         return roots, handles
 
     def deletion_roots(self, handles: list[Handle]) -> list[Handle]:
         """Select non-overlapping recorded allocations, never infer an owner."""
         result = []
-        for h in sorted(handles, key=lambda h: (len(self.path(h)), h.handle_id)):
+        result_norms: list[tuple[Handle, str, str]] = []
+        for h in sorted(handles, key=lambda h: (len(self._norm(h)), h.handle_id)):
+            h_norm = self._norm(h)
             if any(
                 a.node_id == h.node_id
-                and (
-                    self.path(a) == self.path(h)
-                    or (
-                        a.storage == "dir"
-                        and self.path(h).startswith(self.path(a).rstrip("/") + "/")
-                    )
-                )
-                for a in result
+                and (a_norm == h_norm or (a.storage == "dir" and h_norm.startswith(a_prefix)))
+                for a, a_norm, a_prefix in result_norms
             ):
                 continue
             result.append(h)
+            result_norms.append((h, h_norm, h_norm.rstrip("/") + "/"))
         return result
 
     def covered(self, allocation: Handle) -> list[Handle]:
         """All address records invalidated by removing this allocation."""
-        return [
-            h
-            for h in self.handles.values()
-            if h.node_id == allocation.node_id
-            and (
-                self.path(h) == self.path(allocation)
-                or (
-                    allocation.storage == "dir"
-                    and self.path(h).startswith(self.path(allocation).rstrip("/") + "/")
-                )
-            )
-        ]
+        norm = self._norm(allocation)
+        node_id = allocation.node_id
+        matched_ids = list(self.by_path.get((node_id, norm), ()))
+        if allocation.storage == "dir":
+            prefix = norm.rstrip("/") + "/"
+            paths = self.paths[node_id]
+            start = bisect.bisect_left(paths, prefix)
+            for candidate in paths[start:]:
+                if not candidate.startswith(prefix):
+                    break
+                matched_ids.extend(self.by_path[(node_id, candidate)])
+        return [self.handles[hid] for hid in matched_ids]
 
     def assert_deletable(self, handle: Handle, *, excluding_snapshot: str | None = None):
         roots, protected = self.deletion_protection(handle, excluding_snapshot=excluding_snapshot)

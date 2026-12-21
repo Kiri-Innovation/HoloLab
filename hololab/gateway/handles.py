@@ -362,10 +362,12 @@ class HandleBook:
 
     async def count_by_workflow_snapshots(self, workflow_id: str) -> dict[str, dict[str, int]]:
         """All run artifact counts for one workflow from one scoped survey."""
+        from anyio import to_thread
+
         from hololab.gateway.artifact_lifecycle import ArtifactIndex
 
         index = await ArtifactIndex.load_for_workflow(self._db, workflow_id)
-        return index.snapshot_artifact_counts(index.snapshots)
+        return await to_thread.run_sync(index.snapshot_artifact_counts, index.snapshots)
 
 
 def _normalize_storage(raw: str | None) -> str:

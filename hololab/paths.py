@@ -7,8 +7,70 @@ keeps the "upgrade = replace binary artifact" model safe.
 from __future__ import annotations
 
 import os
+import posixpath
 import sys
 from pathlib import Path
+
+_FORBIDDEN_EXACT_ARTIFACT_ROOTS = frozenset(
+    {
+        "/",
+        "/bin",
+        "/boot",
+        "/dev",
+        "/etc",
+        "/lib",
+        "/lib64",
+        "/proc",
+        "/root",
+        "/run",
+        "/sbin",
+        "/sys",
+        "/usr",
+        "/var",
+    }
+)
+_FORBIDDEN_PREFIX_ARTIFACT_ROOTS = (
+    "/bin/",
+    "/boot/",
+    "/dev/",
+    "/etc/",
+    "/lib/",
+    "/lib64/",
+    "/proc/",
+    "/sbin/",
+    "/sys/",
+    "/usr/",
+)
+
+
+def validate_artifact_root_path(raw: str) -> str:
+    """Validate and normalize a per-workflow artifact storage root path."""
+    if not isinstance(raw, str):
+        raise ValueError("artifact_root must be a string")
+    trimmed = raw.strip()
+    if not trimmed:
+        raise ValueError("artifact_root must be a non-empty absolute path")
+    if "\0" in trimmed or "\n" in trimmed or "\r" in trimmed:
+        raise ValueError("artifact_root contains illegal control characters")
+    if not trimmed.startswith("/"):
+        raise ValueError(f"artifact_root must be an absolute path, got {raw!r}")
+    if ".." in Path(trimmed).parts:
+        raise ValueError(f"artifact_root must not contain '..' segments, got {raw!r}")
+    normalized = posixpath.normpath(trimmed)
+    if normalized in _FORBIDDEN_EXACT_ARTIFACT_ROOTS or any(
+        normalized.startswith(prefix) for prefix in _FORBIDDEN_PREFIX_ARTIFACT_ROOTS
+    ):
+        raise ValueError(f"artifact_root {normalized!r} points to a protected system directory")
+    return normalized
+
+
+def artifact_roots_overlap(a: str, b: str) -> bool:
+    """True iff normalized absolute paths ``a`` and ``b`` strictly nest inside one another."""
+    na = posixpath.normpath(a)
+    nb = posixpath.normpath(b)
+    if na == nb:
+        return False
+    return na.startswith(nb.rstrip("/") + "/") or nb.startswith(na.rstrip("/") + "/")
 
 
 def user_data_dir() -> Path:

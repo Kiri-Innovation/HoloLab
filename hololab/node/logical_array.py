@@ -17,7 +17,7 @@ from hololab.package_identity import installed_key
 from hololab.protocol import JobDone, JobFailReason, JobStarted
 
 
-async def execute(runtime, assign, cancel_event):
+async def execute(runtime, assign, cancel_event, *, workspace_root: Path | None = None):
     binding = assign.logical_array
     operation = binding.operation
     try:
@@ -53,7 +53,8 @@ async def execute(runtime, assign, cancel_event):
 
             enforce(await runtime._environment_report(codec_pack.manifest, validate_cached=True))
         inputs = await runtime._resolve_input_handles(assign.input_handles)
-        root = Path(config.workspace_root) / "w" / assign.workflow_id / "j" / assign.job_id
+        effective_ws = workspace_root if workspace_root is not None else Path(config.workspace_root)
+        root = effective_ws / "w" / assign.workflow_id / "j" / assign.job_id
         output = root / operation.output
         root.mkdir(parents=True, exist_ok=True)
         request = dict(

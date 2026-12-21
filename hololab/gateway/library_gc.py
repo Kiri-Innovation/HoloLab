@@ -117,6 +117,15 @@ async def claim_delete(
 ):
     lib = service(request)
     await authenticate(lib, node_id, authorization)
+    async with (
+        lib.db.read() as conn,
+        conn.execute(
+            "SELECT 1 FROM library_transfers WHERE action='delete' AND target_node_id=? AND state IN ('pending','waiting','running') LIMIT 1",
+            (node_id,),
+        ) as cur,
+    ):
+        if await cur.fetchone() is None:
+            return {"transfer": None}
     now = time.time()
 
     async def write(conn):
