@@ -155,6 +155,13 @@
       "manifest": "interval-pick@0.1.1/manifest.yaml",
       "code_sha256": "ed4353369fa4b910011101484b962dcfdf7f3c59bcae9ba60ce6bc116ed5ceaa",
       "identity_format": 2
+    },
+    {
+      "name": "builtin/video-trim",
+      "version": "0.1.0",
+      "manifest": "video-trim@0.1.0/manifest.yaml",
+      "code_sha256": "6172de92cac67880b532d8ddb917484f1370a4604f68a842a923a54833a166e3",
+      "identity_format": 2
     }
   ]
 }

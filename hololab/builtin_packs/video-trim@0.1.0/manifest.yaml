@@ -1,0 +1,110 @@
+apiVersion: hololab.dev/v1
+kind: Algorithm
+name: builtin/video-trim
+version: 0.1.0
+description: Trim a video to a [start_seconds, end_seconds) time range relative to its start and output a new MP4 video.
+category: basic/editing/video-trim
+source_entry: video_trim.py
+arrayable: true
+docs: |-
+  Accurately trims a single video to the half-open time interval
+  ``[start_seconds, end_seconds)``, measured in seconds relative to the start
+  of the input video (t = 0 is the first video frame, even when the input
+  container or stream has non-zero initial timestamps).
+
+  Parameters:
+  - ``start_seconds`` (float, default 0, >= 0): inclusive start time in seconds.
+  - ``end_seconds`` (float, default 0, >= 0, optional): exclusive end time in
+    seconds. ``0`` or unset trims through the end of the video, so the defaults
+    (``start_seconds=0``, ``end_seconds=0``) cover the full video. When ``> 0``,
+    ``end_seconds`` must be strictly greater than ``start_seconds``. Values past
+    the input video's duration clamp to the end of the video; ``start_seconds``
+    at or past the video duration (or a range containing no video frames) raises
+    an error.
+
+  Accuracy, timing, and encoding:
+  - Performs frame-accurate re-encoded trimming (never unconditional stream
+    copy) using FFmpeg's ``trim`` / ``atrim`` filters with ``-copyts``,
+    ``-fps_mode passthrough``, and ``-enc_time_base -1``.
+  - Preserves native resolution (never resizes or pads) and frame timing for
+    both CFR (e.g. 24/25/30/29.97 fps) and VFR inputs without duplicating or
+    dropping frames.
+  - Video frame selection precision is exact to the input frame timestamps
+    (frames with relative PTS in ``[start_seconds, end_seconds)``); the output
+    duration reflects the retained frames and their native durations.
+  - Audio (first decodable audio track, if present and overlapping the trimmed
+    window) is trimmed with sample-accurate ``atrim`` and shifted by the same
+    timeline origin as video to preserve A/V sync. Videos without audio (or
+    whose audio does not overlap the trimmed range) produce a valid video-only
+    MP4.
+  - Output is ``output.mp4`` encoded as H.264 (``libx264``, CRF 18,
+    ``preset=medium``, ``yuv420p`` for even dimensions or ``yuv444p`` when
+    width or height is odd to preserve exact resolution) with AAC 192 kbps
+    audio when present, ``+faststart`` for browser playback, and container /
+    stream metadata preserved where supported by MP4. Input files are never
+    modified.
+  - Supports ``arrayable: true`` fan-out over ``arrayed<video-source>`` via the
+    framework's arrayed execution toggle.
+inputs:
+  video:
+    tags:
+    - video-source
+    storage: dir
+    description: >-
+      Single video handle (directory containing one video file, e.g. from
+      builtin/single-video-source, or one element of builtin/video-array-source
+      when arrayed fan-out is enabled).
+params:
+  start_seconds:
+    type: float
+    default: 0
+    min: 0
+    description: >-
+      Inclusive start time in seconds relative to the beginning of the input
+      video (>= 0). Default 0 starts from the beginning.
+  end_seconds:
+    type: float
+    default: 0
+    min: 0
+    optional: true
+    description: >-
+      Exclusive end time in seconds relative to the beginning of the input
+      video. 0 or unset trims to the end of the video; when > 0, must be
+      greater than start_seconds. Values past the video duration clamp to the
+      end.
+outputs:
+  video:
+    tags:
+    - video-source
+    storage: dir
+    description: >-
+      Directory containing the trimmed video (output.mp4), compatible with all
+      video-source consumers and the built-in video-grid preview.
+requires:
+  packages:
+  - ffmpeg
+runtime:
+  mode: host
+  gpu:
+    required: false
+  expected_duration_min:
+  - 0.05
+  - 2.0
+  resources:
+    scratch_gb: 2.0
+    mem_gb: 2.0
+exec:
+  python: video_trim.py
+  args:
+  - --input
+  - '{{ inputs.video }}'
+  - --output
+  - '{{ outputs.video }}'
+  - --start-seconds
+  - '{{ params.start_seconds }}'
+  - --end-seconds
+  - "{{ '' if params.end_seconds is not defined or params.end_seconds is none else params.end_seconds }}"
+idempotency:
+  marker: '{{ outputs.video }}/.hololab-done'
+progress:
+  stdout_regex: \[ITER (\d+)/(\d+)\]
