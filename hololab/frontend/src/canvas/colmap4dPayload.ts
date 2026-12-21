@@ -1,7 +1,7 @@
 /** HTTP/Blob bridge only. Source decoding, sampling and stat live in colmap4d.preview. */
 import { colmap4dUrl } from './colmap4dUrls';
 
-export type Colmap4dPointSource = 'points3d' | 'ray_grid_depth' | 'point_map' | 'none';
+export type Colmap4dPointSource = 'points3d' | 'point_map' | 'none';
 
 export interface ComponentSizes {
   cameras_bytes: number;
@@ -14,6 +14,9 @@ export interface ComponentSizes {
   points3d_count?: number | null;
   dense_sources?: string[];
   dense_image_count?: number | null;
+  dense_total_pixels?: number | null;
+  dense_source_format?: string | null;
+  dense_fields?: string[];
   dense_diagnostic?: string | null;
 }
 interface WireFile {
@@ -32,6 +35,7 @@ interface WirePreview {
 interface WirePointChunk {
   format: string;
   part: string;
+  point_source?: Colmap4dPointSource;
   chunk_index?: number;
   total?: number;
   shown?: number;
@@ -48,31 +52,6 @@ export interface Colmap4dPointChunk {
   done: boolean;
   files: {name: string; blob: Blob}[];
 }
-interface WireFramePreview {
-  source: 'ray_grid_depth' | 'point_map';
-  image_ids: number[];
-  total_pixels: number;
-  sampled_pixels: number;
-  shown: number;
-  timed_points: number;
-  has_time: boolean;
-  stride: number;
-  color_source: 'images' | 'partial' | 'fallback';
-  files: WireFile[];
-}
-export interface Colmap4dFramePayload {
-  source: 'ray_grid_depth' | 'point_map';
-  imageIds: number[];
-  totalPixels: number;
-  sampledPixels: number;
-  shown: number;
-  timedPoints: number;
-  hasTime: boolean;
-  stride: number;
-  colorSource: 'images' | 'partial' | 'fallback';
-  files: {name: string; blob: Blob}[];
-  approxBytes: number;
-}
 function decodeWireFiles(files: WireFile[]) {
   return files.map(file => ({
     name: file.name,
@@ -81,7 +60,7 @@ function decodeWireFiles(files: WireFile[]) {
 }
 export function colmap4dRequestUrl(
   proxyUrl: string,
-  part: 'metadata' | 'cameras' | 'points' | 'frame',
+  part: 'metadata' | 'cameras' | 'points',
   params?: Record<string, string | number | boolean | undefined>,
 ) {
   const path = colmap4dUrl(proxyUrl);
@@ -97,7 +76,7 @@ export function colmap4dRequestUrl(
 }
 async function request<T>(
   proxyUrl: string,
-  part: 'metadata' | 'cameras' | 'points' | 'frame',
+  part: 'metadata' | 'cameras' | 'points',
   signal: AbortSignal,
   cache?: RequestCache,
   params?: Record<string, string | number | boolean | undefined>,
@@ -120,41 +99,6 @@ export async function loadColmap4dPayload(proxyUrl: string, part: 'cameras' | 'p
     files: decodeWireFiles(p.files),
     total: p.total, shown: p.shown, imageNames: p.image_names, estimated: p.estimated,
     cameraBounds: p.camera_bounds, nextOffset: p.next_offset,
-  };
-}
-export async function loadColmap4dFramePoints(
-  proxyUrl: string,
-  options: {
-    imageIds: readonly number[];
-    maxPoints: number;
-    stride?: number;
-    source?: 'auto' | 'ray_grid_depth' | 'point_map';
-    signal: AbortSignal;
-    cache?: RequestCache;
-  },
-): Promise<Colmap4dFramePayload> {
-  const {imageIds, maxPoints, stride, source = 'auto', signal, cache} = options;
-  if (imageIds.length === 0) throw new Error('imageIds must not be empty');
-  const p = await request<WireFramePreview>(proxyUrl, 'frame', signal, cache, {
-    image_ids: imageIds.join(','),
-    max_points: maxPoints,
-    stride,
-    source: source === 'auto' ? undefined : source,
-  });
-  const files = decodeWireFiles(p.files);
-  const approxBytes = files.reduce((sum, f) => sum + f.blob.size, 0);
-  return {
-    source: p.source,
-    imageIds: p.image_ids,
-    totalPixels: p.total_pixels,
-    sampledPixels: p.sampled_pixels,
-    shown: p.shown,
-    timedPoints: p.timed_points,
-    hasTime: Boolean(p.has_time),
-    stride: p.stride,
-    colorSource: p.color_source,
-    files,
-    approxBytes,
   };
 }
 export async function streamColmap4dPoints(

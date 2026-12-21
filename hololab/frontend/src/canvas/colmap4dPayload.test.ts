@@ -1,7 +1,6 @@
 import {afterEach, expect, test, vi} from 'vitest';
 import {
   colmap4dRequestUrl,
-  loadColmap4dFramePoints,
   loadColmap4dMetadata,
   loadColmap4dPayload,
   streamColmap4dPoints,
@@ -113,52 +112,70 @@ test('falls back cleanly when an older node returns single JSON for stream=true'
   expect(chunks).toEqual([5]);
 });
 
-test('requests per-frame dense points with bounded params and surfaces HTTP 503 diagnostics', async () => {
-  expect(colmap4dRequestUrl(base, 'frame', {image_ids: '150', max_points: 40000}))
-    .toBe('/proxy/node/_format/colmap4d/w/workflow/j/job/colmap4d/sparse/0?part=frame&image_ids=150&max_points=40000');
-
-  const fetchMock = vi.fn(async (_url: string) => Response.json({
+test('reads unified point_map metadata capabilities and streams point_map chunks with standard budget', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
     format: 'colmap4d',
-    part: 'frame',
+    part: 'metadata',
     result: {
-      source: 'ray_grid_depth',
-      image_ids: [150],
-      total_pixels: 147456,
-      sampled_pixels: 36864,
-      shown: 36864,
-      timed_points: 36864,
-      has_time: true,
-      stride: 2,
-      color_source: 'images',
-      files: [
-        {name: 'points3D.bin', base64: btoa('pts')},
-        {name: 'points_t.bin', base64: btoa('ts')},
-      ],
+      cameras_bytes: 100,
+      points_bytes: 8,
+      images_bytes: 32000,
+      points_geometry_bytes: 8,
+      points_time_bytes: 0,
+      point_source: 'point_map',
+      points3d_count: 0,
+      dense_sources: ['point_map'],
+      dense_image_count: 300,
+      dense_total_pixels: 44236800,
+      dense_source_format: 'unified_v2',
+      dense_fields: ['R', 'G', 'B', 'D'],
+      dense_diagnostic: null,
     },
-  }));
-  vi.stubGlobal('fetch', fetchMock);
-  const frame = await loadColmap4dFramePoints(base, {
-    imageIds: [150],
-    maxPoints: 40000,
-    source: 'ray_grid_depth',
-    signal: new AbortController().signal,
-  });
-  expect(frame.source).toBe('ray_grid_depth');
-  expect(frame.shown).toBe(36864);
-  expect(frame.stride).toBe(2);
-  expect(frame.files.map(f => f.name)).toEqual(['points3D.bin', 'points_t.bin']);
-  expect(frame.approxBytes).toBe(5);
-  expect(fetchMock.mock.calls[0][0]).toContain('part=frame');
-  expect(fetchMock.mock.calls[0][0]).toContain('image_ids=150');
-  expect(fetchMock.mock.calls[0][0]).toContain('source=ray_grid_depth');
+  })));
+  const meta = await loadColmap4dMetadata(base, new AbortController().signal);
+  expect(meta.point_source).toBe('point_map');
+  expect(meta.dense_image_count).toBe(300);
+  expect(meta.dense_total_pixels).toBe(44236800);
 
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json(
-    {detail: 'colmap4d.ray_depth SDK is not installed on this compute node'},
-    {status: 503},
-  )));
-  await expect(loadColmap4dFramePoints(base, {
-    imageIds: [1],
-    maxPoints: 40000,
+  const lines = [
+    JSON.stringify({
+      format: 'colmap4d',
+      part: 'points',
+      point_source: 'point_map',
+      chunk_index: 0,
+      total: 44236800,
+      shown: 10000,
+      chunk_shown: 10000,
+      done: false,
+      files: [
+        {name: 'points3D.bin', base64: btoa('chunk0')},
+        {name: 'points_t.bin', base64: btoa('t0')},
+      ],
+    }),
+    JSON.stringify({
+      format: 'colmap4d',
+      part: 'points',
+      point_source: 'point_map',
+      chunk_index: 1,
+      total: 44236800,
+      shown: 200000,
+      chunk_shown: 190000,
+      done: true,
+      files: [
+        {name: 'points3D.bin', base64: btoa('chunk1')},
+        {name: 'points_t.bin', base64: btoa('t1')},
+      ],
+    }),
+  ].join('\n') + '\n';
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(lines, {
+    status: 200,
+    headers: {'content-type': 'application/x-ndjson'},
+  })));
+  const seen: number[] = [];
+  const res = await streamColmap4dPoints(base, {
     signal: new AbortController().signal,
-  })).rejects.toThrow('colmap4d.ray_depth');
+    onChunk: chunk => seen.push(chunk.shown),
+  });
+  expect(res).toEqual({total: 44236800, shown: 200000});
+  expect(seen).toEqual([10000, 200000]);
 });

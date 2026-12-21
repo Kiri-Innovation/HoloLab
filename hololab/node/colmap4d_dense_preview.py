@@ -1,62 +1,95 @@
-"""Bounded, per-frame dense point reconstruction adapter for COLMAP4D previews.
+"""Bounded global spatiotemporal random sampling adapter for COLMAP4D point_map previews.
 
-Supports:
-1. ``colmap4d.ray_depth`` (per-image ``ray_grid + depth_map`` via SDK
-   ``read_image_ray_depth`` + ``lift_pixels_local_xyz``).
-2. Legacy ``colmap4d.point_map`` v0 sidecar (``point_maps.json`` +
-   ``point_maps/<IMAGE_ID>.npy`` via SDK ``load_point_map(..., mmap_mode="r")``).
+Unifies ``point_map`` preview loading with standard ``points3D`` streaming:
 
-All format parsing and pixel lifting are delegated to the ``colmap4d`` SDK.
-This adapter enforces bounded memory (one image decoded at a time, capped
-image count and point budget), world-frame pose transformation, single-image
-RGB sampling with safe fallback, truthful timestamps (never fabricating sync),
-O(1) cache dependency fingerprinting, and actionable diagnostics.
+- Uses the official ``colmap4d.point_map`` SDK (``load_point_maps_manifest``,
+  ``read_point_map_with_ray_grid``, ``sample_point_map_pixels``) covering:
+  * Unified ``.c4pm`` (manifest v2): ``XYZ``, ``XYZRGB``, ``D``, ``RGBD``,
+    ``XYZD``, ``XYZRGBD`` with decoupled ``ray_grid`` OR standard COLMAP
+    camera unprojection (``PINHOLE``, ``SIMPLE_PINHOLE``, ``RADIAL``,
+    ``OPENCV``, ``OPENCV_FISHEYE``).
+  * Legacy v0 ``point_maps.json`` + ``point_maps/<IMAGE_ID>.npy``.
+  * Legacy v1 ``z_depth`` ``depth_maps.json`` + ``ray_grids.json``.
+- Performs true global uniform random subsampling across ALL spatiotemporal
+  candidate pixels on the server BEFORE transmission, under the same overall
+  budget as standard ``points3D`` (default 200,000 points, deterministic seed):
+  * Uses ``multivariate_hypergeometric`` over per-frame grid sizes ``H_i * W_i``
+    (never fixed ``budget / F``) so unequal frame resolutions, mixed cameras,
+    and unequal valid-pixel densities are sampled with exact global fairness.
+  * When invalid/masked pixels cause Round 1 to fall short of ``budget``, runs
+    a bounded disjoint refill round with a bounded uniform reservoir of size
+    ``budget - kept`` so inclusion probability stays globally uniform.
+  * Visits frames in deterministic low-discrepancy spatiotemporal order so
+    even Chunk 0 spans ``[t_min .. t_max]`` and all cameras.
+  * Keeps peak memory strictly bounded (one frame + at most one RGB PNG at a
+    time; never materializes all 44M+ points).
+- Preserves each ``point_map``'s own time-center semantics via a dedicated
+  adapter layer (honoring explicit per-point-map time centers or explicit
+  timeless markers when provided by the SDK/manifest, defaulting to the
+  associated observation's ``times.*`` timestamp only when omitted, and never
+  fabricating timestamps for timeless models).
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import math
+import numbers
 import os
 import struct
+import threading
+from collections import OrderedDict
+from collections.abc import Iterator
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
 from typing import Any, Literal
 
 _U64 = struct.Struct("<Q")
-_MAX_FRAME_IMAGE_IDS = 32
-_MAX_FRAME_POINTS = 200_000
+_POINT_RECORD = struct.Struct("<QdddBBBdQ")
+_POINT_TIME = struct.Struct("<Qq")
+_FIRST_CHUNK_CAP = 10_000
 _DEFAULT_FALLBACK_RGB = (200, 200, 200)
+_MAX_RAY_GRID_CACHE = 4
+_MAX_STAT_MANIFEST_FILES = 2_000
+_MAX_REFILL_DRAWS_FLOOR = 1_000_000
 
 _DENSE_SIDE_PREFIXES = ("ray_grid", "ray_depth", "depth_map", "point_map")
-_DENSE_FILE_EXTS = (
-    ".c4ray",
-    ".c4dep",
-    ".npy",
-    ".npz",
-    ".png",
-    ".tif",
-    ".tiff",
-    ".exr",
-    ".bin",
-    ".json",
-)
-
-DenseSourceKind = Literal["ray_grid_depth", "point_map", "none"]
 
 
 @dataclass(frozen=True)
 class DenseCapabilities:
-    """Detected point-cloud sources for a COLMAP4D model directory."""
+    """Detected point-cloud source capabilities for a COLMAP4D model directory."""
 
-    point_source: Literal["points3d", "ray_grid_depth", "point_map", "none"]
+    point_source: Literal["points3d", "point_map", "none"]
     points3d_count: int | None
     has_points3d: bool
     dense_sources: tuple[str, ...]
     dense_image_count: int | None
+    dense_total_pixels: int | None = None
+    dense_source_format: str | None = None
+    dense_fields: tuple[str, ...] = ()
+    dense_time_sync_status: str | None = None
+    dense_clock_domains: tuple[str, ...] = ()
     dense_diagnostic: str | None = None
+
+
+@dataclass(frozen=True)
+class _CandidateFrame:
+    """One registered COLMAP image paired with its indexed point_map metadata."""
+
+    image_id: int
+    camera_id: int
+    image_name: str
+    qvec: tuple[float, float, float, float]
+    tvec: tuple[float, float, float]
+    meta: Any
+    height: int
+    width: int
+    num_pixels: int
+    time_ns: int | None
 
 
 def _import_optional_module(name: str):
@@ -71,7 +104,7 @@ def _import_numpy():
         import numpy as np
     except ImportError as exc:
         raise RuntimeError(
-            "NumPy is required on the compute node for dense COLMAP4D frame previews"
+            "NumPy is required on the compute node for COLMAP4D point_map previews"
         ) from exc
     return np
 
@@ -85,14 +118,14 @@ def _import_pil_image():
 
 
 def dense_library_sources() -> tuple[tuple[str, str], ...]:
-    """Return ``(resolved_path, sha256)`` tuples for dense preview code + SDK modules.
+    """Return ``(resolved_path, sha256)`` tuples for adapter + SDK modules.
 
     Included in ``FormatPreviewCache`` identity so any change to this adapter or
-    the installed ``colmap4d.ray_depth`` / ``colmap4d.point_map`` SDK invalidates
+    the installed ``colmap4d.point_map`` / ``colmap4d.ray_depth`` SDK invalidates
     stale cache entries automatically.
     """
     paths: list[Path] = [Path(__file__)]
-    for mod_name in ("colmap4d.ray_depth", "colmap4d.point_map"):
+    for mod_name in ("colmap4d.point_map", "colmap4d.ray_depth"):
         mod = _import_optional_module(mod_name)
         mod_file = getattr(mod, "__file__", None) if mod is not None else None
         if mod_file:
@@ -131,7 +164,7 @@ def _resolve_images_root(path: Path, sparse: Path) -> Path:
 
 
 def _safe_image_file(images_root: Path, image_name: str) -> Path | None:
-    """Return a validated regular image file inside ``images_root``, rejecting symlinks/escapes."""
+    """Return a validated regular image file inside ``images_root``, rejecting escapes."""
     if not image_name or image_name.startswith("/") or "\\" in image_name:
         return None
     parts = image_name.split("/")
@@ -153,12 +186,14 @@ def _safe_image_file(images_root: Path, image_name: str) -> Path | None:
     return cur
 
 
-def _first_image_id(library, sparse: Path) -> int | None:
-    images_table = library._table(sparse, "images", optional=True)
-    if images_table is None:
+def _resolve_manifest_relpath(sparse: Path, relpath: str) -> Path | None:
+    """Resolve a manifest-declared relative path strictly within ``sparse``."""
+    if not relpath or relpath.startswith("/") or "\\" in relpath:
         return None
-    first = next(library._image_headers(images_table), None)
-    return int(first.id) if first is not None else None
+    parts = relpath.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    return sparse.joinpath(*parts)
 
 
 def _has_points3d_fast(library, sparse: Path) -> tuple[bool, int | None]:
@@ -169,148 +204,224 @@ def _has_points3d_fast(library, sparse: Path) -> tuple[bool, int | None]:
     if table.suffix == ".bin":
         count = library._point_count(table)
         return count > 0, count
-    # For TXT, peek only the first non-comment row to stay O(1).
     first_row = next(library._text_rows(table), None)
     if first_row is None:
         return False, 0
     return True, None
 
 
-def _dir_has_ray_depth_markers(sparse: Path) -> bool:
-    """Fast O(1) top-level check for ray_grid/depth_map sidecar files on disk."""
+def _dir_has_dense_markers(sparse: Path) -> bool:
+    """Fast O(1) top-level check for point_map / depth_map sidecar markers."""
     try:
         for entry in os.scandir(sparse):
-            name = entry.name.lower()
-            if name.startswith(("ray_grid", "ray_depth", "depth_map")):
+            if entry.name.lower().startswith(_DENSE_SIDE_PREFIXES):
                 return True
     except OSError:
         return False
     return False
 
 
-def _probe_ray_depth(library, sparse: Path) -> tuple[bool, int | None, str | None]:
-    """Probe whether ``sparse`` has readable ``ray_grid + depth_map`` via SDK.
+def _read_cameras_map(library, sparse: Path) -> dict[int, Any]:
+    """Read COLMAP ``cameras.{bin,txt}`` via ``colmap4d.colmap_io``."""
+    table = library._table(sparse, "cameras", optional=True)
+    if table is None:
+        return {}
+    colmap_io = _import_optional_module("colmap4d.colmap_io")
+    if colmap_io is None:
+        return {}
+    if table.suffix == ".bin":
+        return colmap_io.read_cameras_bin(table)
+    return colmap_io.read_cameras_txt(table)
 
-    Uses zero-dep ``colmap4d.ray_depth.load_ray_depth_manifests`` when available so
-    ``part=metadata`` stays O(1) without decoding binary ``.c4ray``/``.c4dep`` arrays.
-    Returns ``(available, indexed_count_or_None, diagnostic_error_or_None)``.
+
+def _resolve_model_point_map_times(
+    sparse: Path,
+    pm_sdk: Any,
+    active_image_ids: set[int] | None = None,
+) -> tuple[dict[int, int | None], str, tuple[str, ...]]:
+    """Resolve authoritative per-point_map timestamps via ``colmap4d.point_map.resolve_point_maps_times``.
+
+    Honors SDK ``time_source`` semantics (``explicit`` > ``inherit_image`` > ``none``/``missing``)
+    and strictly refuses to merge or fabricate synchronization across distinct ``clock_domain``s:
+    - When timed point_maps span multiple distinct ``clock_domain`` values, or when point_map
+      ``clock_domain`` conflicts with ``time_meta.json`` while image timestamps exist, returns
+      ``None`` for all emitted point timestamps (untimed display, never cross-domain merging)
+      alongside an explicit ``time_sync_status``.
     """
-    rd = _import_optional_module("colmap4d.ray_depth")
-    if rd is None:
-        if _dir_has_ray_depth_markers(sparse):
+    resolve_all = getattr(pm_sdk, "resolve_point_maps_times", None)
+    if not callable(resolve_all):
+        raise RuntimeError(
+            "Installed colmap4d.point_map SDK is missing resolve_point_maps_times; "
+            "update colmap4d on this compute node"
+        )
+    resolved_map = resolve_all(sparse, include_legacy=True)
+    if active_image_ids is not None:
+        active = {iid: rt for iid, rt in resolved_map.items() if iid in active_image_ids}
+    else:
+        active = dict(resolved_map)
+
+    group_fn = getattr(pm_sdk, "group_point_map_times_by_clock_domain", None)
+    if callable(group_fn):
+        grouped = group_fn(active)
+    else:
+        grouped = {}
+        for iid, rt in active.items():
+            if rt.time_ns is not None:
+                grouped.setdefault(rt.clock_domain, {})[iid] = rt
+
+    if not grouped:
+        return {iid: None for iid in active}, "untimed", ()
+
+    domain_labels = tuple(sorted("<undeclared>" if d is None else str(d) for d in grouped))
+    if len(grouped) > 1:
+        return {iid: None for iid in active}, "mixed_clock_domains", domain_labels
+
+    has_image_times = any(rt.image_time_ns is not None for rt in active.values())
+    if has_image_times and any(
+        rt.time_ns is not None and rt.domain_matches_image is False for rt in active.values()
+    ):
+        return {iid: None for iid in active}, "clock_domain_mismatch_with_images", domain_labels
+
+    out = {iid: rt.time_ns for iid, rt in active.items()}
+    return out, "synchronized", domain_labels
+
+
+def _probe_unified_point_maps(library, sparse: Path) -> tuple[bool, dict[str, Any], str | None]:
+    """O(1) manifest-based probe via unified ``colmap4d.point_map.load_point_maps_manifest``."""
+    pm_sdk = _import_optional_module("colmap4d.point_map")
+    if pm_sdk is None:
+        if _dir_has_dense_markers(sparse):
             return (
                 False,
-                None,
-                "Model contains ray_grid/depth_map data, but colmap4d.ray_depth SDK is not "
+                {},
+                "Model contains point_map/depth_map data, but colmap4d.point_map SDK is not "
                 "installed on this compute node",
             )
-        return False, None, None
+        return False, {}, None
 
-    load_manifests = getattr(rd, "load_ray_depth_manifests", None)
-    if callable(load_manifests):
-        ray_json_name = getattr(rd, "RAY_GRIDS_JSON", "ray_grids.json")
-        dep_json_name = getattr(rd, "DEPTH_MAPS_JSON", "depth_maps.json")
-        has_ray_json = (sparse / ray_json_name).exists()
-        has_dep_json = (sparse / dep_json_name).exists()
-        if not has_ray_json and not has_dep_json:
-            return False, None, None
-        try:
-            manifests = load_manifests(sparse)
-        except Exception as exc:
-            return False, None, f"Invalid {ray_json_name}/{dep_json_name}: {exc}"
-        depth_maps = getattr(manifests, "depth_maps", {}) or {}
-        ray_grids = getattr(manifests, "ray_grids", {}) or {}
-        if not depth_maps:
-            return False, 0, None
-        ref_grids = {meta.ray_grid_id for meta in depth_maps.values()}
-        missing_grids = sorted(rg_id for rg_id in ref_grids if rg_id not in ray_grids)
-        if len(missing_grids) == len(ref_grids):
+    load_manifest = getattr(pm_sdk, "load_point_maps_manifest", None)
+    if not callable(load_manifest):
+        if _dir_has_dense_markers(sparse):
             return (
                 False,
-                len(depth_maps),
-                f"{dep_json_name} references missing ray_grid_id(s) {missing_grids[:3]} "
-                f"in {ray_json_name}",
+                {},
+                "Installed colmap4d.point_map SDK does not expose load_point_maps_manifest; "
+                "update colmap4d on this compute node",
             )
-        return True, len(depth_maps), None
+        return False, {}, None
 
-    # Fallback probe for minimal stubs exposing only read_image_ray_depth(model_dir, image_id).
-    read_fn = getattr(rd, "read_image_ray_depth", None)
-    if not callable(read_fn):
-        return (
-            False,
-            None,
-            "colmap4d.ray_depth is installed but missing read_image_ray_depth",
-        )
-    sample_id = _first_image_id(library, sparse)
-    if sample_id is None:
-        return False, 0, None
     try:
-        res = read_fn(sparse, sample_id)
-    except (FileNotFoundError, KeyError):
-        return False, None, None
+        manifest = load_manifest(sparse, include_legacy=True)
     except Exception as exc:
-        if _dir_has_ray_depth_markers(sparse):
-            return False, None, f"Failed to read ray_grid/depth_map for image {sample_id}: {exc}"
-        return False, None, None
-    if res is None:
-        return False, None, None
-    if isinstance(res, tuple) and len(res) >= 2 and res[0] is not None and res[1] is not None:
-        return True, None, None
-    return False, None, None
+        return False, {}, f"Invalid point_map manifest: {exc}"
 
+    point_maps = getattr(manifest, "point_maps", None) or {}
+    skipped = getattr(manifest, "skipped_legacy_image_ids", None) or {}
+    if not point_maps:
+        if skipped:
+            sample_reason = next(iter(skipped.values()))
+            return False, {}, f"No compatible point_map entries: {sample_reason}"
+        return False, {}, None
 
-def _probe_point_map(sparse: Path) -> tuple[bool, int | None, str | None]:
-    """Probe whether ``sparse`` has legacy ``point_maps.json`` via ``colmap4d.point_map``."""
-    index_path = sparse / "point_maps.json"
-    if not index_path.exists():
-        return False, None, None
-    pm = _import_optional_module("colmap4d.point_map")
-    if pm is None:
-        return (
-            False,
-            None,
-            "Model contains point_maps.json, but colmap4d.point_map SDK is not installed "
-            "on this compute node",
-        )
-    try:
-        index = pm.read_point_map_index(sparse)
-    except Exception as exc:
-        return False, None, f"Invalid point_maps.json: {exc}"
-    images = index.get("images") if isinstance(index, dict) else None
-    if isinstance(images, dict) and len(images) > 0:
-        return True, len(images), None
-    return False, 0, None
+    # Validate decoupled ray_grid references and camera unprojection models in O(F).
+    ref_grids = {m.ray_grid_id for m in point_maps.values() if m.ray_grid_id is not None}
+    if ref_grids:
+        rd_mod = _import_optional_module("colmap4d.ray_depth")
+        load_rg = getattr(rd_mod, "load_ray_grids_manifest", None) if rd_mod is not None else None
+        if callable(load_rg):
+            try:
+                ray_grids = load_rg(sparse)
+            except Exception as exc:
+                return False, {}, f"Invalid ray_grids.json referenced by point_maps: {exc}"
+            missing_grids = sorted(rg_id for rg_id in ref_grids if rg_id not in ray_grids)
+            if len(missing_grids) == len(ref_grids):
+                return (
+                    False,
+                    {},
+                    f"point_maps references missing ray_grid_id(s) {missing_grids[:3]} "
+                    "in ray_grids.json",
+                )
+
+    needs_camera = any(
+        m.has_depth and not m.has_xyz and m.ray_grid_id is None for m in point_maps.values()
+    )
+    if needs_camera:
+        supported_models = set(getattr(pm_sdk, "SUPPORTED_CAMERA_UNPROJECTION_MODELS", ()))
+        cams = _read_cameras_map(library, sparse)
+        if not cams:
+            return (
+                False,
+                {},
+                "point_map contains depth-only 'D' without ray_grid_id, "
+                "but cameras table is missing",
+            )
+        if supported_models:
+            # Check referenced cameras (if camera_id declared) or all cameras.
+            req_cam_ids = {
+                m.camera_id
+                for m in point_maps.values()
+                if m.has_depth
+                and not m.has_xyz
+                and m.ray_grid_id is None
+                and m.camera_id is not None
+            }
+            check_cams = [cams[cid] for cid in req_cam_ids if cid in cams] or list(cams.values())
+            unsupported = sorted({c.model for c in check_cams if c.model not in supported_models})
+            if unsupported and len(unsupported) == len({c.model for c in check_cams}):
+                return (
+                    False,
+                    {},
+                    f"point_map 'D' without ray_grid_id uses unsupported camera model(s) "
+                    f"{unsupported}; supported: {sorted(supported_models)}",
+                )
+
+    total_pixels = sum(
+        int(m.pixel_domain.width) * int(m.pixel_domain.height) for m in point_maps.values()
+    )
+    field_order = getattr(pm_sdk, "POINT_MAP_FIELDS", ("X", "Y", "Z", "R", "G", "B", "D"))
+    seen_fields: set[str] = set()
+    for m in point_maps.values():
+        seen_fields.update(m.fields)
+    ordered_fields = tuple(f for f in field_order if f in seen_fields)
+
+    time_sync_status: str | None = None
+    clock_domains: tuple[str, ...] = ()
+    if callable(getattr(pm_sdk, "resolve_point_maps_times", None)):
+        try:
+            _, time_sync_status, clock_domains = _resolve_model_point_map_times(sparse, pm_sdk)
+        except Exception as exc:
+            return False, {}, f"Invalid point_map time metadata: {exc}"
+
+    info = {
+        "image_count": len(point_maps),
+        "total_pixels": total_pixels,
+        "source_format": getattr(manifest, "source_format", None),
+        "fields": ordered_fields,
+        "time_sync_status": time_sync_status,
+        "clock_domains": clock_domains,
+    }
+    return True, info, None
 
 
 def detect_dense_capabilities(library, path: Path) -> DenseCapabilities:
     """Detect active 3D point source without reading dense payload bodies."""
     sparse = library._directory(path)
     has_p3d, p3d_count = _has_points3d_fast(library, sparse)
-    has_rd, rd_count, rd_diag = _probe_ray_depth(library, sparse)
-    has_pm, pm_count, pm_diag = _probe_point_map(sparse)
+    has_pm, pm_info, pm_diag = _probe_unified_point_maps(library, sparse)
 
-    dense_sources: list[str] = []
-    if has_rd:
-        dense_sources.append("ray_grid_depth")
-    if has_pm:
-        dense_sources.append("point_map")
-
+    dense_sources = ("point_map",) if has_pm else ()
     if has_p3d:
         return DenseCapabilities(
             point_source="points3d",
             points3d_count=p3d_count,
             has_points3d=True,
-            dense_sources=tuple(dense_sources),
-            dense_image_count=rd_count if has_rd else pm_count,
-            dense_diagnostic=None,
-        )
-    if has_rd:
-        return DenseCapabilities(
-            point_source="ray_grid_depth",
-            points3d_count=0,
-            has_points3d=False,
-            dense_sources=tuple(dense_sources),
-            dense_image_count=rd_count,
+            dense_sources=dense_sources,
+            dense_image_count=pm_info.get("image_count") if has_pm else None,
+            dense_total_pixels=pm_info.get("total_pixels") if has_pm else None,
+            dense_source_format=pm_info.get("source_format") if has_pm else None,
+            dense_fields=pm_info.get("fields", ()) if has_pm else (),
+            dense_time_sync_status=pm_info.get("time_sync_status") if has_pm else None,
+            dense_clock_domains=pm_info.get("clock_domains", ()) if has_pm else (),
             dense_diagnostic=None,
         )
     if has_pm:
@@ -318,9 +429,14 @@ def detect_dense_capabilities(library, path: Path) -> DenseCapabilities:
             point_source="point_map",
             points3d_count=0,
             has_points3d=False,
-            dense_sources=tuple(dense_sources),
-            dense_image_count=pm_count,
-            dense_diagnostic=rd_diag,
+            dense_sources=dense_sources,
+            dense_image_count=pm_info["image_count"],
+            dense_total_pixels=pm_info["total_pixels"],
+            dense_source_format=pm_info["source_format"],
+            dense_fields=pm_info["fields"],
+            dense_time_sync_status=pm_info.get("time_sync_status"),
+            dense_clock_domains=pm_info.get("clock_domains", ()),
+            dense_diagnostic=None,
         )
     return DenseCapabilities(
         point_source="none",
@@ -328,75 +444,96 @@ def detect_dense_capabilities(library, path: Path) -> DenseCapabilities:
         has_points3d=False,
         dense_sources=(),
         dense_image_count=0,
-        dense_diagnostic=rd_diag or pm_diag,
+        dense_total_pixels=0,
+        dense_source_format=None,
+        dense_fields=(),
+        dense_time_sync_status=None,
+        dense_clock_domains=(),
+        dense_diagnostic=pm_diag,
     )
 
 
-def _qvec_to_rotmat(qvec: list[float], np_mod):
-    """Convert COLMAP world-to-camera quaternion ``[qw, qx, qy, qz]`` to 3x3 ``R_cw``."""
-    q = np_mod.asarray(qvec, dtype=np_mod.float64)
-    if q.shape != (4,) or not np_mod.isfinite(q).all():
-        raise ValueError(f"Invalid non-finite camera quaternion: {qvec!r}")
-    norm = float(np_mod.linalg.norm(q))
-    if not math.isfinite(norm) or norm <= 0.0:
-        raise ValueError(f"Zero-norm camera quaternion: {qvec!r}")
-    w, x, y, z = (q / norm).tolist()
-    return np_mod.array(
-        [
-            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
-            [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
-            [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
-        ],
-        dtype=np_mod.float64,
-    )
+def dense_metadata_extra_paths(library, path: Path) -> list[Path]:
+    """Return O(1) top-level dense index/dir paths for ``part=metadata`` cache keys."""
+    sparse = library._directory(path)
+    extra: list[Path] = []
+    try:
+        entries = sorted(os.scandir(sparse), key=lambda e: e.name)
+    except OSError:
+        return extra
+    for entry in entries:
+        if entry.name.lower().startswith(_DENSE_SIDE_PREFIXES):
+            extra.append(Path(entry.path))
+    return extra
 
 
-def _camera_local_to_world(xyz_cam, qvec: list[float], tvec: list[float], np_mod):
-    """Transform camera-local points ``(N, 3)`` to world coordinates using ``(qvec, tvec)``.
+def dense_points_extra_paths(library, path: Path) -> list[Path]:
+    """Return stat dependency paths for ``part=points`` when backed by ``point_map``.
 
-    COLMAP stores world-to-camera ``P_cam = R_cw @ P_world + t_cw``, so
-    ``P_world = R_cw^T @ (P_cam - t_cw) = (P_cam - t_cw) @ R_cw`` for row vectors.
+    Includes ``cameras.*``, ``images.*``, ``times.*``, ``time_meta.json``, manifests,
+    manifest-referenced ``point_map`` / ``ray_grid`` files (bounded up to
+    ``_MAX_STAT_MANIFEST_FILES`` entries), and the sibling ``images/`` directory
+    when any point_map lacks embedded RGB.
     """
-    t = np_mod.asarray(tvec, dtype=np_mod.float64)
-    if t.shape != (3,) or not np_mod.isfinite(t).all():
-        raise ValueError(f"Invalid non-finite camera translation: {tvec!r}")
-    r_cw = _qvec_to_rotmat(qvec, np_mod)
-    return (xyz_cam - t) @ r_cw
+    sparse = library._directory(path)
+    extra: list[Path] = []
+    seen: set[str] = set()
 
+    def add_path(p: Path) -> None:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            extra.append(p)
 
-def _depth_hw(depth: Any) -> tuple[int, int]:
-    """Extract ``(height, width)`` from a ``DepthMap`` or raw depth array."""
-    meta = getattr(depth, "meta", None)
-    pixel_domain = getattr(meta, "pixel_domain", None) if meta is not None else None
-    if pixel_domain is not None:
-        ph = getattr(pixel_domain, "height", None)
-        pw = getattr(pixel_domain, "width", None)
-        if isinstance(ph, int) and isinstance(pw, int) and ph > 0 and pw > 0:
-            return ph, pw
-    shape = getattr(depth, "shape", None)
-    if isinstance(shape, tuple) and len(shape) >= 2:
-        h, w = int(shape[0]), int(shape[1])
-        if h > 0 and w > 0:
-            return h, w
-    height = getattr(depth, "height", None)
-    width = getattr(depth, "width", None)
-    if isinstance(height, int) and isinstance(width, int) and height > 0 and width > 0:
-        return height, width
-    for attr in ("values", "depth", "data", "array"):
-        inner = getattr(depth, attr, None)
-        if inner is not None and inner is not depth:
-            return _depth_hw(inner)
-    raise ValueError(
-        f"Cannot determine (H, W) dimensions from depth object: {type(depth).__name__}"
-    )
+    # Point-map world reconstruction depends on cameras (PINHOLE), poses (images), and times.
+    for stem in ("cameras", "images", "times"):
+        for ext in ("bin", "txt"):
+            add_path(sparse / f"{stem}.{ext}")
+    add_path(sparse / "time_meta.json")
 
+    try:
+        for entry in sorted(os.scandir(sparse), key=lambda e: e.name):
+            if entry.name.lower().startswith(_DENSE_SIDE_PREFIXES):
+                add_path(Path(entry.path))
+    except OSError:
+        pass
 
-def _sample_grid_indices(height: int, width: int, step: int, np_mod):
-    """Return flattened integer-center pixel indices ``(xs, ys)`` at spacing ``step``."""
-    ys = np_mod.arange(0, height, step, dtype=np_mod.int64)
-    xs = np_mod.arange(0, width, step, dtype=np_mod.int64)
-    gy, gx = np_mod.meshgrid(ys, xs, indexing="ij")
-    return gx.reshape(-1), gy.reshape(-1)
+    pm_sdk = _import_optional_module("colmap4d.point_map")
+    rd_mod = _import_optional_module("colmap4d.ray_depth")
+    load_manifest = getattr(pm_sdk, "load_point_maps_manifest", None) if pm_sdk else None
+    manifest = None
+    if callable(load_manifest):
+        try:
+            manifest = load_manifest(sparse, include_legacy=True)
+        except Exception:
+            manifest = None
+
+    needs_external_rgb = True
+    if manifest is not None and manifest.point_maps:
+        needs_external_rgb = any(not m.has_rgb for m in manifest.point_maps.values())
+        if len(manifest.point_maps) <= _MAX_STAT_MANIFEST_FILES:
+            ray_grids = {}
+            load_rg = getattr(rd_mod, "load_ray_grids_manifest", None) if rd_mod else None
+            if callable(load_rg) and (sparse / "ray_grids.json").exists():
+                try:
+                    ray_grids = load_rg(sparse)
+                except Exception:
+                    ray_grids = {}
+            for iid in sorted(manifest.point_maps):
+                meta = manifest.point_maps[iid]
+                p = _resolve_manifest_relpath(sparse, meta.path)
+                if p is not None:
+                    add_path(p)
+                if meta.ray_grid_id and meta.ray_grid_id in ray_grids:
+                    rg_p = _resolve_manifest_relpath(sparse, ray_grids[meta.ray_grid_id].path)
+                    if rg_p is not None:
+                        add_path(rg_p)
+
+    if needs_external_rgb:
+        images_root = _resolve_images_root(path, sparse)
+        add_path(images_root)
+
+    return extra
 
 
 def _sample_image_rgb(
@@ -410,12 +547,7 @@ def _sample_image_rgb(
     *,
     pixel_domain: Any | None = None,
 ) -> tuple[Any, bool]:
-    """Read only the requested image's RGB and sample colors for ``(xs, ys)``.
-
-    Honors ``pixel_domain.grid_index_to_source_colmap`` when present (covering
-    cropped and resized grids accurately). Falls back cleanly to a neutral gray
-    when the image file or Pillow is unavailable.
-    """
+    """Read ONLY the requested image's RGB and sample colors for ``(xs, ys)``."""
     n = len(xs)
     pil_image = _import_pil_image()
     img_path = _safe_image_file(images_root, image_name)
@@ -465,7 +597,6 @@ def _sample_image_rgb(
     if img_h == height and img_w == width:
         return rgb_img[ys, xs], True
 
-    # Map depth/point-map pixel centers proportionally onto differing RGB resolution.
     rx = np_mod.clip(
         np_mod.floor((xs.astype(np_mod.float64) + 0.5) * (img_w / width)).astype(np_mod.int64),
         0,
@@ -479,15 +610,60 @@ def _sample_image_rgb(
     return rgb_img[ry, rx], True
 
 
-def _close_memmap(arr, np_mod) -> None:
-    if isinstance(arr, np_mod.memmap):
-        mm = getattr(arr, "_mmap", None)
-        if mm is not None:
-            mm.close()
+def _low_discrepancy_order(n: int) -> list[int]:
+    """Deterministic recursive-midpoint order over ``range(n)``.
+
+    Starts with ``[0, n - 1, n // 2, ...]`` so even the very first streamed chunk
+    spans the full timeline ``[t_min .. t_max]`` and camera diversity.
+    """
+    if n <= 0:
+        return []
+    if n == 1:
+        return [0]
+    order = [0, n - 1]
+    seen = {0, n - 1}
+    intervals: list[tuple[int, int]] = [(0, n - 1)]
+    while intervals:
+        next_intervals: list[tuple[int, int]] = []
+        for lo, hi in intervals:
+            if hi - lo <= 1:
+                continue
+            mid = (lo + hi) // 2
+            if mid not in seen:
+                seen.add(mid)
+                order.append(mid)
+            next_intervals.append((lo, mid))
+            next_intervals.append((mid, hi))
+        intervals = next_intervals
+    return order
 
 
-def _pack_points_and_times(xyz_list: list, rgb_list: list, time_list: list[int | None], np_mod):
-    """Vectorized binary packing of standard COLMAP ``points3D.bin`` and ``points_t.bin``."""
+def _sample_disjoint_indices(total: int, used: Any | None, count: int, rng, np_mod):
+    """Draw ``count`` distinct random indices from ``[0, total) \\ used``."""
+    if count <= 0:
+        return np_mod.empty(0, dtype=np_mod.int64)
+    if used is None or len(used) == 0:
+        return rng.choice(total, size=count, replace=False).astype(np_mod.int64, copy=False)
+    avail = total - len(used)
+    if count >= avail:
+        mask = np_mod.ones(total, dtype=bool)
+        mask[used] = False
+        return np_mod.flatnonzero(mask).astype(np_mod.int64, copy=False)
+    mask = np_mod.ones(total, dtype=bool)
+    mask[used] = False
+    pool = np_mod.flatnonzero(mask)
+    return rng.choice(pool, size=count, replace=False).astype(np_mod.int64, copy=False)
+
+
+def _pack_chunk_arrays(
+    xyz_parts: list,
+    rgb_parts: list,
+    t_parts: list,
+    *,
+    start_point_id: int,
+    np_mod,
+) -> tuple[bytes, bytes, int, int]:
+    """Vectorized binary packing of ``points3D.bin`` and ``points_t.bin`` for one chunk."""
     point_dtype = np_mod.dtype(
         [
             ("id", "<u8"),
@@ -500,448 +676,692 @@ def _pack_points_and_times(xyz_list: list, rgb_list: list, time_list: list[int |
     )
     time_dtype = np_mod.dtype([("id", "<u8"), ("t_ns", "<i8")], align=False)
 
-    if not xyz_list:
+    if not xyz_parts:
         return _U64.pack(0), _U64.pack(0), 0, 0
 
-    xyz_all = np_mod.concatenate(xyz_list, axis=0)
-    rgb_all = np_mod.concatenate(rgb_list, axis=0)
-    total = int(xyz_all.shape[0])
-    if total == 0:
+    xyz_all = np_mod.concatenate(xyz_parts, axis=0)
+    rgb_all = np_mod.concatenate(rgb_parts, axis=0)
+    n = int(xyz_all.shape[0])
+    if n == 0:
         return _U64.pack(0), _U64.pack(0), 0, 0
 
-    ids = np_mod.arange(1, total + 1, dtype="<u8")
-    pts = np_mod.zeros(total, dtype=point_dtype)
+    ids = np_mod.arange(start_point_id, start_point_id + n, dtype="<u8")
+    pts = np_mod.zeros(n, dtype=point_dtype)
     pts["id"] = ids
     pts["xyz"] = xyz_all
     pts["rgb"] = rgb_all
-    points_bytes = _U64.pack(total) + pts.tobytes()
+    points_bytes = _U64.pack(n) + pts.tobytes()
 
-    timed_chunks: list = []
+    t_chunks: list = []
     cursor = 0
-    for xyz_chunk, t_ns in zip(xyz_list, time_list, strict=True):
-        cnt = int(xyz_chunk.shape[0])
-        if t_ns is not None and cnt > 0:
-            chunk = np_mod.empty(cnt, dtype=time_dtype)
-            chunk["id"] = ids[cursor : cursor + cnt]
-            chunk["t_ns"] = int(t_ns)
-            timed_chunks.append(chunk)
+    for xyz_c, t_val in zip(xyz_parts, t_parts, strict=True):
+        cnt = int(xyz_c.shape[0])
+        if cnt > 0 and t_val is not None:
+            if isinstance(t_val, numbers.Integral):
+                tc = np_mod.empty(cnt, dtype=time_dtype)
+                tc["id"] = ids[cursor : cursor + cnt]
+                tc["t_ns"] = int(t_val)
+                t_chunks.append(tc)
+            else:
+                # Per-point array (e.g., mixed reservoir chunk with sentinel -2^63 for timeless)
+                t_arr, has_t = t_val
+                if np_mod.any(has_t):
+                    sel = np_mod.flatnonzero(has_t)
+                    tc = np_mod.empty(sel.size, dtype=time_dtype)
+                    tc["id"] = ids[cursor + sel]
+                    tc["t_ns"] = t_arr[sel]
+                    t_chunks.append(tc)
         cursor += cnt
 
-    if timed_chunks:
-        times_all = np_mod.concatenate(timed_chunks, axis=0)
-        timed_count = int(times_all.shape[0])
-        times_bytes = _U64.pack(timed_count) + times_all.tobytes()
+    if t_chunks:
+        t_all = np_mod.concatenate(t_chunks, axis=0)
+        timed_n = int(t_all.shape[0])
+        times_bytes = _U64.pack(timed_n) + t_all.tobytes()
     else:
-        timed_count = 0
+        timed_n = 0
         times_bytes = _U64.pack(0)
 
-    return points_bytes, times_bytes, total, timed_count
+    return points_bytes, times_bytes, n, timed_n
 
 
-def _select_images(library, sparse: Path, requested_ids: list[int]) -> dict[int, Any]:
-    """Read ONLY headers for the requested image IDs via streaming scan."""
-    wanted = set(requested_ids)
-    found: dict[int, Any] = {}
-    images_table = library._table(sparse, "images")
-    for im in library._image_headers(images_table):
-        if im.id in wanted:
-            found[im.id] = im
-            if len(found) == len(wanted):
-                break
-    return found
-
-
-def parse_image_ids_param(raw: str) -> list[int]:
-    """Validate and deduplicate comma-separated uint32 ``image_ids`` query param."""
-    tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
-    if not tokens:
-        raise ValueError("image_ids must contain at least one image ID")
-    if len(tokens) > _MAX_FRAME_IMAGE_IDS:
-        raise ValueError(
-            f"image_ids exceeds bounded per-frame limit ({_MAX_FRAME_IMAGE_IDS}); "
-            "request one timestamp group at a time"
-        )
-    out: list[int] = []
-    seen: set[int] = set()
-    for tok in tokens:
-        if not tok.isdigit():
-            raise ValueError(f"Invalid image_id {tok!r}; expected non-negative integer")
-        val = int(tok)
-        if val > 0xFFFFFFFF:
-            raise ValueError(f"image_id out of uint32 range: {val}")
-        if val not in seen:
-            seen.add(val)
-            out.append(val)
-    return out
-
-
-def _resolve_manifest_relpath(sparse: Path, relpath: str) -> Path | None:
-    """Resolve a manifest-declared relative path strictly within ``sparse``."""
-    if not relpath or relpath.startswith("/") or "\\" in relpath:
-        return None
-    parts = relpath.split("/")
-    if any(part in ("", ".", "..") for part in parts):
-        return None
-    return sparse.joinpath(*parts)
-
-
-def dense_frame_extra_paths(
-    library,
-    path: Path,
-    image_ids: tuple[int, ...],
-) -> list[Path]:
-    """Return O(1) stat paths for cache fingerprinting a per-frame dense request.
-
-    Never walks full 300-frame directories: stats only top-level dense indices/dirs
-    in ``sparse``, the exact manifest-referenced ``.c4dep``/``.c4ray`` files (via
-    ``load_ray_depth_manifests``) plus legacy ``point_maps/<id>.npy`` files, and
-    the specific requested single RGB image files.
-    """
-    sparse = library._directory(path)
-    extra: list[Path] = []
-    seen_paths: set[str] = set()
-    dense_dirs: list[Path] = []
-
-    def add_path(p: Path) -> None:
-        key = str(p)
-        if key not in seen_paths:
-            seen_paths.add(key)
-            extra.append(p)
-
-    try:
-        entries = sorted(os.scandir(sparse), key=lambda e: e.name)
-    except OSError:
-        return extra
-
-    for entry in entries:
-        lower = entry.name.lower()
-        p = Path(entry.path)
-        if any(lower.startswith(pref) for pref in _DENSE_SIDE_PREFIXES):
-            add_path(p)
-            if entry.is_dir(follow_symlinks=False):
-                dense_dirs.append(p)
-
-    # Exact manifest-driven paths for colmap4d.ray_depth (.c4dep and .c4ray).
-    rd_mod = _import_optional_module("colmap4d.ray_depth")
-    load_manifests = getattr(rd_mod, "load_ray_depth_manifests", None) if rd_mod else None
-    if callable(load_manifests):
-        ray_json = sparse / getattr(rd_mod, "RAY_GRIDS_JSON", "ray_grids.json")
-        dep_json = sparse / getattr(rd_mod, "DEPTH_MAPS_JSON", "depth_maps.json")
-        add_path(ray_json)
-        add_path(dep_json)
-        if ray_json.exists() or dep_json.exists():
-            try:
-                manifests = load_manifests(sparse)
-            except Exception:
-                manifests = None
-            if manifests is not None:
-                for iid in image_ids:
-                    dep_meta = manifests.depth_maps.get(iid)
-                    if dep_meta is not None:
-                        dep_path = _resolve_manifest_relpath(sparse, dep_meta.path)
-                        if dep_path is not None:
-                            add_path(dep_path)
-                        rg_meta = manifests.ray_grids.get(dep_meta.ray_grid_id)
-                        if rg_meta is not None:
-                            rg_path = _resolve_manifest_relpath(sparse, rg_meta.path)
-                            if rg_path is not None:
-                                add_path(rg_path)
-
-    # Include per-image and per-camera candidate files inside dense subdirectories
-    # (covers legacy point_maps/<id>.npy and custom layouts).
-    selected = _select_images(library, sparse, list(image_ids))
-    images_root = _resolve_images_root(path, sparse)
-    id_stems: list[str] = []
-    seen_stems: set[str] = set()
-    for iid in image_ids:
-        for stem in (
-            str(iid),
-            f"image_{iid}",
-            str(selected[iid].camera_id) if iid in selected else None,
-        ):
-            if stem is not None and stem not in seen_stems:
-                seen_stems.add(stem)
-                id_stems.append(stem)
-
-    for d in dense_dirs:
-        for stem in id_stems:
-            for ext in _DENSE_FILE_EXTS:
-                cand = d / f"{stem}{ext}"
-                if cand.exists() or cand.is_symlink():
-                    add_path(cand)
-
-    # Include ONLY the requested images' RGB files.
-    for iid in image_ids:
-        im = selected.get(iid)
-        if im is not None:
-            rgb_path = _safe_image_file(images_root, im.name)
-            add_path(rgb_path if rgb_path is not None else (images_root / im.name))
-
-    return extra
-
-
-def dense_metadata_extra_paths(library, path: Path) -> list[Path]:
-    """Return O(1) top-level dense index/dir paths for ``part=metadata`` cache keys."""
-    sparse = library._directory(path)
-    extra: list[Path] = []
-    try:
-        entries = sorted(os.scandir(sparse), key=lambda e: e.name)
-    except OSError:
-        return extra
-    for entry in entries:
-        lower = entry.name.lower()
-        if any(lower.startswith(pref) for pref in _DENSE_SIDE_PREFIXES):
-            extra.append(Path(entry.path))
-    return extra
-
-
-def build_dense_frame_preview(
-    library,
-    path: Path,
+def _encode_ndjson_chunk(
     *,
-    image_ids: list[int],
-    max_points: int = 50_000,
-    stride: int | None = None,
-    source: Literal["auto", "ray_grid_depth", "point_map"] = "auto",
-) -> dict[str, Any]:
-    """Reconstruct world-space colored timed points for a bounded set of images.
-
-    Reads at most one image's dense depth/point map and RGB image at a time,
-    transforming camera-local XYZ into COLMAP world coordinates via ``images.*``
-    and attaching true ``times.*`` timestamps without ever fabricating sync.
-    """
-    if not image_ids:
-        raise ValueError("image_ids must not be empty")
-    if len(image_ids) > _MAX_FRAME_IMAGE_IDS:
-        raise ValueError(f"Too many image_ids ({len(image_ids)} > {_MAX_FRAME_IMAGE_IDS})")
-    if max_points < 1 or max_points > _MAX_FRAME_POINTS:
-        raise ValueError(f"max_points must be within [1, {_MAX_FRAME_POINTS}]")
-    if stride is not None and (stride < 1 or stride > 64):
-        raise ValueError("stride must be within [1, 64]")
-
-    np = _import_numpy()
-    sparse = library._directory(path)
-    selected = _select_images(library, sparse, image_ids)
-    missing_images = [iid for iid in image_ids if iid not in selected]
-    if missing_images:
-        raise FileNotFoundError(
-            f"Image ID(s) not found in COLMAP images table: {missing_images[:5]}"
-        )
-
-    times_table = library._table(sparse, "times", optional=True)
-    times_by_id = library._selected_times(times_table, set(image_ids), point=False)
-    images_root = _resolve_images_root(path, sparse)
-
-    # Resolve effective dense source without probing unrelated image IDs.
-    rd_mod = _import_optional_module("colmap4d.ray_depth")
-    pm_mod = _import_optional_module("colmap4d.point_map")
-    prefetched_rd: dict[int, tuple[Any, Any]] = {}
-
-    if source == "ray_grid_depth":
-        if rd_mod is None:
-            raise RuntimeError("colmap4d.ray_depth SDK is not installed on this compute node")
-        if not callable(getattr(rd_mod, "read_image_ray_depth", None)) or not callable(
-            getattr(rd_mod, "lift_pixels_local_xyz", None)
-        ):
-            raise RuntimeError(
-                "colmap4d.ray_depth is missing read_image_ray_depth or lift_pixels_local_xyz"
-            )
-        effective_source: DenseSourceKind = "ray_grid_depth"
-    elif source == "point_map":
-        if pm_mod is None:
-            raise RuntimeError("colmap4d.point_map SDK is not installed on this compute node")
-        effective_source = "point_map"
-    else:
-        effective_source = "none"
-        rd_diag: str | None = None
-        if (
-            rd_mod is not None
-            and callable(getattr(rd_mod, "read_image_ray_depth", None))
-            and callable(getattr(rd_mod, "lift_pixels_local_xyz", None))
-        ):
-            first_id = image_ids[0]
-            try:
-                res = rd_mod.read_image_ray_depth(sparse, first_id)
-            except (FileNotFoundError, KeyError):
-                res = None
-            if (
-                res is not None
-                and isinstance(res, tuple)
-                and len(res) >= 2
-                and res[0] is not None
-                and res[1] is not None
-            ):
-                effective_source = "ray_grid_depth"
-                prefetched_rd[first_id] = (res[0], res[1])
-        elif _dir_has_ray_depth_markers(sparse):
-            rd_diag = (
-                "Model contains ray_grid/depth_map data, but colmap4d.ray_depth SDK is not "
-                "installed on this compute node"
-            )
-
-        if effective_source == "none":
-            has_pm, _pm_count, pm_diag = _probe_point_map(sparse)
-            if has_pm:
-                effective_source = "point_map"
-            else:
-                diag = rd_diag or pm_diag
-                if diag:
-                    raise RuntimeError(diag)
-                raise FileNotFoundError(
-                    f"No ray_grid/depth_map or point_map dense source available in {sparse}"
-                )
-
-    per_image_budget = max(1, max_points // len(image_ids))
-    xyz_chunks: list = []
-    rgb_chunks: list = []
-    time_chunks: list[int | None] = []
-    total_pixels = 0
-    total_sampled = 0
-    used_strides: list[int] = []
-    rgb_hits = 0
-    rgb_misses = 0
-
-    for iid in image_ids:
-        im = selected[iid]
-        pixel_domain = None
-        if effective_source == "ray_grid_depth":
-            assert rd_mod is not None
-            if iid in prefetched_rd:
-                rays, depth = prefetched_rd.pop(iid)
-            else:
-                try:
-                    res = rd_mod.read_image_ray_depth(sparse, iid)
-                except (FileNotFoundError, KeyError) as exc:
-                    raise FileNotFoundError(
-                        f"Missing ray_grid/depth_map for image_id={iid}: {exc}"
-                    ) from exc
-                if res is None or not isinstance(res, tuple) or len(res) < 2:
-                    raise FileNotFoundError(f"No ray_grid/depth_map returned for image_id={iid}")
-                rays, depth = res[0], res[1]
-                if rays is None or depth is None:
-                    raise FileNotFoundError(f"Empty ray_grid/depth_map for image_id={iid}")
-
-            depth_meta = getattr(depth, "meta", None)
-            if depth_meta is not None:
-                dep_cam_id = getattr(depth_meta, "camera_id", None)
-                if dep_cam_id is not None and int(dep_cam_id) != int(im.camera_id):
-                    raise ValueError(
-                        f"depth_map camera_id ({dep_cam_id}) != COLMAP image {iid} "
-                        f"camera_id ({im.camera_id})"
-                    )
-                pixel_domain = getattr(depth_meta, "pixel_domain", None)
-
-            height, width = _depth_hw(depth)
-            total_pixels += height * width
-            step = (
-                int(stride)
-                if stride is not None
-                else max(1, math.ceil(math.sqrt((height * width) / per_image_budget)))
-            )
-            used_strides.append(step)
-            xs, ys = _sample_grid_indices(height, width, step, np)
-            total_sampled += len(xs)
-            uv = np.stack([xs, ys], axis=-1).astype(np.float64)
-            xyz_local_raw, valid_raw = rd_mod.lift_pixels_local_xyz(
-                depth, rays, uv, coord_space="integer_center"
-            )
-            xyz_local = np.asarray(xyz_local_raw, dtype=np.float64).reshape(-1, 3)
-            valid_mask = np.asarray(valid_raw, dtype=bool).reshape(-1)
-            if xyz_local.shape[0] != len(xs) or valid_mask.shape[0] != len(xs):
-                raise ValueError(
-                    f"lift_pixels_local_xyz length mismatch for image_id={iid}: "
-                    f"uv={len(xs)}, xyz={xyz_local.shape}, valid={valid_mask.shape}"
-                )
-        else:
-            assert pm_mod is not None
-            pm = pm_mod.load_point_map(sparse, iid, mmap_mode="r")
-            if pm is None:
-                raise FileNotFoundError(f"Point map not indexed for image_id={iid}")
-            try:
-                height, width = int(pm.shape[0]), int(pm.shape[1])
-                total_pixels += height * width
-                step = (
-                    int(stride)
-                    if stride is not None
-                    else max(1, math.ceil(math.sqrt((height * width) / per_image_budget)))
-                )
-                used_strides.append(step)
-                xs, ys = _sample_grid_indices(height, width, step, np)
-                total_sampled += len(xs)
-                xyz_local = np.asarray(pm[ys, xs], dtype=np.float64).reshape(-1, 3)
-                valid_mask = np.ones(xyz_local.shape[0], dtype=bool)
-            finally:
-                _close_memmap(pm, np)
-
-        keep = valid_mask & np.isfinite(xyz_local).all(axis=1)
-        if not keep.any():
-            continue
-        xyz_valid = xyz_local[keep]
-        xs_valid = xs[keep]
-        ys_valid = ys[keep]
-
-        # Enforce strict per-image cap when explicit stride still exceeds budget.
-        if stride is not None and xyz_valid.shape[0] > per_image_budget:
-            idx = np.linspace(0, xyz_valid.shape[0] - 1, per_image_budget, dtype=np.int64)
-            xyz_valid = xyz_valid[idx]
-            xs_valid = xs_valid[idx]
-            ys_valid = ys_valid[idx]
-
-        sdk_to_world = getattr(rd_mod, "local_xyz_to_world_xyz", None) if rd_mod else None
-        if effective_source == "ray_grid_depth" and callable(sdk_to_world):
-            xyz_world = np.asarray(sdk_to_world(xyz_valid, im.qvec, im.tvec), dtype=np.float64)
-        else:
-            xyz_world = _camera_local_to_world(xyz_valid, im.qvec, im.tvec, np)
-        finite_world = np.isfinite(xyz_world).all(axis=1)
-        if not finite_world.all():
-            xyz_world = xyz_world[finite_world]
-            xs_valid = xs_valid[finite_world]
-            ys_valid = ys_valid[finite_world]
-        if xyz_world.shape[0] == 0:
-            continue
-
-        rgb, matched_rgb = _sample_image_rgb(
-            images_root,
-            im.name,
-            xs_valid,
-            ys_valid,
-            height,
-            width,
-            np,
-            pixel_domain=pixel_domain,
-        )
-        if matched_rgb:
-            rgb_hits += 1
-        else:
-            rgb_misses += 1
-
-        xyz_chunks.append(xyz_world)
-        rgb_chunks.append(rgb)
-        time_chunks.append(times_by_id.get(iid))
-
-    points_bytes, times_bytes, shown, timed_points = _pack_points_and_times(
-        xyz_chunks, rgb_chunks, time_chunks, np
-    )
-
-    if rgb_hits > 0 and rgb_misses == 0:
-        color_source = "images"
-    elif rgb_hits > 0:
-        color_source = "partial"
-    else:
-        color_source = "fallback"
-
-    return {
-        "source": effective_source,
-        "image_ids": list(image_ids),
-        "total_pixels": total_pixels,
-        "sampled_pixels": total_sampled,
+    chunk_index: int,
+    total: int,
+    shown: int,
+    chunk_shown: int,
+    points_bytes: bytes,
+    times_bytes: bytes,
+    done: bool,
+    sampled_candidates: int,
+    estimated_valid_total: int | None,
+    seed: int,
+    frames_total: int,
+    color_source: str,
+    time_sync_status: str,
+    clock_domains: tuple[str, ...],
+) -> bytes:
+    payload: dict[str, Any] = {
+        "format": "colmap4d",
+        "part": "points",
+        "point_source": "point_map",
+        "chunk_index": chunk_index,
+        "total": total,
         "shown": shown,
-        "timed_points": timed_points,
-        "has_time": timed_points > 0,
-        "stride": max(used_strides) if used_strides else (stride or 1),
+        "chunk_shown": chunk_shown,
+        "sampled_candidates": sampled_candidates,
+        "estimated_valid_total": estimated_valid_total,
+        "seed": seed,
+        "frames_total": frames_total,
         "color_source": color_source,
+        "time_sync_status": time_sync_status,
+        "clock_domains": list(clock_domains),
+        "done": done,
         "files": [
             {"name": "points3D.bin", "base64": base64.b64encode(points_bytes).decode("ascii")},
             {"name": "points_t.bin", "base64": base64.b64encode(times_bytes).decode("ascii")},
         ],
+    }
+    return (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _load_candidate_frames(
+    library, path: Path
+) -> tuple[Path, Path, Any, dict[int, Any], list[_CandidateFrame], str, tuple[str, ...]]:
+    """Load O(F) manifest + COLMAP image/camera headers + authoritative point_map times."""
+    sparse = library._directory(path)
+    pm_sdk = _import_optional_module("colmap4d.point_map")
+    if pm_sdk is None or not callable(getattr(pm_sdk, "load_point_maps_manifest", None)):
+        raise RuntimeError("colmap4d.point_map unified SDK is not installed on this compute node")
+    manifest = pm_sdk.load_point_maps_manifest(sparse, include_legacy=True)
+    if not manifest.point_maps:
+        skipped = getattr(manifest, "skipped_legacy_image_ids", None) or {}
+        if skipped:
+            raise ValueError(f"No compatible point_map entries: {next(iter(skipped.values()))}")
+        raise FileNotFoundError(f"No point_map entries available in {sparse}")
+
+    images_table = library._table(sparse, "images")
+    images_by_id: dict[int, Any] = {}
+    wanted_ids = set(manifest.point_maps.keys())
+    for im in library._image_headers(images_table):
+        if im.id in wanted_ids:
+            images_by_id[im.id] = im
+            if len(images_by_id) == len(wanted_ids):
+                break
+
+    active_ids = set(images_by_id.keys())
+    resolved_times_ns, time_sync_status, clock_domains = _resolve_model_point_map_times(
+        sparse, pm_sdk, active_image_ids=active_ids
+    )
+
+    needs_cameras = any(
+        m.has_depth and not m.has_xyz and m.ray_grid_id is None
+        for iid, m in manifest.point_maps.items()
+        if iid in images_by_id
+    )
+    cameras_by_id = _read_cameras_map(library, sparse) if needs_cameras else {}
+
+    frames: list[_CandidateFrame] = []
+    for iid in sorted(manifest.point_maps):
+        im = images_by_id.get(iid)
+        if im is None:
+            continue
+        meta = manifest.point_maps[iid]
+        if meta.camera_id is not None and int(meta.camera_id) != int(im.camera_id):
+            raise ValueError(
+                f"point_map image {iid} declares camera_id={meta.camera_id} "
+                f"!= COLMAP image camera_id={im.camera_id}"
+            )
+        if (
+            meta.has_depth
+            and not meta.has_xyz
+            and meta.ray_grid_id is None
+            and im.camera_id not in cameras_by_id
+        ):
+            raise ValueError(
+                f"point_map image {iid} requires camera {im.camera_id} intrinsics, "
+                "but camera is missing from cameras table"
+            )
+        h = int(meta.pixel_domain.height)
+        w = int(meta.pixel_domain.width)
+        t_ns = resolved_times_ns.get(iid)
+        frames.append(
+            _CandidateFrame(
+                image_id=iid,
+                camera_id=int(im.camera_id),
+                image_name=im.name,
+                qvec=(float(im.qvec[0]), float(im.qvec[1]), float(im.qvec[2]), float(im.qvec[3])),
+                tvec=(float(im.tvec[0]), float(im.tvec[1]), float(im.tvec[2])),
+                meta=meta,
+                height=h,
+                width=w,
+                num_pixels=h * w,
+                time_ns=t_ns,
+            )
+        )
+
+    if not frames:
+        raise FileNotFoundError(
+            f"None of the indexed point_map image IDs match registered COLMAP images in {sparse}"
+        )
+
+    # Canonical spatiotemporal sort before applying low-discrepancy visitation order.
+    frames.sort(key=lambda f: (f.time_ns is None, f.time_ns or 0, f.camera_id, f.image_id))
+    images_root = _resolve_images_root(path, sparse)
+    return sparse, images_root, pm_sdk, cameras_by_id, frames, time_sync_status, clock_domains
+
+
+def _sample_single_frame(
+    *,
+    sparse: Path,
+    images_root: Path,
+    frame: _CandidateFrame,
+    lin_indices,
+    pm_sdk: Any,
+    rd_sdk: Any,
+    cameras_by_id: dict[int, Any],
+    ray_grid_cache: OrderedDict[str, Any],
+    np_mod,
+) -> tuple[Any, Any, str]:
+    """Open ONE frame (bounded memory), lift requested pixels to world XYZ + uint8 RGB."""
+    if len(lin_indices) == 0:
+        return (
+            np_mod.empty((0, 3), dtype=np_mod.float64),
+            np_mod.empty((0, 3), dtype=np_mod.uint8),
+            "none",
+        )
+
+    meta = frame.meta
+    rg = None
+    pm = None
+    cached_rg = meta.ray_grid_id is not None and meta.ray_grid_id in ray_grid_cache
+    if cached_rg:
+        pm = pm_sdk.read_point_map(
+            sparse,
+            frame.image_id,
+            validate_values=False,
+            mmap_mode="r",
+            allow_legacy=True,
+        )
+        rg = ray_grid_cache[meta.ray_grid_id]
+        ray_grid_cache.move_to_end(meta.ray_grid_id)
+        pm_sdk.check_point_map_ray_grid_compatibility(pm.meta, rg.meta)
+    else:
+        pm, rg = pm_sdk.read_point_map_with_ray_grid(
+            sparse,
+            frame.image_id,
+            validate_values=False,
+            mmap_mode="r",
+            allow_legacy=True,
+        )
+        if rg is not None and getattr(rg.meta.binding, "scope", None) == "camera":
+            ray_grid_cache[rg.meta.ray_grid_id] = rg
+            ray_grid_cache.move_to_end(rg.meta.ray_grid_id)
+            while len(ray_grid_cache) > _MAX_RAY_GRID_CACHE:
+                ray_grid_cache.popitem(last=False)
+
+    try:
+        ys = lin_indices // frame.width
+        xs = lin_indices % frame.width
+        uv = np_mod.stack([xs, ys], axis=-1).astype(np_mod.float64)
+        cam = (
+            cameras_by_id.get(frame.camera_id)
+            if (meta.has_depth and meta.ray_grid_id is None)
+            else None
+        )
+        xyz_local_raw, valid_raw, rgb_f32 = pm_sdk.sample_point_map_pixels(
+            pm,
+            uv,
+            ray_grid=rg,
+            camera=cam,
+            coord_space="integer_center",
+            source="auto",
+            include_rgb=True,
+        )
+        xyz_local = np_mod.asarray(xyz_local_raw, dtype=np_mod.float64).reshape(-1, 3)
+        valid = np_mod.asarray(valid_raw, dtype=bool).reshape(-1)
+        valid &= np_mod.isfinite(xyz_local).all(axis=1)
+        if not np_mod.any(valid):
+            return (
+                np_mod.empty((0, 3), dtype=np_mod.float64),
+                np_mod.empty((0, 3), dtype=np_mod.uint8),
+                "none",
+            )
+
+        xyz_valid = xyz_local[valid]
+        xs_valid = xs[valid]
+        ys_valid = ys[valid]
+
+        xyz_world = np_mod.asarray(
+            rd_sdk.local_xyz_to_world_xyz(xyz_valid, frame.qvec, frame.tvec),
+            dtype=np_mod.float64,
+        )
+        finite_w = np_mod.isfinite(xyz_world).all(axis=1)
+        if not np_mod.all(finite_w):
+            xyz_world = xyz_world[finite_w]
+            xs_valid = xs_valid[finite_w]
+            ys_valid = ys_valid[finite_w]
+        if xyz_world.shape[0] == 0:
+            return (
+                np_mod.empty((0, 3), dtype=np_mod.float64),
+                np_mod.empty((0, 3), dtype=np_mod.uint8),
+                "none",
+            )
+
+        if rgb_f32 is not None:
+            rgb_sel = np_mod.asarray(rgb_f32, dtype=np_mod.float32)[valid]
+            if not np_mod.all(finite_w):
+                rgb_sel = rgb_sel[finite_w]
+            rgb_u8 = np_mod.rint(
+                np_mod.clip(np_mod.where(np_mod.isfinite(rgb_sel), rgb_sel, 0.0), 0.0, 1.0) * 255.0
+            ).astype(np_mod.uint8)
+            color_kind = "point_map"
+        else:
+            rgb_u8, matched = _sample_image_rgb(
+                images_root,
+                frame.image_name,
+                xs_valid,
+                ys_valid,
+                frame.height,
+                frame.width,
+                np_mod,
+                pixel_domain=pm.meta.pixel_domain,
+            )
+            color_kind = "images" if matched else "fallback"
+
+        return xyz_world, rgb_u8, color_kind
+    finally:
+        pm.close()
+
+
+class _BoundedReservoir:
+    """Exact Algorithm-R uniform reservoir capped strictly at ``capacity`` points."""
+
+    def __init__(self, capacity: int, rng, np_mod) -> None:
+        self.capacity = capacity
+        self.rng = rng
+        self.np = np_mod
+        self.seen = 0
+        self.filled = 0
+        self.xyz = np_mod.empty((capacity, 3), dtype=np_mod.float64)
+        self.rgb = np_mod.empty((capacity, 3), dtype=np_mod.uint8)
+        self.t_ns = np_mod.zeros(capacity, dtype=np_mod.int64)
+        self.has_t = np_mod.zeros(capacity, dtype=bool)
+
+    def add_batch(self, xyz_b, rgb_b, t_ns: int | None) -> None:
+        n = int(xyz_b.shape[0])
+        if n == 0 or self.capacity <= 0:
+            return
+        cursor = 0
+        if self.filled < self.capacity:
+            take = min(self.capacity - self.filled, n)
+            sl = slice(self.filled, self.filled + take)
+            self.xyz[sl] = xyz_b[:take]
+            self.rgb[sl] = rgb_b[:take]
+            if t_ns is not None:
+                self.t_ns[sl] = int(t_ns)
+                self.has_t[sl] = True
+            else:
+                self.has_t[sl] = False
+            self.filled += take
+            self.seen += take
+            cursor = take
+
+        if cursor >= n:
+            return
+
+        rem = n - cursor
+        # Vectorized Algorithm R over indices [seen + 1, seen + rem].
+        ranks = self.np.arange(self.seen + 1, self.seen + rem + 1, dtype=self.np.int64)
+        draws = self.rng.integers(0, ranks)
+        keep_mask = draws < self.capacity
+        if self.np.any(keep_mask):
+            rel_idx = self.np.flatnonzero(keep_mask)
+            slots = draws[rel_idx]
+            src_idx = cursor + rel_idx
+            # Sequential write preserves exact Algorithm R semantics if two draws hit the same slot.
+            for slot, si in zip(slots.tolist(), src_idx.tolist(), strict=True):
+                self.xyz[slot] = xyz_b[si]
+                self.rgb[slot] = rgb_b[si]
+                if t_ns is not None:
+                    self.t_ns[slot] = int(t_ns)
+                    self.has_t[slot] = True
+                else:
+                    self.has_t[slot] = False
+        self.seen += rem
+
+
+def _summarize_color_source(kinds: set[str]) -> str:
+    kinds.discard("none")
+    if not kinds:
+        return "fallback"
+    if len(kinds) == 1:
+        return next(iter(kinds))
+    if kinds == {"point_map", "images"}:
+        return "mixed"
+    return "partial"
+
+
+def iter_streamed_point_map_chunks(
+    library,
+    path: Path,
+    *,
+    budget: int = 200_000,
+    offset: int = 0,
+    limit: int | None = None,
+    chunk_size: int = 20_000,
+    cancel_event: threading.Event,
+    seed: int = 0,
+) -> Iterator[bytes]:
+    """Stream globally randomly subsampled ``point_map`` NDJSON chunks in bounded memory."""
+    np = _import_numpy()
+    rd_sdk = _import_optional_module("colmap4d.ray_depth")
+    if rd_sdk is None or not callable(getattr(rd_sdk, "local_xyz_to_world_xyz", None)):
+        raise RuntimeError("colmap4d.ray_depth.local_xyz_to_world_xyz is unavailable")
+
+    sparse, images_root, pm_sdk, cameras_by_id, frames, time_sync_status, clock_domains = (
+        _load_candidate_frames(library, path)
+    )
+    counts = np.array([f.num_pixels for f in frames], dtype=np.int64)
+    total_raw_pixels = int(counts.sum())
+    target_budget = min(limit if limit is not None else budget, total_raw_pixels)
+    if offset >= total_raw_pixels or target_budget <= 0:
+        yield _encode_ndjson_chunk(
+            chunk_index=0,
+            total=total_raw_pixels,
+            shown=0,
+            chunk_shown=0,
+            points_bytes=_U64.pack(0),
+            times_bytes=_U64.pack(0),
+            done=True,
+            sampled_candidates=0,
+            estimated_valid_total=0,
+            seed=seed,
+            frames_total=len(frames),
+            color_source="fallback",
+            time_sync_status=time_sync_status,
+            clock_domains=clock_domains,
+        )
+        return
+
+    rng = np.random.default_rng(seed)
+    visit_order = _low_discrepancy_order(len(frames))
+    ray_grid_cache: OrderedDict[str, Any] = OrderedDict()
+
+    first_limit = min(_FIRST_CHUNK_CAP, chunk_size) if target_budget > chunk_size else chunk_size
+
+    def chunk_cap(idx: int) -> int:
+        return first_limit if idx == 0 else chunk_size
+
+    remaining_counts = counts.copy()
+    used_indices: dict[int, Any] = {}
+    sampled_candidates = 0
+    valid_candidates_seen = 0
+    color_kinds: set[str] = set()
+
+    # Streaming chunk buffer (we defer marking `done=True` until sampling completes).
+    buf_xyz: list = []
+    buf_rgb: list = []
+    buf_t: list = []
+    buf_len = 0
+    chunk_index = 0
+    shown_total = 0
+    next_pid = 1
+
+    def estimate_valid_total() -> int | None:
+        if sampled_candidates <= 0:
+            return None
+        return round(total_raw_pixels * (valid_candidates_seen / sampled_candidates))
+
+    def flush_chunk(*, done: bool) -> bytes:
+        nonlocal buf_xyz, buf_rgb, buf_t, buf_len, chunk_index, shown_total, next_pid
+        points_bytes, times_bytes, n, _timed_n = _pack_chunk_arrays(
+            buf_xyz, buf_rgb, buf_t, start_point_id=next_pid, np_mod=np
+        )
+        shown_total += n
+        next_pid += n
+        out = _encode_ndjson_chunk(
+            chunk_index=chunk_index,
+            total=total_raw_pixels,
+            shown=shown_total,
+            chunk_shown=n,
+            points_bytes=points_bytes,
+            times_bytes=times_bytes,
+            done=done,
+            sampled_candidates=sampled_candidates,
+            estimated_valid_total=estimate_valid_total(),
+            seed=seed,
+            frames_total=len(frames),
+            color_source=_summarize_color_source(set(color_kinds)),
+            time_sync_status=time_sync_status,
+            clock_domains=clock_domains,
+        )
+        chunk_index += 1
+        buf_xyz = []
+        buf_rgb = []
+        buf_t = []
+        buf_len = 0
+        return out
+
+    # --- Round 1: M_1 = target_budget (cannot overshoot target_budget -> stream immediately!) ---
+    m1 = target_budget
+    per_frame_1 = rng.multivariate_hypergeometric(remaining_counts, m1)
+    for fi in visit_order:
+        if cancel_event.is_set():
+            return
+        k = int(per_frame_1[fi])
+        if k <= 0:
+            continue
+        frame = frames[fi]
+        lin = _sample_disjoint_indices(frame.num_pixels, None, k, rng, np)
+        used_indices[fi] = lin.astype(np.uint32, copy=False)
+        remaining_counts[fi] -= k
+        sampled_candidates += k
+
+        xyz_w, rgb_u8, ckind = _sample_single_frame(
+            sparse=sparse,
+            images_root=images_root,
+            frame=frame,
+            lin_indices=lin,
+            pm_sdk=pm_sdk,
+            rd_sdk=rd_sdk,
+            cameras_by_id=cameras_by_id,
+            ray_grid_cache=ray_grid_cache,
+            np_mod=np,
+        )
+        color_kinds.add(ckind)
+        n_valid = int(xyz_w.shape[0])
+        if n_valid == 0:
+            continue
+        valid_candidates_seen += n_valid
+        buf_xyz.append(xyz_w)
+        buf_rgb.append(rgb_u8)
+        buf_t.append(frame.time_ns)
+        buf_len += n_valid
+
+        # Only emit immediately if we haven't reached final completion yet; hold the
+        # tail so the final emitted chunk cleanly carries done=True.
+        while buf_len >= chunk_cap(chunk_index) and (shown_total + buf_len) < target_budget:
+            # Slice off exact cap if needed or emit current buffer when strictly < target_budget.
+            yield flush_chunk(done=False)
+
+    kept_r1 = shown_total + buf_len
+    remaining_total = int(remaining_counts.sum())
+
+    # --- Round 2 (Refill): ONLY if invalid pixels left kept_r1 < target_budget ---
+    if kept_r1 < target_budget and remaining_total > 0 and not cancel_event.is_set():
+        # Flush any buffered Round 1 points before starting refill so UI stays responsive.
+        if buf_len > 0:
+            yield flush_chunk(done=False)
+
+        need = target_budget - shown_total
+        valid_rate = (valid_candidates_seen / sampled_candidates) if sampled_candidates > 0 else 0.0
+        est_rate = max(valid_rate, 0.02) if valid_rate > 0.0 else 0.1
+        max_refill_draws = max(target_budget * 4, _MAX_REFILL_DRAWS_FLOOR)
+        m2 = min(remaining_total, max_refill_draws, max(need, math.ceil(need / est_rate * 1.08)))
+
+        per_frame_2 = rng.multivariate_hypergeometric(remaining_counts, m2)
+        reservoir = _BoundedReservoir(need, rng, np)
+
+        for fi in visit_order:
+            if cancel_event.is_set():
+                return
+            k = int(per_frame_2[fi])
+            if k <= 0:
+                continue
+            frame = frames[fi]
+            lin = _sample_disjoint_indices(frame.num_pixels, used_indices.get(fi), k, rng, np)
+            remaining_counts[fi] -= k
+            sampled_candidates += k
+
+            xyz_w, rgb_u8, ckind = _sample_single_frame(
+                sparse=sparse,
+                images_root=images_root,
+                frame=frame,
+                lin_indices=lin,
+                pm_sdk=pm_sdk,
+                rd_sdk=rd_sdk,
+                cameras_by_id=cameras_by_id,
+                ray_grid_cache=ray_grid_cache,
+                np_mod=np,
+            )
+            color_kinds.add(ckind)
+            n_valid = int(xyz_w.shape[0])
+            if n_valid == 0:
+                continue
+            valid_candidates_seen += n_valid
+            reservoir.add_batch(xyz_w, rgb_u8, frame.time_ns)
+
+        if cancel_event.is_set():
+            return
+
+        if reservoir.filled > 0:
+            r_xyz = reservoir.xyz[: reservoir.filled]
+            r_rgb = reservoir.rgb[: reservoir.filled]
+            r_t = reservoir.t_ns[: reservoir.filled]
+            r_has_t = reservoir.has_t[: reservoir.filled]
+            pos = 0
+            while pos < reservoir.filled:
+                cap = chunk_cap(chunk_index)
+                end = min(pos + cap, reservoir.filled)
+                is_last = end == reservoir.filled
+                buf_xyz = [r_xyz[pos:end]]
+                buf_rgb = [r_rgb[pos:end]]
+                buf_t = [(r_t[pos:end], r_has_t[pos:end])]
+                buf_len = end - pos
+                yield flush_chunk(done=is_last)
+                pos = end
+            return
+
+    if cancel_event.is_set():
+        return
+
+    # Emit remaining buffer (or empty terminal chunk if 0 valid points overall) with done=True.
+    yield flush_chunk(done=True)
+
+
+def build_point_map_preview_json(
+    library,
+    path: Path,
+    *,
+    budget: int = 200_000,
+    offset: int = 0,
+    limit: int | None = None,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Non-streaming ``part=points`` JSON fallback sharing the exact same global sampler."""
+    cancel = threading.Event()
+    chunks = [
+        json.loads(line)
+        for line in iter_streamed_point_map_chunks(
+            library,
+            path,
+            budget=budget,
+            offset=offset,
+            limit=limit,
+            chunk_size=max(budget, 200_000),
+            cancel_event=cancel,
+            seed=seed,
+        )
+    ]
+    if not chunks:
+        return {
+            "files": [
+                {"name": "points3D.bin", "base64": base64.b64encode(_U64.pack(0)).decode("ascii")},
+                {"name": "points_t.bin", "base64": base64.b64encode(_U64.pack(0)).decode("ascii")},
+            ],
+            "total": 0,
+            "shown": 0,
+            "image_names": [],
+            "estimated": False,
+            "camera_bounds": None,
+            "next_offset": None,
+            "point_source": "point_map",
+        }
+    if len(chunks) == 1:
+        c = chunks[0]
+        return {
+            "files": c["files"],
+            "total": c["total"],
+            "shown": c["shown"],
+            "image_names": [],
+            "estimated": False,
+            "camera_bounds": None,
+            "next_offset": None,
+            "point_source": "point_map",
+            "sampled_candidates": c["sampled_candidates"],
+            "estimated_valid_total": c["estimated_valid_total"],
+            "seed": c["seed"],
+            "frames_total": c["frames_total"],
+            "color_source": c["color_source"],
+            "time_sync_status": c["time_sync_status"],
+            "clock_domains": c["clock_domains"],
+        }
+
+    # Merge multiple chunks cleanly (happens when Round 2 refill ran).
+    p3d_bodies: list[bytes] = []
+    pt_bodies: list[bytes] = []
+    p3d_count = 0
+    pt_count = 0
+    for c in chunks:
+        for f in c["files"]:
+            raw = base64.b64decode(f["base64"])
+            if f["name"] == "points3D.bin":
+                cnt = _U64.unpack_from(raw, 0)[0]
+                p3d_count += cnt
+                p3d_bodies.append(raw[8:])
+            elif f["name"] == "points_t.bin":
+                cnt = _U64.unpack_from(raw, 0)[0]
+                pt_count += cnt
+                pt_bodies.append(raw[8:])
+    last = chunks[-1]
+    return {
+        "files": [
+            {
+                "name": "points3D.bin",
+                "base64": base64.b64encode(_U64.pack(p3d_count) + b"".join(p3d_bodies)).decode(
+                    "ascii"
+                ),
+            },
+            {
+                "name": "points_t.bin",
+                "base64": base64.b64encode(_U64.pack(pt_count) + b"".join(pt_bodies)).decode(
+                    "ascii"
+                ),
+            },
+        ],
+        "total": last["total"],
+        "shown": p3d_count,
+        "image_names": [],
+        "estimated": False,
+        "camera_bounds": None,
+        "next_offset": None,
+        "point_source": "point_map",
+        "sampled_candidates": last["sampled_candidates"],
+        "estimated_valid_total": last["estimated_valid_total"],
+        "seed": last["seed"],
+        "frames_total": last["frames_total"],
+        "color_source": last["color_source"],
+        "time_sync_status": last["time_sync_status"],
+        "clock_domains": last["clock_domains"],
     }

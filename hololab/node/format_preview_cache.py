@@ -96,7 +96,6 @@ def scan_key(
             "points": ("points3D", "points_t"),
             "cameras": ("cameras", "images", "times"),
             "metadata": ("cameras", "images", "times", "points3D", "points_t"),
-            "frame": ("cameras", "images", "times"),
         }[part]
         for directory in (root, root / "sparse", root / "sparse" / "0"):
             dependencies.append(_stamp(directory))
@@ -122,7 +121,7 @@ def scan_key(
                 dependencies.extend(_stamp(p) for p in sorted(pixels.rglob("*")))
         if extra_paths:
             dependencies.extend(_stamp(p) for p in extra_paths)
-        identity = ("colmap4d-wire-v2", implementation, part, parameters, dependencies)
+        identity = ("colmap4d-wire-v3", implementation, part, parameters, dependencies)
         return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
     except (OSError, RuntimeError):
         return None

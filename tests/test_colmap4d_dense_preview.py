@@ -1,717 +1,578 @@
-"""Tests for bounded per-frame dense COLMAP4D preview (ray_grid+depth_map & point_map)."""
+"""Tests for unified global random-subsampled COLMAP4D point_map previews."""
 
 from __future__ import annotations
 
 import base64
 import json
-import math
-import os
 import struct
-import sys
-import types
+import time
 from pathlib import Path
-from unittest.mock import patch
 
 import numpy as np
-import pytest
+from colmap4d import point_map as pm_sdk
+from colmap4d import ray_depth as rd_sdk
+from colmap4d.colmap_io import (
+    Camera,
+    Image,
+    Point3D,
+    write_cameras_bin,
+    write_images_bin,
+    write_points3D_bin,
+)
+from colmap4d.sidecar import write_times_bin
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image as PILImage
 
-from hololab.node.fileserver import create_fileserver_app
-from hololab.node.format_preview_cache import library_identity
+from hololab.node.format_preview import mount_format_previews
+
+_U64 = struct.Struct("<Q")
+_POINT = struct.Struct("<QdddBBBdQ")
+_POINT_TIME = struct.Struct("<Qq")
 
 
-def _decode_points3d_bin(raw: bytes) -> list[tuple]:
-    count = struct.unpack_from("<Q", raw, 0)[0]
-    assert len(raw) == 8 + count * 51
-    return [struct.unpack_from("<QdddBBBdQ", raw, 8 + i * 51) for i in range(count)]
+def _decode_points3d_bin(
+    raw: bytes,
+) -> dict[int, tuple[tuple[float, float, float], tuple[int, int, int]]]:
+    (count,) = _U64.unpack_from(raw, 0)
+    pos = 8
+    out: dict[int, tuple[tuple[float, float, float], tuple[int, int, int]]] = {}
+    for _ in range(count):
+        pid, x, y, z, r, g, b, _err, tracks = _POINT.unpack_from(raw, pos)
+        pos += _POINT.size + tracks * 8
+        out[pid] = ((x, y, z), (r, g, b))
+    assert pos == len(raw)
+    return out
 
 
 def _decode_points_t_bin(raw: bytes) -> dict[int, int]:
-    count = struct.unpack_from("<Q", raw, 0)[0]
-    assert len(raw) == 8 + count * 16
-    return dict(struct.unpack_from("<Qq", raw, 8 + i * 16) for i in range(count))
+    (count,) = _U64.unpack_from(raw, 0)
+    pos = 8
+    out: dict[int, int] = {}
+    for _ in range(count):
+        pid, t_ns = _POINT_TIME.unpack_from(raw, pos)
+        pos += _POINT_TIME.size
+        out[pid] = t_ns
+    assert pos == len(raw)
+    return out
 
 
-def _write_minimal_colmap_model(
-    root: Path,
+def _parse_ndjson_stream(body: bytes):
+    chunks = [json.loads(line) for line in body.decode("utf-8").splitlines() if line.strip()]
+    all_pts: dict[int, tuple[tuple[float, float, float], tuple[int, int, int]]] = {}
+    all_times: dict[int, int] = {}
+    per_chunk_times: list[set[int]] = []
+    for c in chunks:
+        files = {f["name"]: base64.b64decode(f["base64"]) for f in c["files"]}
+        pts = _decode_points3d_bin(files["points3D.bin"])
+        ts = _decode_points_t_bin(files["points_t.bin"])
+        # IDs must be globally unique across chunks.
+        assert not (set(pts) & set(all_pts))
+        all_pts.update(pts)
+        all_times.update(ts)
+        per_chunk_times.append(set(ts.values()))
+    return chunks, all_pts, all_times, per_chunk_times
+
+
+def _make_client(workspace: Path, cache_dir: Path, monkeypatch) -> TestClient:
+    monkeypatch.setattr("hololab.node.format_preview_cache.user_data_dir", lambda: cache_dir)
+    app = FastAPI()
+
+    def resolve(sub: str) -> Path | None:
+        p = (workspace / sub).resolve()
+        try:
+            p.relative_to(workspace.resolve())
+        except ValueError:
+            return None
+        return p
+
+    mount_format_previews(app, resolve)
+    return TestClient(app)
+
+
+def _write_base_colmap(
+    bundle: Path,
     *,
-    poses: list[tuple[int, list[float], list[float], str]],
+    cameras: dict[int, Camera],
+    images: dict[int, Image],
     times: dict[int, int] | None = None,
-    points3d_count: int = 0,
-    width: int = 8,
-    height: int = 6,
-    rgb_images: dict[str, np.ndarray] | None = None,
+    points3d: dict[int, Point3D] | None = None,
+    image_rgb: dict[str, tuple[int, int, int]] | None = None,
 ) -> Path:
-    sparse = root / "sparse" / "0"
+    sparse = bundle / "sparse" / "0"
     sparse.mkdir(parents=True, exist_ok=True)
-    cam_lines = [
-        f"{iid} PINHOLE {width} {height} 10.0 10.0 {width / 2.0} {height / 2.0}\n"
-        for iid, *_ in poses
-    ]
-    (sparse / "cameras.txt").write_text("".join(cam_lines), encoding="utf-8")
-
-    img_lines = []
-    for iid, qvec, tvec, name in poses:
-        qw, qx, qy, qz = qvec
-        tx, ty, tz = tvec
-        img_lines.append(f"{iid} {qw} {qx} {qy} {qz} {tx} {ty} {tz} {iid} {name}\n\n")
-    (sparse / "images.txt").write_text("".join(img_lines), encoding="utf-8")
-
-    if points3d_count == 0:
-        (sparse / "points3D.bin").write_bytes(struct.pack("<Q", 0))
-    else:
-        buf = bytearray(struct.pack("<Q", points3d_count))
-        for i in range(1, points3d_count + 1):
-            buf += struct.pack("<QdddBBBdQ", i, float(i), 0.0, 1.0, 10, 20, 30, 0.1, 0)
-        (sparse / "points3D.bin").write_bytes(bytes(buf))
-
+    write_cameras_bin(sparse / "cameras.bin", cameras)
+    write_images_bin(sparse / "images.bin", images)
+    write_points3D_bin(sparse / "points3D.bin", points3d or {})
     if times is not None:
-        tbuf = bytearray(struct.pack("<Q", len(times)))
-        for iid, t_ns in sorted(times.items()):
-            tbuf += struct.pack("<Iq", iid, t_ns)
-        (sparse / "times.bin").write_bytes(bytes(tbuf))
-        (sparse / "time_meta.json").write_text(
-            json.dumps({"colmap4d_spec": "1.0", "time_unit": "ns"}),
-            encoding="utf-8",
-        )
-
-    if rgb_images:
-        images_dir = root / "images"
-        images_dir.mkdir(parents=True, exist_ok=True)
-        for name, arr in rgb_images.items():
-            PILImage.fromarray(arr.astype(np.uint8), mode="RGB").save(
-                images_dir / name, format="PNG"
-            )
-
+        write_times_bin(sparse / "times.bin", times)
+    if image_rgb:
+        img_dir = bundle / "images"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        for name, rgb in image_rgb.items():
+            # Match camera dimensions of first image referencing this name.
+            im = next(v for v in images.values() if v.name == name)
+            cam = cameras[im.camera_id]
+            arr = np.zeros((cam.height, cam.width, 3), dtype=np.uint8)
+            arr[:, :] = rgb
+            PILImage.fromarray(arr).save(img_dir / name)
     return sparse
 
 
-def _make_fake_ray_depth_module(
-    *,
-    per_image_depth: dict[int, np.ndarray],
-    per_image_rays: dict[int, np.ndarray],
-    call_log: list[tuple[str, int]],
-):
-    """Build a synthetic module matching the colmap4d.ray_depth contract."""
-    mod = types.ModuleType("colmap4d.ray_depth")
-    mod.__file__ = __file__
-
-    def read_image_ray_depth(model_dir, image_id):
-        iid = int(image_id)
-        call_log.append(("read_image_ray_depth", iid))
-        if iid not in per_image_depth:
-            raise FileNotFoundError(f"missing depth for {iid}")
-        return per_image_rays[iid], per_image_depth[iid]
-
-    def lift_pixels_local_xyz(depth, rays, uv, coord_space="integer_center"):
-        assert coord_space == "integer_center"
-        uv_arr = np.asarray(uv, dtype=np.float64)
-        xs = np.round(uv_arr[:, 0]).astype(np.int64)
-        ys = np.round(uv_arr[:, 1]).astype(np.int64)
-        d = depth[ys, xs]
-        r = rays[ys, xs]
-        valid = np.isfinite(d) & (d > 0) & np.isfinite(r).all(axis=-1)
-        xyz = r * d[:, None]
-        xyz = np.where(valid[:, None], xyz, np.nan)
-        return xyz, valid
-
-    mod.read_image_ray_depth = read_image_ray_depth
-    mod.lift_pixels_local_xyz = lift_pixels_local_xyz
-    return mod
-
-
-def test_ray_depth_per_frame_world_pose_rgb_and_first_mid_last(tmp_path, monkeypatch):
-    pytest.importorskip("colmap4d.preview")
-    monkeypatch.setenv("HOLOLAB_HOME", str(tmp_path / "node-state"))
-    library_identity.cache_clear()
-
-    # 3 frames (first=1, middle=2, last=3) with non-trivial poses:
-    # Frame 1: identity R_cw = I, t_cw = [0, 0, 0] -> P_world = P_cam
-    # Frame 2: 90 deg rotation around Z: q = [cos(pi/4), 0, 0, sin(pi/4)], t_cw = [1, 2, 3]
-    # Frame 3: identity R_cw = I, t_cw = [-2, 0.5, -1] -> P_world = P_cam + [2, -0.5, 1]
-    s = math.sqrt(0.5)
-    poses = [
-        (1, [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0], "f1.png"),
-        (2, [s, 0.0, 0.0, s], [1.0, 2.0, 3.0], "f2.png"),
-        (3, [1.0, 0.0, 0.0, 0.0], [-2.0, 0.5, -1.0], "f3.png"),
-    ]
-    times = {1: 0, 2: 80_000_000, 3: 160_000_000}
-
-    h, w = 4, 6
-    rgb_imgs = {}
-    depths = {}
-    rays = {}
-    for iid, _q, _t, name in poses:
-        img = np.zeros((h, w, 3), dtype=np.uint8)
-        for y in range(h):
-            for x in range(w):
-                img[y, x] = [iid * 50, y * 40, x * 30]
-        rgb_imgs[name] = img
-
-        d = np.full((h, w), float(iid) + 1.0, dtype=np.float32)
-        d[0, 0] = np.nan  # 1 invalid pixel per frame
-        depths[iid] = d
-
-        r = np.zeros((h, w, 3), dtype=np.float32)
-        for y in range(h):
-            for x in range(w):
-                r[y, x] = [float(x) * 0.1, float(y) * 0.1, 1.0]
-        rays[iid] = r
-
-    root = tmp_path / "w" / "wf" / "rd_model"
-    sparse = _write_minimal_colmap_model(
-        root, poses=poses, times=times, points3d_count=0, width=w, height=h, rgb_images=rgb_imgs
-    )
-    (sparse / "depth_maps").mkdir()
-    (sparse / "depth_maps" / "1.npy").write_bytes(b"d1")
-    (sparse / "depth_maps" / "2.npy").write_bytes(b"d2")
-    (sparse / "depth_maps" / "3.npy").write_bytes(b"d3")
-
-    calls: list[tuple[str, int]] = []
-    fake_rd = _make_fake_ray_depth_module(
-        per_image_depth=depths, per_image_rays=rays, call_log=calls
-    )
-
-    with patch.dict(sys.modules, {"colmap4d.ray_depth": fake_rd}):
-        library_identity.cache_clear()
-        with TestClient(create_fileserver_app(workspace_root=tmp_path)) as http:
-            meta = http.get("/_format/colmap4d/w/wf/rd_model?part=metadata").json()["result"]
-            assert meta["point_source"] == "ray_grid_depth"
-            assert meta["points3d_count"] == 0
-            assert "ray_grid_depth" in meta["dense_sources"]
-            # Metadata only probed 1 sample frame, NOT all 3 frames.
-            assert len(calls) == 1
-
-            calls.clear()
-            # Request first, middle, and last frames individually.
-            for iid, expected_t in [(1, 0), (2, 80_000_000), (3, 160_000_000)]:
-                r = http.get(
-                    f"/_format/colmap4d/w/wf/rd_model?part=frame&image_ids={iid}&max_points=100"
-                )
-                assert r.status_code == 200
-                res = r.json()["result"]
-                assert res["source"] == "ray_grid_depth"
-                assert res["image_ids"] == [iid]
-                assert res["total_pixels"] == h * w
-                assert res["shown"] == h * w - 1  # (0,0) NaN dropped
-                assert res["timed_points"] == h * w - 1
-                assert res["has_time"] is True
-                assert res["color_source"] == "images"
-
-                by_name = {f["name"]: base64.b64decode(f["base64"]) for f in res["files"]}
-                pts = _decode_points3d_bin(by_name["points3D.bin"])
-                pt_times = _decode_points_t_bin(by_name["points_t.bin"])
-                assert len(pts) == h * w - 1
-                assert set(pt_times.values()) == {expected_t}
-
-                # Verify exact world coordinates & RGB for pixel (x=1, y=0) -> first valid point (idx=0).
-                _pid, wx, wy, wz, cr, cg, cb, _err, _trk = pts[0]
-                assert (cr, cg, cb) == (iid * 50, 0, 30)
-                p_cam = np.array([0.1 * (iid + 1.0), 0.0, 1.0 * (iid + 1.0)], dtype=np.float64)
-                if iid == 1:
-                    expected_w = p_cam
-                elif iid == 2:
-                    # R_cw rotates +X -> +Y, +Y -> -X (CCW 90 deg around Z), so R_cw^T rotates +X -> -Y, +Y -> +X
-                    r_cw = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
-                    expected_w = r_cw.T @ (p_cam - np.array([1.0, 2.0, 3.0]))
-                else:
-                    expected_w = p_cam - np.array([-2.0, 0.5, -1.0])
-                assert np.allclose([wx, wy, wz], expected_w, atol=1e-5)
-
-            # Exactly 3 per-frame reads (one per requested frame, never full sequence expansion).
-            assert calls == [
-                ("read_image_ray_depth", 1),
-                ("read_image_ray_depth", 2),
-                ("read_image_ray_depth", 3),
-            ]
-
-            # Warm cache hit for frame 2 must NOT re-invoke SDK.
-            calls.clear()
-            r_hit = http.get(
-                "/_format/colmap4d/w/wf/rd_model?part=frame&image_ids=2&max_points=100"
-            )
-            assert r_hit.status_code == 200
-            assert calls == []
-
-            # Editing frame 2's RGB invalidates frame 2, NOT frame 1!
-            new_img = rgb_imgs["f2.png"].copy()
-            new_img[0, 1] = [11, 22, 33]
-            PILImage.fromarray(new_img, mode="RGB").save(root / "images" / "f2.png", format="PNG")
-            os.utime(root / "images" / "f2.png", None)
-
-            r_f1_still_hit = http.get(
-                "/_format/colmap4d/w/wf/rd_model?part=frame&image_ids=1&max_points=100"
-            )
-            assert r_f1_still_hit.status_code == 200
-            assert calls == []  # Frame 1 stayed cached (O(1) per-frame invalidation)!
-
-            r_f2_recomputed = http.get(
-                "/_format/colmap4d/w/wf/rd_model?part=frame&image_ids=2&max_points=100"
-            )
-            assert r_f2_recomputed.status_code == 200
-            assert calls == [("read_image_ray_depth", 2)]
-            by_name2 = {
-                f["name"]: base64.b64decode(f["base64"])
-                for f in r_f2_recomputed.json()["result"]["files"]
-            }
-            pts2 = _decode_points3d_bin(by_name2["points3D.bin"])
-            assert pts2[0][4:7] == (11, 22, 33)
-
-
-def test_timeless_dense_model_never_fabricates_timestamps_and_handles_missing_rgb(
-    tmp_path, monkeypatch
-):
-    pytest.importorskip("colmap4d.preview")
-    monkeypatch.setenv("HOLOLAB_HOME", str(tmp_path / "node-state"))
-    library_identity.cache_clear()
-
-    poses = [(1, [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0], "missing.png")]
-    root = tmp_path / "w" / "wf" / "timeless_rd"
-    _write_minimal_colmap_model(
-        root, poses=poses, times=None, points3d_count=0, width=4, height=4, rgb_images=None
-    )
-
-    depths = {1: np.full((4, 4), 2.0, dtype=np.float32)}
-    rays = {1: np.broadcast_to(np.array([0.0, 0.0, 1.0], dtype=np.float32), (4, 4, 3)).copy()}
-    fake_rd = _make_fake_ray_depth_module(per_image_depth=depths, per_image_rays=rays, call_log=[])
-
-    with patch.dict(sys.modules, {"colmap4d.ray_depth": fake_rd}):
-        library_identity.cache_clear()
-        with TestClient(create_fileserver_app(workspace_root=tmp_path)) as http:
-            r = http.get("/_format/colmap4d/w/wf/timeless_rd?part=frame&image_ids=1&max_points=100")
-            assert r.status_code == 200
-            res = r.json()["result"]
-            assert res["has_time"] is False
-            assert res["timed_points"] == 0
-            assert res["color_source"] == "fallback"
-            assert res["shown"] == 16
-            by_name = {f["name"]: base64.b64decode(f["base64"]) for f in res["files"]}
-            assert _decode_points_t_bin(by_name["points_t.bin"]) == {}
-            pts = _decode_points3d_bin(by_name["points3D.bin"])
-            assert pts[0][4:7] == (200, 200, 200)
-
-
-def test_legacy_point_map_fallback_and_standard_points3d_precedence(tmp_path, monkeypatch):
-    pytest.importorskip("colmap4d.preview")
-    pm_mod = pytest.importorskip("colmap4d.point_map")
-    monkeypatch.setenv("HOLOLAB_HOME", str(tmp_path / "node-state"))
-    library_identity.cache_clear()
-
-    # 1) Legacy point_map model with empty points3D.bin -> point_source == "point_map"
-    poses = [(1, [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0], "f1.png")]
-    rgb = np.full((4, 4, 3), [7, 88, 199], dtype=np.uint8)
-    root_pm = tmp_path / "w" / "wf" / "pm_only"
-    sparse_pm = _write_minimal_colmap_model(
-        root_pm,
-        poses=poses,
-        times={1: 123_000_000},
-        points3d_count=0,
-        width=4,
-        height=4,
-        rgb_images={"f1.png": rgb},
-    )
-    xyz = np.zeros((4, 4, 3), dtype="<f4")
-    xyz[..., 0] = 1.5
-    xyz[..., 1] = -0.5
-    xyz[..., 2] = 4.0
-    pm_mod.write_point_map(sparse_pm, 1, xyz, meters_per_unit=1.0)
-
-    # 2) Standard points3D model that ALSO has point_maps.json -> standard points3D wins!
-    root_std = tmp_path / "w" / "wf" / "std_wins"
-    sparse_std = _write_minimal_colmap_model(
-        root_std,
-        poses=poses,
-        times={1: 123_000_000},
-        points3d_count=5,
-        width=4,
-        height=4,
-        rgb_images={"f1.png": rgb},
-    )
-    pm_mod.write_point_map(sparse_std, 1, xyz, meters_per_unit=1.0)
-
-    with TestClient(create_fileserver_app(workspace_root=tmp_path)) as http:
-        meta_pm = http.get("/_format/colmap4d/w/wf/pm_only?part=metadata").json()["result"]
-        assert meta_pm["point_source"] == "point_map"
-        assert meta_pm["dense_image_count"] == 1
-
-        frame_pm = http.get(
-            "/_format/colmap4d/w/wf/pm_only?part=frame&image_ids=1&max_points=100"
-        ).json()["result"]
-        assert frame_pm["source"] == "point_map"
-        assert frame_pm["shown"] == 16
-        assert frame_pm["color_source"] == "images"
-        by_name = {f["name"]: base64.b64decode(f["base64"]) for f in frame_pm["files"]}
-        pts = _decode_points3d_bin(by_name["points3D.bin"])
-        assert np.allclose(pts[0][1:4], [1.5, -0.5, 4.0], atol=1e-5)
-        assert pts[0][4:7] == (7, 88, 199)
-        assert set(_decode_points_t_bin(by_name["points_t.bin"]).values()) == {123_000_000}
-
-        meta_std = http.get("/_format/colmap4d/w/wf/std_wins?part=metadata").json()["result"]
-        assert meta_std["point_source"] == "points3d"
-        assert meta_std["points3d_count"] == 5
-
-
-def test_missing_ray_depth_sdk_reports_actionable_diagnostic_and_bounds(tmp_path, monkeypatch):
-    pytest.importorskip("colmap4d.preview")
-    monkeypatch.setenv("HOLOLAB_HOME", str(tmp_path / "node-state"))
-    library_identity.cache_clear()
-
-    poses = [(1, [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0], "f1.png")]
-    root = tmp_path / "w" / "wf" / "missing_sdk"
-    sparse = _write_minimal_colmap_model(root, poses=poses, points3d_count=0, width=4, height=4)
-    (sparse / "ray_grid.json").write_text("{}", encoding="utf-8")
-
-    # Force colmap4d.ray_depth import failure.
-    with patch.dict(sys.modules, {"colmap4d.ray_depth": None}):
-        library_identity.cache_clear()
-        with TestClient(create_fileserver_app(workspace_root=tmp_path)) as http:
-            meta = http.get("/_format/colmap4d/w/wf/missing_sdk?part=metadata").json()["result"]
-            assert meta["point_source"] == "none"
-            assert "colmap4d.ray_depth" in (meta["dense_diagnostic"] or "")
-
-            r503 = http.get(
-                "/_format/colmap4d/w/wf/missing_sdk?part=frame&image_ids=1&source=ray_grid_depth"
-            )
-            assert r503.status_code == 503
-            assert "colmap4d.ray_depth" in r503.json()["detail"]
-
-            # Transport bounds checks.
-            assert http.get("/_format/colmap4d/w/wf/missing_sdk?part=frame").status_code == 422
-            too_many = ",".join(str(i) for i in range(1, 40))
-            assert (
-                http.get(
-                    f"/_format/colmap4d/w/wf/missing_sdk?part=frame&image_ids={too_many}"
-                ).status_code
-                == 422
-            )
-            assert (
-                http.get(
-                    "/_format/colmap4d/w/wf/missing_sdk?part=frame&image_ids=1&stream=true"
-                ).status_code
-                == 422
-            )
-            assert (
-                http.get("/_format/colmap4d/w/wf/missing_sdk?part=frame&image_ids=999").status_code
-                == 404
-            )
-
-
-def test_rgb_resolution_mismatch_and_multicam_budget_and_depth_invalidation(tmp_path, monkeypatch):
-    pytest.importorskip("colmap4d.preview")
-    monkeypatch.setenv("HOLOLAB_HOME", str(tmp_path / "node-state"))
-    library_identity.cache_clear()
-
-    # Synchronized 2-cam frame at t = 500ms; depth is 4x4 while RGB PNG is 8x8 (2x resolution).
-    poses = [
-        (1, [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0], "c1.png"),
-        (2, [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0], "c2.png"),
-    ]
-    img1 = np.zeros((8, 8, 3), dtype=np.uint8)
-    img1[:4, :4] = [255, 0, 0]
-    img1[4:, 4:] = [0, 255, 0]
-    img2 = np.full((8, 8, 3), [0, 0, 255], dtype=np.uint8)
-    root = tmp_path / "w" / "wf" / "rig_rd"
-    sparse = _write_minimal_colmap_model(
-        root,
-        poses=poses,
-        times={1: 500_000_000, 2: 500_000_000},
-        points3d_count=0,
-        width=4,
-        height=4,
-        rgb_images={"c1.png": img1, "c2.png": img2},
-    )
-    depth_dir = sparse / "depth_maps"
-    depth_dir.mkdir()
-    d1_file = depth_dir / "1.npy"
-    d1_file.write_bytes(b"v1")
-
-    depths = {
-        1: np.full((4, 4), 2.0, dtype=np.float32),
-        2: np.full((4, 4), 3.0, dtype=np.float32),
+def test_unified_c4pm_xyz_and_xyzrgb_embedded_color(tmp_path: Path, monkeypatch):
+    bundle = tmp_path / "bundle_xyzrgb"
+    cam = Camera(id=1, model="PINHOLE", width=8, height=6, params=[10.0, 10.0, 4.0, 3.0])
+    # Pure translation: tvec = [1, 2, 3], qvec = [1,0,0,0] -> P_world = P_cam - [1,2,3]
+    images = {
+        1: Image(id=1, qvec=[1.0, 0.0, 0.0, 0.0], tvec=[1.0, 2.0, 3.0], camera_id=1, name="f1.png"),
+        2: Image(id=2, qvec=[1.0, 0.0, 0.0, 0.0], tvec=[0.0, 0.0, 0.0], camera_id=1, name="f2.png"),
     }
-    rays = {
-        1: np.broadcast_to(np.array([0.0, 0.0, 1.0], dtype=np.float32), (4, 4, 3)).copy(),
-        2: np.broadcast_to(np.array([0.0, 0.0, 1.0], dtype=np.float32), (4, 4, 3)).copy(),
+    sparse = _write_base_colmap(
+        bundle,
+        cameras={1: cam},
+        images=images,
+        times={1: 100_000_000, 2: 200_000_000},
+        # Deliberately omit images/ directory to prove embedded RGB needs zero PNG I/O!
+    )
+    dom = rd_sdk.PixelDomain.identity(8, 6, pixel_convention="integer_center")
+    xyz1 = np.full((6, 8, 3), [5.0, 6.0, 7.0], dtype=np.float32)
+    rgb1 = np.full((6, 8, 3), [12, 34, 56], dtype=np.uint8)
+    xyz2 = np.full((6, 8, 3), [2.0, 3.0, 4.0], dtype=np.float32)
+    rgb2 = np.full((6, 8, 3), [0.5, 0.25, 1.0], dtype=np.float32)
+
+    pm_sdk.write_unified_point_map(
+        sparse, image_id=1, camera_id=1, pixel_domain=dom, xyz=xyz1, rgb=rgb1, color_dtype="uint8"
+    )
+    pm_sdk.write_unified_point_map(
+        sparse, image_id=2, camera_id=1, pixel_domain=dom, xyz=xyz2, rgb=rgb2, color_dtype="float32"
+    )
+
+    client = _make_client(tmp_path, tmp_path / "cache", monkeypatch)
+    r_meta = client.get("/_format/colmap4d/bundle_xyzrgb?part=metadata")
+    assert r_meta.status_code == 200
+    meta = r_meta.json()["result"]
+    assert meta["point_source"] == "point_map"
+    assert meta["dense_image_count"] == 2
+    assert meta["dense_total_pixels"] == 96
+    assert meta["dense_source_format"] == "unified_v2"
+    assert meta["dense_fields"] == ["X", "Y", "Z", "R", "G", "B"]
+
+    r_pts = client.get("/_format/colmap4d/bundle_xyzrgb?part=points&stream=true&budget=96&chunk=50")
+    assert r_pts.status_code == 200
+    assert r_pts.headers["x-hololab-preview-cache"] == "miss"
+    chunks, pts, times, _ = _parse_ndjson_stream(r_pts.content)
+    assert chunks[-1]["done"] is True
+    assert chunks[-1]["total"] == 96
+    assert chunks[-1]["shown"] == 96
+    assert chunks[-1]["color_source"] == "point_map"
+    assert len(pts) == 96
+    assert len(times) == 96
+
+    # Check exact world coordinates + embedded RGB + real per-frame timestamps.
+    f1_pts = [(xyz, rgb) for pid, (xyz, rgb) in pts.items() if times[pid] == 100_000_000]
+    f2_pts = [(xyz, rgb) for pid, (xyz, rgb) in pts.items() if times[pid] == 200_000_000]
+    assert len(f1_pts) == 48 and len(f2_pts) == 48
+    for xyz, rgb in f1_pts:
+        assert np.allclose(xyz, [4.0, 4.0, 4.0], atol=1e-5)
+        assert rgb == (12, 34, 56)
+    for xyz, rgb in f2_pts:
+        assert np.allclose(xyz, [2.0, 3.0, 4.0], atol=1e-5)
+        assert rgb == (128, 64, 255)
+
+    # Second call hits cache identically.
+    r_hit = client.get("/_format/colmap4d/bundle_xyzrgb?part=points&stream=true&budget=96&chunk=50")
+    assert r_hit.status_code == 200
+    assert r_hit.headers["x-hololab-preview-cache"] == "hit"
+    assert r_hit.content == r_pts.content
+
+
+def test_unified_c4pm_depth_pinhole_and_decoupled_ray_grid(tmp_path: Path, monkeypatch):
+    bundle = tmp_path / "bundle_depth_modes"
+    # Image 1: D + PINHOLE camera intrinsics (ray_grid_id=None) + external PNG RGB
+    # Image 2: RGBD + decoupled camera-shared ray_grid + embedded RGB
+    cam1 = Camera(id=1, model="PINHOLE", width=6, height=4, params=[10.0, 10.0, 3.0, 2.0])
+    cam2 = Camera(id=2, model="PINHOLE", width=6, height=4, params=[20.0, 20.0, 3.0, 2.0])
+    images = {
+        1: Image(id=1, qvec=[1.0, 0.0, 0.0, 0.0], tvec=[0.0, 0.0, 0.0], camera_id=1, name="p1.png"),
+        2: Image(id=2, qvec=[1.0, 0.0, 0.0, 0.0], tvec=[0.0, 0.0, 1.0], camera_id=2, name="p2.png"),
     }
-    calls: list[tuple[str, int]] = []
-    fake_rd = _make_fake_ray_depth_module(
-        per_image_depth=depths, per_image_rays=rays, call_log=calls
+    sparse = _write_base_colmap(
+        bundle,
+        cameras={1: cam1, 2: cam2},
+        images=images,
+        times={1: 0, 2: 500_000_000},
+        image_rgb={"p1.png": (200, 100, 50)},
+    )
+    dom = rd_sdk.PixelDomain.identity(6, 4, pixel_convention="integer_center")
+    d1 = np.full((4, 6), 2.0, dtype=np.float32)
+    pm_sdk.write_unified_point_map(
+        sparse, image_id=1, camera_id=1, pixel_domain=dom, depth=d1, depth_kind="z_depth"
     )
 
-    with patch.dict(sys.modules, {"colmap4d.ray_depth": fake_rd}):
-        library_identity.cache_clear()
-        with TestClient(create_fileserver_app(workspace_root=tmp_path)) as http:
-            r = http.get("/_format/colmap4d/w/wf/rig_rd?part=frame&image_ids=1,2&max_points=100")
-            assert r.status_code == 200
-            res = r.json()["result"]
-            assert res["image_ids"] == [1, 2]
-            assert res["shown"] == 32
-            assert res["timed_points"] == 32
-            by_name = {f["name"]: base64.b64decode(f["base64"]) for f in res["files"]}
-            pts = _decode_points3d_bin(by_name["points3D.bin"])
-            # First pixel of cam1 (0,0) maps into top-left red quadrant of 8x8 RGB; last pixel of cam1 (3,3) into green.
-            assert pts[0][4:7] == (255, 0, 0)
-            assert pts[15][4:7] == (0, 255, 0)
-            # Cam2 pixel maps to blue and world x = 0 - 1 = -1.
-            assert pts[16][4:7] == (0, 0, 255)
-            assert np.allclose(pts[16][1:4], [-1.0, 0.0, 3.0], atol=1e-5)
-
-            # Mutating depth_maps/1.npy invalidates cache and recomputes.
-            calls.clear()
-            depths[1] = np.full((4, 4), 5.0, dtype=np.float32)
-            d1_file.write_bytes(b"v2-updated")
-            r2 = http.get("/_format/colmap4d/w/wf/rig_rd?part=frame&image_ids=1,2&max_points=100")
-            assert r2.status_code == 200
-            assert calls == [("read_image_ray_depth", 1), ("read_image_ray_depth", 2)]
-            pts2 = _decode_points3d_bin(
-                base64.b64decode(
-                    next(
-                        f["base64"]
-                        for f in r2.json()["result"]["files"]
-                        if f["name"] == "points3D.bin"
-                    )
-                )
-            )
-            assert np.allclose(pts2[0][1:4], [0.0, 0.0, 5.0], atol=1e-5)
-
-
-def test_real_ray_depth_sdk_end_to_end_both_encodings_crop_rgb_and_c4dep_invalidation(
-    tmp_path, monkeypatch
-):
-    """End-to-end test against the REAL colmap4d.ray_depth SDK (zero mocks)."""
-    pytest.importorskip("colmap4d.preview")
-    rd = pytest.importorskip("colmap4d.ray_depth")
-    pm_mod = pytest.importorskip("colmap4d.point_map")
-    monkeypatch.setenv("HOLOLAB_HOME", str(tmp_path / "node-state"))
-    library_identity.cache_clear()
-
-    # 3 frames (first=1, middle=2, last=3) with non-trivial poses:
-    # Frame 1: z_normalized + z_depth, identity pose, identity PixelDomain (6x4)
-    # Frame 2: unit_xyz + ray_distance, 90 deg Z rotation + translation, cropped PixelDomain on 12x8 source RGB
-    # Frame 3: z_normalized + z_depth, shifted translation, identity PixelDomain (6x4)
-    s = math.sqrt(0.5)
-    poses = [
-        (1, [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0], "f1.png"),
-        (2, [s, 0.0, 0.0, s], [1.0, 2.0, 3.0], "f2.png"),
-        (3, [1.0, 0.0, 0.0, 0.0], [-2.0, 0.5, -1.0], "f3.png"),
-    ]
-    times = {1: 0, 2: 80_000_000, 3: 160_000_000}
-
-    # Build RGB images: f1 & f3 are 6x4; f2 is 12x8 with distinct right-bottom crop quadrant
-    img1 = np.zeros((4, 6, 3), dtype=np.uint8)
-    for y in range(4):
-        for x in range(6):
-            img1[y, x] = [50, y * 40, x * 30]
-    img2 = np.zeros((8, 12, 3), dtype=np.uint8)
-    img2[:4, :6] = [10, 10, 10]
-    img2[4:8, 6:12] = [200, 100, 50]  # crop region: x in [6,12), y in [4,8)
-    img3 = np.full((4, 6, 3), [33, 66, 99], dtype=np.uint8)
-
-    root = tmp_path / "w" / "wf" / "real_rd"
-    sparse = _write_minimal_colmap_model(
-        root,
-        poses=poses,
-        times=times,
-        points3d_count=0,
-        width=6,
-        height=4,
-        rgb_images={"f1.png": img1, "f2.png": img2, "f3.png": img3},
-    )
-    # Update camera 2 source dimensions to 12x8 to match cropped PixelDomain
-    (sparse / "cameras.txt").write_text(
-        "1 PINHOLE 6 4 10.0 10.0 3.0 2.0\n"
-        "2 PINHOLE 12 8 20.0 20.0 6.0 4.0\n"
-        "3 PINHOLE 6 4 10.0 10.0 3.0 2.0\n",
-        encoding="utf-8",
-    )
-
-    # Also write a legacy point_map for frame 1 to prove ray_grid_depth takes precedence over point_map!
-    pm_mod.write_point_map(sparse, 1, np.ones((4, 6, 3), dtype="<f4"), meters_per_unit=1.0)
-
-    # Construct real camera-local XYZ grids and decompose via real SDK local_xyz_to_ray_depth
-    gt_local: dict[int, np.ndarray] = {}
-    for iid in (1, 2, 3):
-        xyz = np.zeros((4, 6, 3), dtype=np.float32)
-        for y in range(4):
-            for x in range(6):
-                z = float(iid + 1.0) + 0.05 * x + 0.02 * y
-                xyz[y, x] = [(x - 2.5) * 0.2 * z, (y - 1.5) * 0.2 * z, z]
-        gt_local[iid] = xyz
-
-    # Frame 1: z_normalized + z_depth with 1 invalid pixel at (0, 0)
-    mask1 = np.ones((4, 6), dtype=bool)
-    mask1[0, 0] = False
-    r1, d1, v1, _ = rd.local_xyz_to_ray_depth(
-        gt_local[1], ray_encoding="z_normalized", depth_kind="z_depth", valid_mask=mask1
-    )
-    dom1 = rd.PixelDomain.identity(6, 4)
-    rd.write_ray_grid(
+    # Decoupled ray_grid for cam2 (z_normalized rays from cam2 intrinsics).
+    rg = pm_sdk.camera_to_ray_grid(cam2, dom, ray_grid_id="cam_2_grid", dtype="float32")
+    rd_sdk.write_ray_grid(
         sparse,
-        ray_grid_id="cam_1",
-        binding=rd.RayGridBinding(scope="camera", camera_id=1),
-        pixel_domain=dom1,
-        rays=r1,
-        ray_encoding="z_normalized",
-        valid_mask=v1,
+        ray_grid_id=rg.meta.ray_grid_id,
+        binding=rg.meta.binding,
+        pixel_domain=rg.meta.pixel_domain,
+        rays=rg.rays,
+        ray_encoding=rg.meta.ray_encoding,
+        dtype=rg.meta.dtype,
     )
-    rd.write_depth_map(
-        sparse,
-        image_id=1,
-        camera_id=1,
-        ray_grid_id="cam_1",
-        depth_kind="z_depth",
-        pixel_domain=dom1,
-        values=d1,
-        valid_mask=v1,
-    )
-
-    # Frame 2: unit_xyz + ray_distance + cropped PixelDomain on 12x8 source RGB
-    r2, d2, v2, _ = rd.local_xyz_to_ray_depth(
-        gt_local[2], ray_encoding="unit_xyz", depth_kind="ray_distance"
-    )
-    dom2 = rd.PixelDomain.cropped_and_resized(
-        6, 4, 12, 8, crop_x=6.0, crop_y=4.0, crop_w=6.0, crop_h=4.0
-    )
-    rd.write_ray_grid(
-        sparse,
-        ray_grid_id="cam_2_crop",
-        binding=rd.RayGridBinding(scope="image", camera_id=2, image_id=2),
-        pixel_domain=dom2,
-        rays=r2,
-        ray_encoding="unit_xyz",
-    )
-    rd.write_depth_map(
+    d2 = np.full((4, 6), 4.0, dtype=np.float32)
+    rgb2 = np.full((4, 6, 3), [10, 200, 30], dtype=np.uint8)
+    pm_sdk.write_unified_point_map(
         sparse,
         image_id=2,
         camera_id=2,
-        ray_grid_id="cam_2_crop",
-        depth_kind="ray_distance",
-        pixel_domain=dom2,
-        values=d2,
-        valid_mask=v2,
+        ray_grid_id="cam_2_grid",
+        pixel_domain=dom,
+        depth=d2,
+        rgb=rgb2,
+        color_dtype="uint8",
+        depth_kind="z_depth",
     )
 
-    # Frame 3: z_normalized + z_depth
-    r3, d3, _v3, _ = rd.local_xyz_to_ray_depth(
-        gt_local[3], ray_encoding="z_normalized", depth_kind="z_depth"
+    client = _make_client(tmp_path, tmp_path / "cache", monkeypatch)
+    r_pts = client.get(
+        "/_format/colmap4d/bundle_depth_modes?part=points&stream=true&budget=48&chunk=48"
     )
-    dom3 = rd.PixelDomain.identity(6, 4)
-    rd.write_ray_grid(
+    assert r_pts.status_code == 200
+    chunks, pts, times, _ = _parse_ndjson_stream(r_pts.content)
+    assert chunks[-1]["shown"] == 48
+    assert chunks[-1]["color_source"] == "mixed"
+
+    f1_pts = [(xyz, rgb) for pid, (xyz, rgb) in pts.items() if times[pid] == 0]
+    f2_pts = [(xyz, rgb) for pid, (xyz, rgb) in pts.items() if times[pid] == 500_000_000]
+    assert len(f1_pts) == 24 and len(f2_pts) == 24
+    # PINHOLE z_depth=2.0 with identity pose -> Z_world == 2.0, X_world = (col+0.5 - 3)/10 * 2
+    for xyz, rgb in f1_pts:
+        assert abs(xyz[2] - 2.0) < 1e-5
+        assert rgb == (200, 100, 50)
+    # RayGrid z_depth=4.0 with tvec=[0,0,1] -> Z_world == 3.0, embedded RGB (10,200,30)
+    for xyz, rgb in f2_pts:
+        assert abs(xyz[2] - 3.0) < 1e-5
+        assert rgb == (10, 200, 30)
+
+
+def test_point_map_own_time_center_sdk_and_cross_clock_domain_safety(tmp_path: Path, monkeypatch):
+    from colmap4d.sidecar import write_time_meta
+
+    # 1. Single shared clock domain: explicit > inherit_image > none (untimed), never fabricating.
+    bundle = tmp_path / "bundle_own_time"
+    cam = Camera(id=1, model="PINHOLE", width=4, height=4, params=[10.0, 10.0, 2.0, 2.0])
+    images = {
+        1: Image(id=1, qvec=[1.0, 0.0, 0.0, 0.0], tvec=[0.0, 0.0, 0.0], camera_id=1, name="a.png"),
+        2: Image(id=2, qvec=[1.0, 0.0, 0.0, 0.0], tvec=[0.0, 0.0, 0.0], camera_id=1, name="b.png"),
+        3: Image(id=3, qvec=[1.0, 0.0, 0.0, 0.0], tvec=[0.0, 0.0, 0.0], camera_id=1, name="c.png"),
+    }
+    # times.bin has 100ns, 200ns, 300ns under clock_domain="rig_clock".
+    sparse = _write_base_colmap(
+        bundle,
+        cameras={1: cam},
+        images=images,
+        times={1: 100, 2: 200, 3: 300},
+    )
+    write_time_meta(sparse / "time_meta.json", {"clock_domain": "rig_clock", "synchronized": True})
+    dom = rd_sdk.PixelDomain.identity(4, 4, pixel_convention="integer_center")
+    xyz = np.full((4, 4, 3), [0.0, 0.0, 1.0], dtype=np.float32)
+
+    # Frame 1: explicit own time_ns=999 in matching clock_domain="rig_clock" (differs from times.bin=100!).
+    pm_sdk.write_unified_point_map(
         sparse,
-        ray_grid_id="cam_3",
-        binding=rd.RayGridBinding(scope="camera", camera_id=3),
-        pixel_domain=dom3,
-        rays=r3,
-        ray_encoding="z_normalized",
+        image_id=1,
+        camera_id=1,
+        pixel_domain=dom,
+        xyz=xyz,
+        time_source="explicit",
+        time_ns=999,
+        clock_domain="rig_clock",
     )
-    rd.write_depth_map(
+    # Frame 2: explicit time_source="none" (must NOT inherit times.bin=200 or fabricate 0!).
+    pm_sdk.write_unified_point_map(
+        sparse, image_id=2, camera_id=1, pixel_domain=dom, xyz=xyz, time_source="none"
+    )
+    # Frame 3: default time_source="inherit_image" -> inherits times.bin=300
+    pm_sdk.write_unified_point_map(sparse, image_id=3, camera_id=1, pixel_domain=dom, xyz=xyz)
+
+    client = _make_client(tmp_path, tmp_path / "cache", monkeypatch)
+    r_meta = client.get("/_format/colmap4d/bundle_own_time?part=metadata")
+    assert r_meta.status_code == 200
+    assert r_meta.json()["result"]["dense_time_sync_status"] == "synchronized"
+    assert r_meta.json()["result"]["dense_clock_domains"] == ["rig_clock"]
+
+    r_pts = client.get(
+        "/_format/colmap4d/bundle_own_time?part=points&stream=true&budget=48&chunk=48"
+    )
+    assert r_pts.status_code == 200
+    chunks, pts, times, _ = _parse_ndjson_stream(r_pts.content)
+    assert chunks[-1]["time_sync_status"] == "synchronized"
+    assert len(pts) == 48
+    # 16 pts with explicit t=999, 16 pts with inherited t=300, 16 pts untimed (absent from times!)
+    vals = list(times.values())
+    assert vals.count(999) == 16
+    assert vals.count(300) == 16
+    assert vals.count(100) == 0
+    assert vals.count(200) == 0
+    assert len(times) == 32
+
+    # 2. Mixed clock domains across point_maps -> MUST NOT merge or fabricate sync!
+    bundle_mix = tmp_path / "bundle_mixed_domains"
+    sparse_mix = _write_base_colmap(
+        bundle_mix, cameras={1: cam}, images={1: images[1], 2: images[2]}, times=None
+    )
+    pm_sdk.write_unified_point_map(
+        sparse_mix,
+        image_id=1,
+        camera_id=1,
+        pixel_domain=dom,
+        xyz=xyz,
+        time_source="explicit",
+        time_ns=1_000,
+        clock_domain="cam_clock_a",
+    )
+    pm_sdk.write_unified_point_map(
+        sparse_mix,
+        image_id=2,
+        camera_id=1,
+        pixel_domain=dom,
+        xyz=xyz,
+        time_source="explicit",
+        time_ns=2_000,
+        clock_domain="cam_clock_b",
+    )
+    r_mix = client.get(
+        "/_format/colmap4d/bundle_mixed_domains?part=points&stream=true&budget=32&chunk=32"
+    )
+    assert r_mix.status_code == 200
+    chunks_m, pts_m, times_m, _ = _parse_ndjson_stream(r_mix.content)
+    assert chunks_m[-1]["time_sync_status"] == "mixed_clock_domains"
+    assert chunks_m[-1]["clock_domains"] == ["cam_clock_a", "cam_clock_b"]
+    assert len(pts_m) == 32
+    assert len(times_m) == 0  # Refused cross-domain merge!
+
+    # 3. Point_map clock_domain conflicts with image time_meta.json -> MUST NOT pseudo-sync!
+    bundle_conflict = tmp_path / "bundle_domain_conflict"
+    sparse_c = _write_base_colmap(
+        bundle_conflict, cameras={1: cam}, images={1: images[1]}, times={1: 100}
+    )
+    write_time_meta(
+        sparse_c / "time_meta.json", {"clock_domain": "camera_clock", "synchronized": True}
+    )
+    pm_sdk.write_unified_point_map(
+        sparse_c,
+        image_id=1,
+        camera_id=1,
+        pixel_domain=dom,
+        xyz=xyz,
+        time_source="explicit",
+        time_ns=999_000,
+        clock_domain="lidar_clock",
+    )
+    r_conf = client.get(
+        "/_format/colmap4d/bundle_domain_conflict?part=points&stream=true&budget=16&chunk=16"
+    )
+    assert r_conf.status_code == 200
+    chunks_c, pts_c, times_c, _ = _parse_ndjson_stream(r_conf.content)
+    assert chunks_c[-1]["time_sync_status"] == "clock_domain_mismatch_with_images"
+    assert len(pts_c) == 16
+    assert len(times_c) == 0  # Refused cross-domain merge with images!
+
+
+def test_global_fair_sampling_unequal_resolutions_invalid_masks_and_chunk0_time_span(
+    tmp_path: Path, monkeypatch
+):
+    bundle = tmp_path / "bundle_fair"
+    # Frame 1: 40x40 = 1600 px, 100% valid -> 1600 valid
+    # Frame 2: 20x20 = 400 px, 100% valid -> 400 valid (4:1 ratio with Frame 1)
+    # Frame 3: 40x40 = 1600 px, 25% valid -> 400 valid (1:4 ratio with Frame 1, 1:1 with Frame 2)
+    # Total raw = 3600, total valid = 2400. Sample budget = 1200 -> exact expected valid counts:
+    # Frame 1: ~800 (2/3), Frame 2: ~200 (1/6), Frame 3: ~200 (1/6) (triggers Round 2 refill!).
+    cam_big = Camera(id=1, model="PINHOLE", width=40, height=40, params=[20.0, 20.0, 20.0, 20.0])
+    cam_small = Camera(id=2, model="PINHOLE", width=20, height=20, params=[10.0, 10.0, 10.0, 10.0])
+    images = {
+        1: Image(id=1, qvec=[1.0, 0.0, 0.0, 0.0], tvec=[0.0, 0.0, 0.0], camera_id=1, name="f1.png"),
+        2: Image(id=2, qvec=[1.0, 0.0, 0.0, 0.0], tvec=[0.0, 0.0, 0.0], camera_id=2, name="f2.png"),
+        3: Image(id=3, qvec=[1.0, 0.0, 0.0, 0.0], tvec=[0.0, 0.0, 0.0], camera_id=1, name="f3.png"),
+    }
+    sparse = _write_base_colmap(
+        bundle,
+        cameras={1: cam_big, 2: cam_small},
+        images=images,
+        times={1: 1_000_000_000, 2: 2_000_000_000, 3: 3_000_000_000},
+    )
+    dom_big = rd_sdk.PixelDomain.identity(40, 40, pixel_convention="integer_center")
+    dom_small = rd_sdk.PixelDomain.identity(20, 20, pixel_convention="integer_center")
+
+    xyz_big = np.full((40, 40, 3), [1.0, 0.0, 2.0], dtype=np.float32)
+    xyz_small = np.full((20, 20, 3), [2.0, 0.0, 2.0], dtype=np.float32)
+    mask_quarter = np.zeros((40, 40), dtype=bool)
+    mask_quarter[:10, :] = True  # exact 25% valid (400/1600)
+    xyz_masked = np.full((40, 40, 3), [3.0, 0.0, 2.0], dtype=np.float32)
+    xyz_masked[~mask_quarter] = np.nan
+
+    pm_sdk.write_unified_point_map(
+        sparse, image_id=1, camera_id=1, pixel_domain=dom_big, xyz=xyz_big
+    )
+    pm_sdk.write_unified_point_map(
+        sparse, image_id=2, camera_id=2, pixel_domain=dom_small, xyz=xyz_small
+    )
+    pm_sdk.write_unified_point_map(
         sparse,
         image_id=3,
-        camera_id=3,
-        ray_grid_id="cam_3",
-        depth_kind="z_depth",
-        pixel_domain=dom3,
-        values=d3,
+        camera_id=1,
+        pixel_domain=dom_big,
+        xyz=xyz_masked,
+        valid_mask=mask_quarter,
     )
 
-    with (
-        patch.object(rd, "read_image_ray_depth", wraps=rd.read_image_ray_depth) as spy_read,
-        TestClient(create_fileserver_app(workspace_root=tmp_path)) as http,
-    ):
-        # 1) metadata uses zero-dep manifests ONLY (0 binary .c4ray/.c4dep reads!), prefers ray_grid_depth over point_map
-        meta = http.get("/_format/colmap4d/w/wf/real_rd?part=metadata").json()["result"]
-        assert meta["point_source"] == "ray_grid_depth"
-        assert meta["points3d_count"] == 0
-        assert meta["dense_image_count"] == 3
-        assert meta["dense_sources"] == ["ray_grid_depth", "point_map"]
-        assert spy_read.call_count == 0
+    client = _make_client(tmp_path, tmp_path / "cache", monkeypatch)
+    r_pts = client.get(
+        "/_format/colmap4d/bundle_fair?part=points&stream=true&budget=1200&chunk=400"
+    )
+    assert r_pts.status_code == 200
+    chunks, pts, times, _ = _parse_ndjson_stream(r_pts.content)
+    assert chunks[-1]["done"] is True
+    assert chunks[-1]["total"] == 3600
+    assert chunks[-1]["shown"] == 1200
+    assert len(pts) == 1200
 
-        # 2) First, middle, last frame reconstruction + exact coordinates, colors, real times
-        for iid, expected_t, expected_count in [
-            (1, 0, 23),
-            (2, 80_000_000, 24),
-            (3, 160_000_000, 24),
-        ]:
-            r = http.get(
-                f"/_format/colmap4d/w/wf/real_rd?part=frame&image_ids={iid}&max_points=100"
-            )
-            assert r.status_code == 200, r.text
-            res = r.json()["result"]
-            assert res["source"] == "ray_grid_depth"
-            assert res["shown"] == expected_count
-            assert res["timed_points"] == expected_count
-            assert res["color_source"] == "images"
+    c1 = sum(1 for t in times.values() if t == 1_000_000_000)
+    c2 = sum(1 for t in times.values() if t == 2_000_000_000)
+    c3 = sum(1 for t in times.values() if t == 3_000_000_000)
+    assert c1 + c2 + c3 == 1200
+    # True proportions: c1 ≈ 800, c2 ≈ 200, c3 ≈ 200 (never fixed 400/400/400!).
+    assert 740 <= c1 <= 860, f"expected ~800 for frame 1, got {c1}"
+    assert 155 <= c2 <= 245, f"expected ~200 for frame 2, got {c2}"
+    assert 155 <= c3 <= 245, f"expected ~200 for frame 3, got {c3}"
 
-            by_name = {f["name"]: base64.b64decode(f["base64"]) for f in res["files"]}
-            pts = _decode_points3d_bin(by_name["points3D.bin"])
-            pt_times = _decode_points_t_bin(by_name["points_t.bin"])
-            assert set(pt_times.values()) == {expected_t}
-
-            # Verify exact world XYZ & RGB
-            if iid == 1:
-                # pixel (x=1, y=0) is index 0 because (0, 0) is masked invalid
-                assert np.allclose(pts[0][1:4], gt_local[1][0, 1], atol=1e-5)
-                assert pts[0][4:7] == (50, 0, 30)
-            elif iid == 2:
-                # Cropped PixelDomain maps into right-bottom quadrant [200, 100, 50]
-                assert pts[0][4:7] == (200, 100, 50)
-                expected_w2 = rd.local_xyz_to_world_xyz(
-                    gt_local[2][0, 0], [s, 0.0, 0.0, s], [1.0, 2.0, 3.0]
-                )
-                assert np.allclose(pts[0][1:4], expected_w2, atol=1e-4)
-            else:
-                expected_w3 = rd.local_xyz_to_world_xyz(
-                    gt_local[3][0, 0], [1.0, 0.0, 0.0, 0.0], [-2.0, 0.5, -1.0]
-                )
-                assert np.allclose(pts[0][1:4], expected_w3, atol=1e-5)
-                assert pts[0][4:7] == (33, 66, 99)
-
-        assert spy_read.call_count == 3
-
-        # 3) Cache hit on frame 2 does not call SDK again
-        r2_hit = http.get("/_format/colmap4d/w/wf/real_rd?part=frame&image_ids=2&max_points=100")
-        assert r2_hit.status_code == 200
-        assert spy_read.call_count == 3
-
-        # 4) Updating frame 2's .c4dep binary file in place invalidates ONLY frame 2 (not frame 1!)
-        d2_new = d2 + 10.0
-        rd.write_depth_map_file(
-            sparse / "depth_maps" / "image_2.c4dep",
-            image_id=2,
-            camera_id=2,
-            ray_grid_id="cam_2_crop",
-            depth_kind="ray_distance",
-            values=d2_new,
-            valid_mask=v2,
+    # Verify chunk-0 time-span coverage on a 20-frame timeline.
+    bundle_t = tmp_path / "bundle_span"
+    cam = Camera(id=1, model="PINHOLE", width=10, height=10, params=[10.0, 10.0, 5.0, 5.0])
+    imgs_t = {
+        i: Image(
+            id=i, qvec=[1.0, 0.0, 0.0, 0.0], tvec=[0.0, 0.0, 0.0], camera_id=1, name=f"f{i}.png"
         )
-        r1_still_hit = http.get(
-            "/_format/colmap4d/w/wf/real_rd?part=frame&image_ids=1&max_points=100"
+        for i in range(1, 21)
+    }
+    times_t = {i: (i - 1) * 1_000_000_000 for i in range(1, 21)}
+    sparse_t = _write_base_colmap(bundle_t, cameras={1: cam}, images=imgs_t, times=times_t)
+    dom_t = rd_sdk.PixelDomain.identity(10, 10, pixel_convention="integer_center")
+    xyz_t = np.full((10, 10, 3), [0.0, 0.0, 1.0], dtype=np.float32)
+    for i in range(1, 21):
+        pm_sdk.write_unified_point_map(
+            sparse_t, image_id=i, camera_id=1, pixel_domain=dom_t, xyz=xyz_t
         )
-        assert r1_still_hit.status_code == 200
-        assert spy_read.call_count == 3  # Frame 1 stayed cached!
 
-        r2_updated = http.get(
-            "/_format/colmap4d/w/wf/real_rd?part=frame&image_ids=2&max_points=100"
-        )
-        assert r2_updated.status_code == 200
-        assert spy_read.call_count == 4  # Frame 2 recomputed!
-        assert r2_updated.content != r2_hit.content
+    r_span = client.get(
+        "/_format/colmap4d/bundle_span?part=points&stream=true&budget=1000&chunk=250"
+    )
+    assert r_span.status_code == 200
+    chunks_t, _pts_t, _ts_t, per_chunk_times = _parse_ndjson_stream(r_span.content)
+    assert len(chunks_t) >= 2
+    # Chunk 0 MUST already cover both earliest (t=0s) and latest (t=19s) timestamps!
+    assert 0 in per_chunk_times[0]
+    assert 19_000_000_000 in per_chunk_times[0]
+    assert 10_000_000_000 in per_chunk_times[0] or 9_000_000_000 in per_chunk_times[0]
 
-        # 5) Rewriting depth_maps.json manifest also safely invalidates cached frames.
-        rd.write_depth_map(
-            sparse,
-            image_id=2,
-            camera_id=2,
-            ray_grid_id="cam_2_crop",
-            depth_kind="ray_distance",
-            pixel_domain=dom2,
-            values=d2_new + 1.0,
-            valid_mask=v2,
-        )
-        r2_manifest_updated = http.get(
-            "/_format/colmap4d/w/wf/real_rd?part=frame&image_ids=2&max_points=100"
-        )
-        assert r2_manifest_updated.status_code == 200
-        assert spy_read.call_count == 5
-        assert r2_manifest_updated.content != r2_updated.content
+
+def test_legacy_v0_timeless_and_standard_points3d_precedence_and_cache_invalidation(
+    tmp_path: Path, monkeypatch
+):
+    # 1. Legacy v0 point_map without times.bin -> must NOT fabricate timestamps.
+    bundle_leg = tmp_path / "bundle_legacy_timeless"
+    cam = Camera(id=1, model="PINHOLE", width=6, height=4, params=[10.0, 10.0, 3.0, 2.0])
+    images = {
+        1: Image(
+            id=1, qvec=[1.0, 0.0, 0.0, 0.0], tvec=[0.0, 0.0, 0.0], camera_id=1, name="img1.png"
+        ),
+    }
+    sparse_leg = _write_base_colmap(
+        bundle_leg,
+        cameras={1: cam},
+        images=images,
+        times=None,
+        image_rgb={"img1.png": (11, 22, 33)},
+    )
+    pm_sdk.write_point_map(sparse_leg, 1, np.full((4, 6, 3), [1.0, 2.0, 3.0], dtype="<f4"))
+
+    client = _make_client(tmp_path, tmp_path / "cache", monkeypatch)
+    r_leg = client.get(
+        "/_format/colmap4d/bundle_legacy_timeless?part=points&stream=true&budget=24&chunk=24"
+    )
+    assert r_leg.status_code == 200
+    chunks, pts, times, _ = _parse_ndjson_stream(r_leg.content)
+    assert chunks[-1]["shown"] == 24
+    assert len(pts) == 24
+    assert len(times) == 0  # zero fabricated timestamps!
+    assert all(rgb == (11, 22, 33) for _xyz, rgb in pts.values())
+
+    # Cache invalidates when legacy .npy is overwritten.
+    time.sleep(0.02)
+    pm_sdk.write_point_map(sparse_leg, 1, np.full((4, 6, 3), [9.0, 8.0, 7.0], dtype="<f4"))
+    r_leg2 = client.get(
+        "/_format/colmap4d/bundle_legacy_timeless?part=points&stream=true&budget=24&chunk=24"
+    )
+    assert r_leg2.status_code == 200
+    assert r_leg2.headers["x-hololab-preview-cache"] == "miss"
+    _, pts2, _, _ = _parse_ndjson_stream(r_leg2.content)
+    assert all(np.allclose(xyz, [9.0, 8.0, 7.0], atol=1e-5) for xyz, _rgb in pts2.values())
+
+    # 2. Non-empty standard points3D takes precedence over point_map.
+    bundle_std = tmp_path / "bundle_std"
+    sparse_std = _write_base_colmap(
+        bundle_std,
+        cameras={1: cam},
+        images=images,
+        points3d={
+            10: Point3D(id=10, xyz=[7.0, 8.0, 9.0], rgb=[255, 0, 0], error=0.0, track=[]),
+        },
+    )
+    pm_sdk.write_point_map(sparse_std, 1, np.full((4, 6, 3), [1.0, 1.0, 1.0], dtype="<f4"))
+    r_meta = client.get("/_format/colmap4d/bundle_std?part=metadata")
+    assert r_meta.status_code == 200
+    assert r_meta.json()["result"]["point_source"] == "points3d"
+    r_std = client.get("/_format/colmap4d/bundle_std?part=points&stream=true&budget=10&chunk=10")
+    assert r_std.status_code == 200
+    _, std_pts, _, _ = _parse_ndjson_stream(r_std.content)
+    assert list(std_pts.keys()) == [10]
+    assert np.allclose(std_pts[10][0], [7.0, 8.0, 9.0])
+
+    # 3. Non-stream part=points JSON fallback also works for point_map.
+    r_json = client.get("/_format/colmap4d/bundle_legacy_timeless?part=points&budget=12")
+    assert r_json.status_code == 200
+    res_j = r_json.json()["result"]
+    assert res_j["point_source"] == "point_map"
+    assert res_j["shown"] == 12
+    assert res_j["total"] == 24
+
+
+def test_diagnostics_for_missing_ray_grid_and_unsupported_camera(tmp_path: Path, monkeypatch):
+    bundle = tmp_path / "bundle_bad_cam"
+    # FOV camera is NOT in SUPPORTED_CAMERA_UNPROJECTION_MODELS for depth-only without ray_grid.
+    cam_fov = Camera(id=1, model="FOV", width=4, height=4, params=[10.0, 10.0, 2.0, 2.0, 0.5])
+    images = {
+        1: Image(id=1, qvec=[1.0, 0.0, 0.0, 0.0], tvec=[0.0, 0.0, 0.0], camera_id=1, name="a.png"),
+    }
+    sparse = _write_base_colmap(bundle, cameras={1: cam_fov}, images=images)
+    dom = rd_sdk.PixelDomain.identity(4, 4, pixel_convention="integer_center")
+    pm_sdk.write_unified_point_map(
+        sparse,
+        image_id=1,
+        camera_id=1,
+        pixel_domain=dom,
+        depth=np.full((4, 4), 2.0, dtype=np.float32),
+        depth_kind="z_depth",
+    )
+
+    client = _make_client(tmp_path, tmp_path / "cache", monkeypatch)
+    r_meta = client.get("/_format/colmap4d/bundle_bad_cam?part=metadata")
+    assert r_meta.status_code == 200
+    meta = r_meta.json()["result"]
+    assert meta["point_source"] == "none"
+    assert "FOV" in (meta["dense_diagnostic"] or "")
+
+    r_pts = client.get("/_format/colmap4d/bundle_bad_cam?part=points&stream=true&budget=16")
+    assert r_pts.status_code == 422
+    assert "FOV" in r_pts.json()["detail"]
