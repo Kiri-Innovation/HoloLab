@@ -1,6 +1,6 @@
 ---
 name: hololab
-version: 0.0.1
+version: 0.0.2
 description: >
   Start or stop HoloLab, run or inspect experiments, or turn an algorithm
   into a HoloLab node and publish a community version.

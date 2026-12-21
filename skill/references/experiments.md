@@ -93,31 +93,32 @@ Cases and versions by `case_id` and `version_id`. Each attempt's exact
 `snapshot_id` links to its jobs, outputs, and inheritance evidence.
 Keep older attempts separate from the latest result; a historical version
 with no named-Case attempt does not give that Case a result.
-The default list shows the newest version and favorites. Set
-`all_versions=true` for the rest. Ordinary historical Runs have no Case identity. Open them from the version
-header or the Runs list. They are never a default Case cell result or an
-upstream for Case execution. The shared snapshot pool is discoverable at
-`related.run_pool` (`GET /api/workflows/{id}/runs?include_cases=true`).
-Filter it with `?case_id=default` or a named Case ID. A legacy Run has
-`case_id: null`. Case-backed Runs expose their Case, version and parent.
+The version list shows the newest version and favorites. Set
+`all_versions=true` for the rest. Ordinary historical Runs have no Case identity.
+Open them from a version header or the Runs list. The shared snapshot pool is
+discoverable at `related.run_pool` (`GET /api/workflows/{id}/runs?include_cases=true`).
+Filter it with `?case_id=<case_id>`. A legacy Run has `case_id: null`.
+Case-backed Runs expose their Case, version and parent.
 
 Listing Cases and polling batch status can reconcile existing
 `recovering` attempts and release previously queued work. These GETs
 do not submit new batches.
 
-- Create with `POST .../cases` and `{"name":"Beta","copy_from":"default"}`.
-  Rename either the default or a named Case with
+- The ordered `cases` array gives IDs, labels, current values and integer
+  revisions. Use a Case ID returned by that API. A migrated ID such as
+  `default` can still appear in the list.
+- Create a Case with no overrides using `POST .../cases` and
+  `{"name":"Beta","copy_from":null}`. Include
+  `"copy_from":"<case_id>"` to copy an existing Case's values. Rename with
   `PATCH .../cases/{case_id}/name` and `{"name":"New name"}`. Names are
   trimmed, limited to 100 characters, and case-insensitively unique.
-  The default Case keeps ID `default` after renaming.
-- Replace a named Case's overrides with `PUT .../cases/{case_id}/values`,
-  supplying the current integer `revision` and the complete `values` map.
-  On 409, re-read the Case and merge only the intended edits into its
-  new map at the latest revision. Keep keys used by older versions.
-  Use the declaration's `case_value_key` when set, otherwise the variable
-  name. Preserve large integers when reading and writing JSON. The default
-  Case's revision is a digest. Edit its graph's `variable_values` through
-  the workflow edit interface, using the declaration names as keys.
+- Replace a Case's overrides with `PUT .../cases/{case_id}/values`, supplying
+  its current integer `revision` and complete `values` map. On 409, re-read
+  the Case and merge only the intended edits into its new map at the latest
+  revision. Preserve keys used by older versions and preserve exact integers.
+  Use the declaration's `case_value_key` when present, otherwise its name.
+  Removing a key makes that Case inherit the declaration's shared default.
+  A supplied `null` is an explicit empty value.
 - Submit one or more Cases with `POST .../cases/batches`. Supply a client
   UUID `batch_id`, 1–50 `case_ids`, optional `version_id` (null means the
   current draft), and `mode` of `full` or `incremental`. Send one ID for one
@@ -129,10 +130,9 @@ do not submit new batches.
   selection under an existing UUID returns 409. Use a fresh UUID for a
   deliberate new attempt.
 - To run just one node, use
-  `POST .../cases/{case_id}/nodes/{node_id}/run` for any Case including
-  `default`. Send `{"batch_id":"<uuid>","case_revision":3,"version_id":null}`.
-  Use the integer revision for a named Case and the digest string for
-  `default`. An explicit version ID uses that saved definition. For the
+  `POST .../cases/{case_id}/nodes/{node_id}/run`. Send
+  `{"batch_id":"<uuid>","case_revision":3,"version_id":null}`.
+  An explicit version ID uses that saved definition. For the
   current draft, callers can additionally guard against a concurrent edit
   by passing its `updated_ts` as `expected_draft_updated_ts`.
   Save edits before submission. Retry a lost response with the same UUID
@@ -147,9 +147,7 @@ do not submit new batches.
   means this node finished. The shared Runs list reports it as `partial`.
   Check the attempt error if preparation failed before a snapshot was
   created. Such a failure leaves a previous result for that same cell intact.
-  The canvas uses the same button for default and named Cases once the
-  workflow is using Cases. Legacy unscoped workflows retain their existing
-  single-node behavior until explicitly run as a Case.
+  The canvas runs the selected Case through this endpoint.
 - Poll `GET .../cases/batches/{batch_id}` until all attempts are terminal.
   `queued`, `running` and `recovering` are active states. Record each
   attempt's `error`, `frozen_values`, `case_revision` and `snapshot_id`.
@@ -203,8 +201,16 @@ Send only the applicable role parameters with their graph node IDs. The
 endpoint rejects inconsistent Case/version/snapshot identities. A role is
 null when the snapshot has no completed attributed job at that node. Use
 returned handle IDs with the normal handle API; `source_snapshot_id`
-identifies an inherited result. Use the default Case tag `default` and the
-snapshot ID as version for ordinary historical runs.
+identifies an inherited result. Open ordinary historical runs directly by
+snapshot ID.
+
+To transfer a workflow with its ordered Cases, download
+`GET /api/workflows/{id}/content` and open the resulting `.workflow` file
+on a destination that supports workflow format 2 and where that workflow
+ID is unused. It carries the Case
+IDs, labels, revisions and overrides, which may include instance-local
+paths. It does not include execution history. The separate recipe export
+still provides the portable graph and dependency declarations.
 
 ## Read and edit the draft
 
@@ -503,6 +509,106 @@ view 贴纸，并把该输出端口连到贴纸唯一的 `in` 输入。贴纸直
 会污染执行 DAG、增加无意义的 job/fan-out，并可能改变目录元数据。需要
 处理数据时才写 algorithm pack；只需要观察数据时一律使用 view 贴纸。
 
+### 连线传送门（Portal）：一入多出、跨画布透传
+
+当一个上游输出要接到远处多个下游节点、又不想在画布上拉跨屏长线时，使用内建
+传送门 `portal-in`（入口）和 `portal-out`（出口）。它们语义等价直连：**不派发
+Job、不复制产物、不要求执行设备/环境**，原样保留上游 Handle、数组类型与轴名；
+仅把直连改成等价传送门或改名入口 ID 不会使既有结果过期，切换实际来源才会失效。
+
+- **节点结构**：
+  - 入口（`portal-in`）：`kind: "intrinsic"`, `operation: "portal-in"`,
+    `algorithm_name: "@builtin/portal-in"`, `algorithm_version: "1"`, `params: {}`。
+    只有一个输入端口 `in`，没有输出端口。其真实节点 `id` 即传送门标识（非别名）。
+  - 出口（`portal-out`）：`kind: "intrinsic"`, `operation: "portal-out"`,
+    `algorithm_name: "@builtin/portal-out"`, `algorithm_version: "1"`,
+    `params: {"portal_id": "<portal-in 真实节点 ID>"}`。没有输入端口，只有一个输出
+    端口 `out`。同一个入口可以对应多个完全独立的出口，互不影响。
+- **查询**：`GET /api/workflows/{id}` 在每个传送门节点上附带只读 `portal` 摘要
+  （入口列 `outputs` / `connected` / `resolved_source`，出口列 `portal_id` /
+  `valid` / `error` / `resolved_source`），`topology_text` 会以
+  `portal-in:<id>[portal] ⇢ portal-out(...)[out]` 呈现虚拟链路；也可用
+  `GET /api/resolve?ref=hololab://graph-node/{wid}/{portal_id}` 查询单端关联。
+- **创建、改名与删除**（通过现有草稿接口 `POST /api/workflows` 或文件型工作流
+  `PUT /api/workflows/{id}/content` 完成）：
+  - **改名入口真实 ID**：直接修改该 `portal-in` 的 `id`，同时在同一次保存中原子
+    更新所有连向旧 ID 的 `edge.target` 与所有 `portal-out` 的 `params.portal_id`，
+    并校验新 ID 不与现有节点冲突（重名会被 400/422 拒绝）；历史快照不受影响。
+  - **单删出口**：仅删除目标 `portal-out` 及其出边，同入口的其他出口不受影响。
+  - **删除入口**：先确认没有剩余 `portal-out` 引用它，避免产生无效引用；后端不会
+    静默级联删除出口。
+
+```bash
+# 示例：用现有草稿 API 为 src.out 创建一入两出传送门、改名入口 ID、再单删一个出口
+DRAFT=$(curl -fsS "$HOLO/api/workflows/$WID")
+python - "$DRAFT" <<'PY' | curl -fsS -H 'Content-Type: application/json' \
+    --data-binary @- "$HOLO/api/workflows"
+import json, sys
+
+wf = json.loads(sys.argv[1])
+g = wf["graph"]
+
+# 1) 创建 portal-in 与两个独立 portal-out
+g["nodes"].extend([
+    {
+        "id": "cams_in",
+        "kind": "intrinsic",
+        "operation": "portal-in",
+        "algorithm_name": "@builtin/portal-in",
+        "algorithm_version": "1",
+        "position": {"x": 360, "y": 100},
+        "params": {},
+    },
+    {
+        "id": "cams_out_1",
+        "kind": "intrinsic",
+        "operation": "portal-out",
+        "algorithm_name": "@builtin/portal-out",
+        "algorithm_version": "1",
+        "position": {"x": 960, "y": 40},
+        "params": {"portal_id": "cams_in"},
+    },
+    {
+        "id": "cams_out_2",
+        "kind": "intrinsic",
+        "operation": "portal-out",
+        "algorithm_name": "@builtin/portal-out",
+        "algorithm_version": "1",
+        "position": {"x": 960, "y": 220},
+        "params": {"portal_id": "cams_in"},
+    },
+])
+g["edges"].extend([
+    {"id": "e_src_pin", "source": "src", "sourceHandle": "out", "target": "cams_in", "targetHandle": "in"},
+    {"id": "e_pout1_a", "source": "cams_out_1", "sourceHandle": "out", "target": "consumer_a", "targetHandle": "frames"},
+    {"id": "e_pout2_b", "source": "cams_out_2", "sourceHandle": "out", "target": "consumer_b", "targetHandle": "frames"},
+])
+
+# 2) 原子改名入口真实 ID：cams_in -> rig_cams（同步更新入边和全部出口引用）
+old_id, new_id = "cams_in", "rig_cams"
+assert all(n["id"] != new_id for n in g["nodes"]), "target id already exists"
+for n in g["nodes"]:
+    if n["id"] == old_id:
+        n["id"] = new_id
+    elif n.get("operation") == "portal-out" and (n.get("params") or {}).get("portal_id") == old_id:
+        n["params"] = {**(n.get("params") or {}), "portal_id": new_id}
+for e in g["edges"]:
+    if e["target"] == old_id:
+        e["target"] = new_id
+
+# 3) 单删 cams_out_2（不影响 cams_out_1 与 consumer_a）
+g["nodes"] = [n for n in g["nodes"] if n["id"] != "cams_out_2"]
+g["edges"] = [e for e in g["edges"] if e["source"] != "cams_out_2" and e["target"] != "cams_out_2"]
+
+print(json.dumps({
+    "workflow_id": wf["workflow_id"],
+    "name": wf["name"],
+    "base_updated_ts": wf["updated_ts"],
+    "graph": g,
+}))
+PY
+```
+
 ### Structured vs visual — where the boundary is
 
 **Always use the structured path** (these are already REST responses):
@@ -597,7 +703,7 @@ POST /api/workflows/{id}/dispatch/{graph_node_id}?base_snapshot_id=…
 POST /api/snapshots/{sid}/rerun-from/{graph_node_id}   — lower-level: reuse upstream, rerun this + downstream
 
 Runs (snapshots)
-GET  /api/workflows/{id}/runs                          — list past snapshots + state rollups
+GET  /api/workflows/{id}/runs?include_cases=&case_id=  — list past snapshots + state rollups (legacy has `case_id: null`)
 GET  /api/snapshots/{id}                               — frozen graph + jobs
 GET  /api/snapshots/{id}?wait_for_state=done&timeout=… — long-poll (max timeout=1800)
 GET  /api/snapshots/{id}/deletion-preview              — ref-counted impact of a delete (before you do it)
@@ -608,8 +714,10 @@ PATCH /api/workflows/{id}/graph-nodes/{gnode}/cosmetic — draft: {preview_open?
 PATCH /api/snapshots/{sid}/graph-nodes/{gnode}/cosmetic — snapshot-only cosmetic
 
 Jobs
-GET  /api/jobs?workflow_id=&state=&algorithm_name=&limit=&order=asc|desc
-                                                       — filtered list; `state=live` = pending+assigned+running+orphaned
+GET  /api/jobs?workflow_id=&case_id=&include_cases=&state=&algorithm_name=&limit=&order=asc|desc
+                                                       — filtered list with `snapshot_id` and `case_id` (`null` for legacy/unscoped);
+                                                         `case_id` matches originating snapshots, fan-out parents, and surviving `snapshot_jobs` lineage;
+                                                         `state=live` = pending+assigned+running+orphaned
 GET  /api/jobs/{id}                                    — one job detail
                                                        — includes input_handles AND output_handles by output port
 GET  /api/jobs/{id}/log?tail=&stream=stdout|stderr|both

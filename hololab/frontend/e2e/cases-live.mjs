@@ -45,6 +45,7 @@ const graph = {
 const flow = await api("/api/workflows", "POST", { name: "Case isolation fixture", graph });
 const root = `/api/workflows/${flow.workflow_id}`;
 const cases = `${root}/cases`;
+const [initialCase] = (await api(cases)).cases;
 const ordinary = await api(`${root}/run`, "POST", {});
 const detail = sid => api(`/api/snapshots/${sid}`);
 const waitDone = sid => api(`/api/snapshots/${sid}?wait_for_state=done&timeout=20`);
@@ -70,7 +71,7 @@ try {
     await dropdown.getByRole("button", { name, exact: true }).click();
   };
   const expectCurrent = name => expect(selector).toHaveText(name);
-  await expectCurrent("Default");
+  await expectCurrent(initialCase.name);
   const leftDock = page.getByRole("tablist", { name: "Left dock" });
   await expect(leftDock.getByRole("tab", { name: "Workflow" })).toHaveAttribute("aria-selected", "true");
   const dock = page.getByRole("region", { name: "Bottom dock" });
@@ -107,17 +108,17 @@ try {
   await expect(variables).toHaveJSProperty("open", false);
   await expect.poll(() => page.evaluate(() => localStorage.getItem("hololab.canvas.workflowVariablesOpen"))).toBe("false");
   await page.reload();
-  await expectCurrent("Default");
+  await expectCurrent(initialCase.name);
   const workflowTab = page.getByRole("tab", { name: "Workflow", exact: true });
   if (await workflowTab.getAttribute("aria-selected") !== "true") await workflowTab.click();
   await expect(variables).toHaveJSProperty("open", false);
   await variableSummary.click();
   await expect(page.getByRole("combobox", { name: "calibration 当前值", exact: true })).toHaveValue(firstPath);
   await selector.press("ArrowDown");
-  await expect(dropdown.getByRole("button", { name: "Default", exact: true })).toBeFocused();
+  await expect(dropdown.getByRole("button", { name: initialCase.name, exact: true })).toBeFocused();
   const row = dropdown.locator(".hl-case-dropdown-row").first();
   const addCase = dropdown.getByRole("button", { name: "新建 Case", exact: true });
-  const editCase = dropdown.getByRole("button", { name: "编辑 Case Default", exact: true });
+  const editCase = dropdown.getByRole("button", { name: `编辑 Case ${initialCase.name}`, exact: true });
   const matrixButton = page.getByRole("button", { name: "快照 × Cases", exact: true });
   await expect(selector).toHaveCSS("border-top-width", "0px");
   await expect(matrixButton).toHaveCSS("border-top-width", "0px");
@@ -144,7 +145,7 @@ try {
   await dropdown.getByRole("button", { name: "创建", exact: true }).click();
   await expectCurrent("Second calibration");
   const second = (await api(cases)).cases.find(row => row.name === "Second calibration").case_id;
-  await choose("Default");
+  await choose(initialCase.name);
   await selector.press("ArrowDown");
   await page.keyboard.press("End");
   await expect(dropdown.getByRole("button", { name: "Second calibration", exact: true })).toBeFocused();
@@ -157,7 +158,7 @@ try {
   await expect(unselected).toHaveCSS("border-top-color", "rgba(0, 0, 0, 0)");
   await expect(selectedRow).not.toHaveCSS("border-top-color", "rgba(0, 0, 0, 0)");
   expect((await unselected.boundingBox()).height).toBe((await selectedRow.boundingBox()).height);
-  await dropdown.getByRole("button", { name: "编辑 Case Default", exact: true }).click();
+  await dropdown.getByRole("button", { name: `编辑 Case ${initialCase.name}`, exact: true }).click();
   await expectCurrent("Second calibration");
   const caseName = dropdown.getByLabel("Case 名称");
   await caseName.fill(" ");
@@ -168,7 +169,7 @@ try {
   await expect(dropdown.getByRole("alert")).toContainText("Case name already exists");
   await dropdown.getByRole("button", { name: "取消", exact: true }).click();
   await expect(caseName).toHaveCount(0);
-  await dropdown.getByRole("button", { name: "编辑 Case Default", exact: true }).click();
+  await dropdown.getByRole("button", { name: `编辑 Case ${initialCase.name}`, exact: true }).click();
   const beforeRename = (await api(cases)).cases[0];
   await caseName.fill("Main calibration");
   await dropdown.getByRole("button", { name: "保存", exact: true }).click();
@@ -176,9 +177,9 @@ try {
   await expectCurrent("Second calibration");
   expect((await api(cases)).cases[0]).toEqual({ ...beforeRename, name: "Main calibration" });
   await dropdown.getByRole("button", { name: "编辑 Case Main calibration", exact: true }).click();
-  await caseName.fill("Default");
+  await caseName.fill(initialCase.name);
   await dropdown.getByRole("button", { name: "保存", exact: true }).click();
-  await expect(dropdown.getByRole("button", { name: "Default", exact: true })).toBeVisible();
+  await expect(dropdown.getByRole("button", { name: initialCase.name, exact: true })).toBeVisible();
   await dropdown.getByRole("button", { name: "编辑 Case Second calibration", exact: true }).click();
   const namedBefore = (await api(cases)).cases[1];
   await caseName.fill("Renamed calibration");
@@ -192,7 +193,7 @@ try {
   await page.keyboard.press("Escape");
   await expect(dropdown).toBeHidden();
   await variableSummary.click();
-  await choose("Default");
+  await choose(initialCase.name);
   await expect(variables).toHaveJSProperty("open", false);
   await choose("Second calibration");
   await expect(variables).toHaveJSProperty("open", false);
@@ -204,7 +205,7 @@ try {
   const originalCanvasNode = await page.locator('.react-flow__node[data-id="read"]').elementHandle();
   await page.getByRole("combobox", { name: "calibration 当前值", exact: true }).fill(secondPath);
   for (let repeat = 0; repeat < 3; repeat++) {
-    await choose("Default");
+    await choose(initialCase.name);
     await expect(passes).toHaveValue("2");
     await choose("Second calibration");
     await expect(passes).toHaveValue("9");
@@ -235,7 +236,7 @@ try {
   await expect(matrix.getByRole("button", { name: `取消星标 ${ordinary.snapshot_id.slice(0, 8)}` })).toBeVisible();
   await matrix.getByLabel("显示全部版本").uncheck();
   await expect.poll(orderedColumns).toEqual(initialVersions);
-  await matrix.getByLabel("选择 Default 批测").check();
+  await matrix.getByLabel(`选择 ${initialCase.name} 批测`).check();
   await matrix.getByLabel("选择 Second calibration 批测").check();
   await matrix.getByRole("combobox", { name: "批测版本" }).selectOption(ordinary.snapshot_id);
   const browserBatch = page.waitForResponse(response => response.url().endsWith("/cases/batches") && response.request().method() === "POST");
@@ -243,7 +244,7 @@ try {
   const sent = await (await browserBatch).json();
   expect(sent.attempts).toHaveLength(2);
   const duplicate = await api(`${cases}/batches`, "POST", {
-    batch_id: sent.batch_id, version_id: ordinary.snapshot_id, case_ids: [second, "default", second],
+    batch_id: sent.batch_id, version_id: ordinary.snapshot_id, case_ids: [second, initialCase.case_id, second],
   }, 202);
   expect(duplicate).toEqual(sent);
   // A second distinct request while the cell is live joins the same attempt.
@@ -257,10 +258,10 @@ try {
     batch_id: randomUUID(), version_id: ordinary.snapshot_id, case_ids: [second],
   }, 409);
   expect(await api(`${cases}/batches`, "POST", {
-    batch_id: sent.batch_id, version_id: ordinary.snapshot_id, case_ids: [second, "default"],
+    batch_id: sent.batch_id, version_id: ordinary.snapshot_id, case_ids: [second, initialCase.case_id],
   }, 202)).toEqual(sent);
   await matrix.getByRole("button", { name: "关闭", exact: true }).click();
-  await choose("Default");
+  await choose(initialCase.name);
   await expect(passes).toHaveValue("2");
   const batch = id => api(`${cases}/batches/${id}`);
   await expect.poll(async () => (await batch(sent.batch_id)).attempts.map(a => a.state), { timeout: 30000 }).toEqual(["done", "done"]);
@@ -307,7 +308,7 @@ try {
   const draftBatch = await (await draftBatchResponse).json();
   const draftVersion = draftBatch.attempts[0].version_id;
   expect(draftVersion).not.toBe(ordinary.snapshot_id);
-  await choose("Default");
+  await choose(initialCase.name);
   await expect(passes).toHaveValue("2");
   await expect.poll(async () => (await batch(draftBatch.batch_id)).attempts[0].state, { timeout: 30000 }).toBe("done");
   expect((await api(cases)).versions.map(version => version.version_id)).toEqual([draftVersion, ordinary.snapshot_id]);

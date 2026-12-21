@@ -50,6 +50,14 @@ async function save() {
   });
 }
 await save();
+const [alphaCase] = (await api(cases)).cases;
+const alphaId = alphaCase.case_id;
+const { revision: alphaRevision } = await api(`${cases}/${alphaId}/values`, "PUT", {
+  revision: alphaCase.revision, values: { path: alpha, passes: 2 },
+});
+await api(`${cases}/${alphaId}/values`, "PUT", {
+  revision: alphaCase.revision, values: { path: bravo, passes: 99 },
+}, 409);
 const legacy = await api(`${root}/run`, "POST", {});
 const legacyPreview = `${cases}/previews/${legacy.snapshot_id}?case_id=default&version_id=${legacy.snapshot_id}&input_node=source`;
 await api(legacyPreview, "GET", undefined, 404);
@@ -57,7 +65,6 @@ const named = await api(cases, "POST", { name: "Bravo" });
 const cid = named.case_id;
 const override = { path: bravo, passes: 7 };
 const { revision } = await api(`${cases}/${cid}/values`, "PUT", { revision: named.revision, values: override });
-const defaultRevision = (await api(cases)).cases.find(item => item.case_id === "default").revision;
 const requestFor = (case_revision, version_id = null) => ({ batch_id: randomUUID(), case_revision, version_id });
 const run = (id, target, body, status = 202) => api(`${cases}/${id}/nodes/${target}/run`, "POST", body, status);
 const batch = receipt => api(`${cases}/batches/${receipt.batch_id}`);
@@ -108,7 +115,7 @@ try {
     await expect(selector).toContainText(name);
   };
   const card = id => page.locator(`.react-flow__node[data-id="${id}"]`);
-  await expect(selector).toContainText("Default");
+  await expect(selector).toContainText(alphaCase.name);
   const click = async (caseID, target) => {
     const request = page.waitForResponse(res =>
       new URL(res.url()).pathname.endsWith(`/cases/${caseID}/nodes/${target}/run`) && res.request().method() === "POST");
@@ -117,7 +124,7 @@ try {
     expect(response.status(), await response.text()).toBe(202);
     return await response.json();
   };
-  const alphaReceipt = await click("default", "source");
+  const alphaReceipt = await click(alphaId, "source");
   if (process.env.HOLOLAB_RUN_TIMING === "1") {
     await expect.poll(async () => {
       const report = await api(`/api/diagnostics/run-timing?request_id=${alphaReceipt.batch_id}`);
@@ -136,7 +143,7 @@ try {
   await expect(selector).toContainText("Bravo");
   const alphaRun = await complete(alphaReceipt);
   const bravoRun = await complete(source);
-  expect(alphaRun.case_revision).toBe(defaultRevision);
+  expect(alphaRun.case_revision).toBe(String(alphaRevision));
   const aJobs = await jobs(alphaRun);
   const bJobs = await jobs(bravoRun);
   expect(Object.keys(aJobs)).toEqual(["source"]);
@@ -181,13 +188,13 @@ try {
   expect(await api(`${preview}&case_id=${cid}`)).toMatchObject({
     input: { job_id: bJobs.source.job_id }, output: { job_id: outputJobs.output.job_id },
   });
-  await api(`${preview}&case_id=default`, "GET", undefined, 404);
+  await api(`${preview}&case_id=${alphaId}`, "GET", undefined, 404);
   const pool = await api(related.run_pool);
   expect(pool).toEqual(expect.arrayContaining([
     expect.objectContaining({ snapshot_id: legacy.snapshot_id, case_id: null }),
     expect.objectContaining({ snapshot_id: outputRun.snapshot_id, case_id: cid, state: "partial" }),
   ]));
-  expect((await api(`${root}/runs?case_id=default`)).every(item => item.case_id === "default")).toBe(true);
+  expect((await api(`${root}/runs?case_id=${alphaId}`)).every(item => item.case_id === alphaId)).toBe(true);
   const request = requestFor(revision, outputRun.version_id);
   const rerun = await run(cid, "source", request);
   expect(await run(cid, "source", request)).toEqual(rerun);
@@ -229,6 +236,47 @@ try {
   await page.reload();
   await expect(selector).toContainText("Bravo");
   await expectCompactToolbar();
+  await page.getByRole("tab", { name: "Workflow", exact: true }).click();
+  const variables = page.locator("#hl-left-panel-workflow .hl-workflow-variables-panel");
+  await expect(variables.getByRole("button", { name: "passes 使用默认值" })).toHaveCount(0);
+  await variables.getByRole("button", { name: "编辑变量 passes" }).click();
+  const declaration = page.getByRole("dialog", { name: "passes", exact: true });
+  await declaration.getByRole("textbox", { name: "passes 默认值" }).fill("11");
+  await declaration.getByRole("button", { name: "使用默认值", exact: true }).click();
+  await expect(declaration.getByRole("button", { name: "使用默认值", exact: true })).toBeDisabled();
+  await declaration.getByRole("button", { name: "关闭变量编辑" }).click();
+  const saveValues = variables.getByRole("button", { name: "保存 Case 值" });
+  await expect(saveValues).toHaveAttribute("data-tooltip", "保存 Case 值");
+  await saveValues.click();
+  await expect.poll(async () => (await api(cases)).cases.find(row => row.case_id === cid).values)
+    .toEqual({ path: bravo });
+  await expect(variables.getByRole("textbox", { name: "passes 当前值" })).toHaveValue("11");
+  await choose(alphaCase.name);
+  await expect(variables.getByRole("textbox", { name: "passes 当前值" })).toHaveValue("2");
+  await choose("Bravo");
+  const bundle = await api(`${root}/content`);
+  expect(bundle.formatVersion).toBe(2);
+  expect(bundle.graph.variables.passes.default).toBe(11);
+  expect(bundle.cases).toEqual((await api(cases)).cases);
+  const imported = { ...bundle, id: randomUUID(), name: "Imported case bundle" };
+  const importFile = join(parent_dir, "imported-case-bundle.workflow");
+  await writeFile(importFile, JSON.stringify(imported));
+  await api("/api/workflow-files/open", "POST", { path: importFile });
+  const importedState = await api(`/api/workflows/${imported.id}/cases`);
+  expect(importedState.cases).toEqual(bundle.cases);
+  expect(importedState.attempts).toHaveLength(0);
+
+  const frozenCase = await api(cases, "POST", { name: "Freeze check", copy_from: alphaId });
+  const freeze = await api(`${cases}/batches`, "POST", {
+    mode: "full", version_id: outputRun.version_id, case_ids: [frozenCase.case_id], batch_id: randomUUID(),
+  }, 202);
+  await api(`${cases}/${frozenCase.case_id}/values`, "PUT", {
+    revision: frozenCase.revision, values: { path: bravo, passes: 99 },
+  });
+  const immutable = await complete(freeze);
+  expect(immutable.frozen_values).toEqual({ path: alpha, passes: 2 });
+  expect(await bytes((await jobs(immutable)).output)).toBe("alpha:2:output");
+
   await page.setViewportSize({ width: 480, height: 800 });
   await expectCompactToolbar();
   await page.getByRole("button", { name: "快照 × Cases" }).click();

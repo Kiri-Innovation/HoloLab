@@ -57,7 +57,12 @@ const root = reference.related.workflow;
 await save();
 const cases = reference.related.cases;
 const values = { path: bPath, passes: 7 };
-const { case_id: beta } = await api(cases, "POST", { name: "New data", copy_from: "default" });
+const [alpha] = (await api(cases)).cases;
+const alphaId = alpha.case_id;
+await api(`${cases}/${alphaId}/values`, "PUT", {
+  revision: alpha.revision, values: { path: aPath, passes: 2 },
+});
+const { case_id: beta } = await api(cases, "POST", { name: "New data", copy_from: alphaId });
 await api(`${cases}/${beta}/name`, "PATCH", { name: "Beta" });
 const listed = (await api(cases)).cases.find(row => row.case_id === beta);
 expect(listed).toMatchObject({ name: "Beta", revision: 0, values: { path: aPath, passes: 2 } });
@@ -123,7 +128,7 @@ const page = await browser.newPage({ viewport: { width: 1560, height: 1000 } });
 const jsErrors = [];
 page.on("pageerror", error => jsErrors.push(error.message));
 try {
-  const both = ["default", beta];
+  const both = [alphaId, beta];
   const baselineRequest = { mode: "full", version_id: null, case_ids: both, batch_id: randomUUID() };
   const first = await batch(baselineRequest);
   expect(await batch({ ...baselineRequest, case_ids: [beta, ...both] })).toEqual(first);
@@ -137,7 +142,7 @@ try {
     verifyLineage(initial[cid], { jobs: {} }, [], ["read", "left", "right"]);
     expect(initial[cid].snap.case_id).toBe(cid);
   }
-  expect(initial[beta].jobs.read.job_id).not.toBe(initial.default.jobs.read.job_id);
+  expect(initial[beta].jobs.read.job_id).not.toBe(initial[alphaId].jobs.read.job_id);
 
   graph.nodes[2].params.suffix = ":v2";
   await save();
@@ -191,8 +196,8 @@ try {
   const second = await (await toolbar).json();
   const v2 = second.attempts[0].version_id;
   expect(v2).not.toBe(v1);
-  const alphaV2 = (await complete(second)).default;
-  verifyLineage(alphaV2, initial.default, ["read", "left"], ["right"]);
+  const alphaV2 = (await complete(second))[alphaId];
+  verifyLineage(alphaV2, initial[alphaId], ["read", "left"], ["right"]);
   expect(await bytes(alphaV2.jobs.right)).toBe("alpha:2:v2");
 
   const metadataStarts = [];
@@ -216,14 +221,14 @@ try {
   const matrix = page.getByRole("dialog", { name: "快照 × Cases" });
   await expect(matrix.getByRole("columnheader")).toHaveCount(2);
   await expect.poll(() => mediaStarted).toBe(true);
-  expect(metadataStarts).toEqual([["default", v2]]);
+  expect(metadataStarts).toEqual([[alphaId, v2]]);
   metadataStarts.length = 0;
   const crop = await page.addStyleTag({ content: `
     .hl-cases-grid-scroll { height: 1px !important; flex: none !important; overflow-anchor: none; }
   ` });
   await matrix.getByLabel("显示全部版本").check();
   await expect(matrix.getByRole("columnheader")).toHaveCount(3);
-  await expect.poll(() => metadataStarts).toEqual([["default", v2], ["default", v1], [beta, v1]]);
+  await expect.poll(() => metadataStarts).toEqual([[alphaId, v2], [alphaId, v1], [beta, v1]]);
   const summaries = matrix.locator(".hl-case-preview-metadata");
   await expect(summaries).toHaveCount(6);
   const offscreen = await summaries.last().evaluate(summary => new Promise(resolve => {
@@ -249,7 +254,7 @@ try {
   const versionCell = (name, column) => matrix.getByRole("row").filter({
     has: page.getByRole("rowheader").filter({ hasText: name }),
   }).getByRole("cell").nth(column);
-  const defaultV2 = versionCell("Default", 0);
+  const defaultV2 = versionCell(alpha.name, 0);
   const betaV2 = versionCell("Beta", 0);
   const betaV1 = versionCell("Beta", 1);
   await expect(betaV2.getByText("暂无结果")).toHaveCount(2);
@@ -257,17 +262,17 @@ try {
     `${cases}/previews/${sid}?${new URLSearchParams({ case_id: cid, version_id: vid, input_node: node })}`,
     "GET", undefined, status,
   );
-  expect((await previews(alphaV2.snapshot_id, "default", v2)).input).toMatchObject({
-    job_id: initial.default.jobs.read.job_id,
-    source_snapshot_id: initial.default.snapshot_id,
-    outputs: { result: initial.default.jobs.read.output_handles.result },
+  expect((await previews(alphaV2.snapshot_id, alphaId, v2)).input).toMatchObject({
+    job_id: initial[alphaId].jobs.read.job_id,
+    source_snapshot_id: initial[alphaId].snapshot_id,
+    outputs: { result: initial[alphaId].jobs.read.output_handles.result },
   });
-  expect((await previews(alphaV2.snapshot_id, "default", v2, "absent")).input).toBeNull();
+  expect((await previews(alphaV2.snapshot_id, alphaId, v2, "absent")).input).toBeNull();
   await previews(alphaV2.snapshot_id, beta, v2, "read", 404);
-  await previews(alphaV2.snapshot_id, "default", v1, "read", 404);
+  await previews(alphaV2.snapshot_id, alphaId, v1, "read", 404);
   await expect(defaultV2.locator(".hl-case-preview-metadata").first()).toHaveAttribute("title", /result/);
   await expect(defaultV2.getByText("alpha:2", { exact: true })).toBeVisible();
-  await expect(defaultV2.locator(`[title$="继承自 ${initial.default.snapshot_id}"]`)).toBeVisible();
+  await expect(defaultV2.locator(`[title$="继承自 ${initial[alphaId].snapshot_id}"]`)).toBeVisible();
   const cellLayout = await defaultV2.evaluate(cell => {
     const header = cell.querySelector(".hl-case-cell-header");
     const content = [...cell.querySelectorAll(".hl-case-cell-viewer")];
@@ -292,7 +297,7 @@ try {
   await expect(matrix).toBeHidden();
   await expect(page.getByRole("button", { name: "快照 × Cases", exact: true })).toBeFocused();
   await page.getByRole("button", { name: "快照 × Cases", exact: true }).click();
-  await matrix.getByLabel("选择 Default 批测").check();
+  await matrix.getByLabel(`选择 ${alpha.name} 批测`).check();
   await matrix.getByLabel("选择 Beta 批测").check();
   await matrix.getByRole("combobox", { name: "批测版本" }).selectOption(v2);
   const matrixRun = browserRun();
@@ -302,10 +307,10 @@ try {
   expect(await batch({
     mode: "incremental", version_id: v2, case_ids: both, batch_id: matrixBatch.batch_id,
   })).toEqual(matrixBatch);
-  verifyLineage(compared.default, alphaV2, ["read", "left", "right"], []);
-  const traced = compared.default.snap.case_evidence.inherited_nodes.find(item => item.graph_node_id === "read");
+  verifyLineage(compared[alphaId], alphaV2, ["read", "left", "right"], []);
+  const traced = compared[alphaId].snap.case_evidence.inherited_nodes.find(item => item.graph_node_id === "read");
   expect(traced).toMatchObject({
-    origin_snapshot_id: initial.default.snapshot_id, origin_version_id: v1,
+    origin_snapshot_id: initial[alphaId].snapshot_id, origin_version_id: v1,
     source_snapshot_id: alphaV2.snapshot_id, source_version_id: v2,
   });
   expect(traced.witness_sha256).toMatch(/^[0-9a-f]{64}$/);
@@ -333,7 +338,7 @@ try {
   await put(beta, 1, { path: bPath, passes: 8 });
   const configured = await complete(await submit("incremental", v2, both));
   verifyLineage(configured[beta], replaced, [], ["read", "left", "right"]);
-  verifyLineage(configured.default, compared.default, ["read", "left", "right"], []);
+  verifyLineage(configured[alphaId], compared[alphaId], ["read", "left", "right"], []);
   expect(await bytes(configured[beta].jobs.right)).toBe("delta:8:v2");
 
   await unlink(bPath);
@@ -384,14 +389,14 @@ try {
 
   // Original job attribution protects its artifact even if the producer
   // snapshot is removed. The inherited result continues to address it.
-  const removal = await api(`/api/snapshots/${initial.default.snapshot_id}/deletion-preview`);
+  const removal = await api(`/api/snapshots/${initial[alphaId].snapshot_id}/deletion-preview`);
   expect(removal.artifacts.shared_count).toBeGreaterThanOrEqual(2);
-  await api(`/api/snapshots/${initial.default.snapshot_id}`, "DELETE");
-  expect(await bytes(configured.default.jobs.read)).toBe("alpha:2");
-  expect((await detail(configured.default.snapshot_id)).jobs.map(j => j.job_id)).toContain(initial.default.jobs.read.job_id);
+  await api(`/api/snapshots/${initial[alphaId].snapshot_id}`, "DELETE");
+  expect(await bytes(configured[alphaId].jobs.read)).toBe("alpha:2");
+  expect((await detail(configured[alphaId].snapshot_id)).jobs.map(j => j.job_id)).toContain(initial[alphaId].jobs.read.job_id);
 
-  const forced = (await complete(await submit("full", v2, ["default"]))).default;
-  verifyLineage(forced, configured.default, [], ["read", "left", "right"]);
+  const forced = (await complete(await submit("full", v2, [alphaId])))[alphaId];
+  verifyLineage(forced, configured[alphaId], [], ["read", "left", "right"]);
   expect((await api(`${root}/runs`))).toEqual([]);
 
   // The file API can replace the markings. A node introduced in this version
@@ -401,24 +406,24 @@ try {
   graph.case_preview_nodes = { output: "image" };
   await save();
   expect((await api(root)).graph.case_preview_nodes).toEqual({ output: "image" });
-  const image = (await complete(await submit("full", null, ["default"]))).default;
+  const image = (await complete(await submit("full", null, [alphaId])))[alphaId];
   expect(image.state, image.error).toBe("done");
   expect(image.version_id).not.toBe(v2);
   await page.reload();
   await expect(graphNode("image").getByText("输出预览", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "快照 × Cases", exact: true }).click();
   await matrix.getByLabel("显示全部版本").check();
-  const rendered = versionCell("Default", 0).locator(".hl-case-cell-viewer img");
+  const rendered = versionCell(alpha.name, 0).locator(".hl-case-cell-viewer img");
   await expect.poll(async () => rendered.count() ? rendered.evaluate(el => el.naturalWidth) : 0).toBeGreaterThan(0);
   await expect(matrix.getByRole("button", { name: "打开输出预览" })).toHaveCount(0);
-  const expand = versionCell("Default", 0).getByRole("button", { name: "放大输出预览大小" });
+  const expand = versionCell(alpha.name, 0).getByRole("button", { name: "放大输出预览大小" });
   await expand.click();
-  await expect(expand.or(versionCell("Default", 0).getByRole("button", { name: "恢复输出预览大小" }))).toHaveAttribute("aria-expanded", "true");
+  await expect(expand.or(versionCell(alpha.name, 0).getByRole("button", { name: "恢复输出预览大小" }))).toHaveAttribute("aria-expanded", "true");
   await expect(rendered).toBeVisible();
-  await versionCell("Default", 0).getByRole("button", { name: "恢复输出预览大小" }).click();
+  await versionCell(alpha.name, 0).getByRole("button", { name: "恢复输出预览大小" }).click();
 
   const priorColumn = await matrix.locator(`th[title="${v2}"]`).evaluate(el => el.cellIndex - 1);
-  const earlier = versionCell("Default", priorColumn);
+  const earlier = versionCell(alpha.name, priorColumn);
   await earlier.scrollIntoViewIfNeeded();
   await expect(earlier.getByText("该快照没有此节点的已完成结果")).toBeVisible();
   await page.setViewportSize({ width: 390, height: 740 });
