@@ -1,0 +1,270 @@
+"""Tests for HoloLab format_preview support of canonical colmap4d.v2 + legacy v1 compatibility."""
+
+from __future__ import annotations
+
+import base64
+import json
+import struct
+from pathlib import Path
+
+import numpy as np
+import pytest
+from colmap4d.point_map import PointMapMeta, write_point_map_file, write_point_maps_manifest
+from colmap4d.ray_depth import PixelDomain
+from colmap4d.v2 import (
+    CameraV2,
+    ImageV2,
+    ManifestV2,
+    ModelV2,
+    Point3DV2,
+    write_v2_model,
+)
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from hololab.node.format_preview import mount_format_previews
+
+
+def _make_app(root: Path) -> TestClient:
+    app = FastAPI()
+
+    def resolve(sub: str) -> Path | None:
+        candidate = (root / sub).resolve()
+        try:
+            candidate.relative_to(root.resolve())
+        except ValueError:
+            return None
+        return candidate
+
+    mount_format_previews(app, resolve)
+    return TestClient(app)
+
+
+def _decode_wire_file(files: list[dict], name: str) -> bytes:
+    for f in files:
+        if f["name"] == name:
+            return base64.b64decode(f["base64"])
+    raise KeyError(name)
+
+
+def test_v2_stage2_prefers_points3d_over_temporary_point_map(tmp_path: Path):
+    model_dir = tmp_path / "stage2"
+    m = ModelV2(
+        manifest=ManifestV2(
+            clock_domain="cam_clock",
+            time_convention="mid_exposure",
+            extra={"pi4_stage": "stage2_segment_track"},
+        )
+    )
+    m.add_camera(
+        CameraV2(
+            camera_id=1,
+            width=4,
+            height=4,
+            intrinsics_kind="parametric",
+            model="PINHOLE",
+            params=(4.0, 4.0, 2.0, 2.0),
+        )
+    )
+    m.add_image(
+        ImageV2(
+            image_id=1,
+            camera_id=1,
+            name="f0.jpg",
+            registered=True,
+            qvec=(1.0, 0.0, 0.0, 0.0),
+            tvec=(0.0, 0.0, 0.0),
+            time_ns=5_000_000_000,
+            point_map_id=1,
+        )
+    )
+    m.add_point3d(
+        Point3DV2(
+            point3d_id=7,
+            xyz=(1.25, -0.5, 3.0),
+            rgb=(200, 100, 50),
+            error=0.1,
+            time_ns=5_000_000_000,
+            track_id=1,
+        )
+    )
+    write_v2_model(model_dir, m)
+    # Also attach a temporary point_map (like Stage 2); viewer MUST prefer points3D!
+    xyz = np.ones((4, 4, 3), dtype=np.float32) * 99.0
+    pm_rel = "point_maps/image_1.c4pm"
+    write_point_map_file(
+        model_dir / pm_rel,
+        image_id=1,
+        camera_id=1,
+        fields=("X", "Y", "Z"),
+        xyz=xyz,
+        dtype="float32",
+    )
+    write_point_maps_manifest(
+        model_dir,
+        {
+            1: PointMapMeta(
+                image_id=1,
+                camera_id=1,
+                path=pm_rel,
+                fields=("X", "Y", "Z"),
+                pixel_domain=PixelDomain.identity(4, 4, pixel_convention="integer_center"),
+                dtype="float32",
+                time_source="inherit_image",
+            )
+        },
+    )
+
+    client = _make_app(tmp_path)
+    r_meta = client.get("/_format/colmap4d/stage2?part=metadata")
+    assert r_meta.status_code == 200
+    meta = r_meta.json()["result"]
+    assert meta["format"] == "colmap4d.v2"
+    assert meta["point_source"] == "points3d"
+    assert meta["points3d_count"] == 1
+    assert meta["tracks_count"] == 1
+
+    # Legacy /sparse/0 URL alias must also resolve cleanly to stage2 without 404.
+    r_alias = client.get("/_format/colmap4d/stage2/sparse/0?part=metadata")
+    assert r_alias.status_code == 200
+    assert r_alias.json()["result"]["point_source"] == "points3d"
+
+    r_pts = client.get("/_format/colmap4d/stage2?part=points&stream=true&budget=100")
+    assert r_pts.status_code == 200
+    chunks = [json.loads(line) for line in r_pts.text.splitlines() if line.strip()]
+    assert len(chunks) == 1
+    assert chunks[0]["shown"] == 1
+    assert chunks[0]["total"] == 1
+    raw_p3d = _decode_wire_file(chunks[0]["files"], "points3D.bin")
+    cnt = struct.unpack_from("<Q", raw_p3d, 0)[0]
+    assert cnt == 1
+    pid, x, y, z = struct.unpack_from("<Qddd", raw_p3d, 8)
+    assert pid == 7
+    assert pytest.approx((x, y, z)) == (1.25, -0.5, 3.0)
+
+
+def test_v2_geometry_stage_point_map_preview(tmp_path: Path):
+    model_dir = tmp_path / "geom_v2"
+    m = ModelV2(
+        manifest=ManifestV2(
+            clock_domain="geom_clock",
+            time_convention="mid_exposure",
+        )
+    )
+    m.add_camera(
+        CameraV2(
+            camera_id=1,
+            width=4,
+            height=4,
+            intrinsics_kind="parametric",
+            model="PINHOLE",
+            params=(4.0, 4.0, 2.0, 2.0),
+        )
+    )
+    m.add_image(
+        ImageV2(
+            image_id=1,
+            camera_id=1,
+            name="f0.jpg",
+            registered=True,
+            qvec=(1.0, 0.0, 0.0, 0.0),
+            tvec=(0.0, 0.0, 0.0),
+            time_ns=7_000_000_000,
+            point_map_id=1,
+        )
+    )
+    write_v2_model(model_dir, m)
+    xyz = np.zeros((4, 4, 3), dtype=np.float32)
+    xyz[..., 2] = 2.5
+    pm_rel = "point_maps/image_1.c4pm"
+    write_point_map_file(
+        model_dir / pm_rel,
+        image_id=1,
+        camera_id=1,
+        fields=("X", "Y", "Z"),
+        xyz=xyz,
+        dtype="float32",
+    )
+    write_point_maps_manifest(
+        model_dir,
+        {
+            1: PointMapMeta(
+                image_id=1,
+                camera_id=1,
+                path=pm_rel,
+                fields=("X", "Y", "Z"),
+                pixel_domain=PixelDomain.identity(4, 4, pixel_convention="integer_center"),
+                dtype="float32",
+                time_source="inherit_image",
+            )
+        },
+    )
+
+    client = _make_app(tmp_path)
+    r_meta = client.get("/_format/colmap4d/geom_v2?part=metadata")
+    assert r_meta.status_code == 200
+    meta = r_meta.json()["result"]
+    assert meta["format"] == "colmap4d.v2"
+    assert meta["point_source"] == "point_map"
+    assert meta["dense_time_sync_status"] == "synchronized"
+
+    r_pts = client.get("/_format/colmap4d/geom_v2?part=points&stream=true&budget=16")
+    assert r_pts.status_code == 200
+    chunks = [json.loads(line) for line in r_pts.text.splitlines() if line.strip()]
+    assert chunks[-1]["done"] is True
+    assert chunks[-1]["shown"] == 16
+    raw_pt = _decode_wire_file(chunks[0]["files"], "points_t.bin")
+    assert struct.unpack_from("<Q", raw_pt, 0)[0] == 16
+    _, t_ns = struct.unpack_from("<Qq", raw_pt, 8)
+    assert t_ns == 7_000_000_000
+
+
+def test_v2_unposed_stage1_preview(tmp_path: Path):
+    model_dir = tmp_path / "stage1"
+    m = ModelV2(
+        manifest=ManifestV2(
+            clock_domain="s1_clock",
+            time_convention="mid_exposure",
+            extra={"pi4_window_segment": {"segment_index": 1, "segment_count": 3}},
+        )
+    )
+    m.add_camera(
+        CameraV2(
+            camera_id=1,
+            width=640,
+            height=480,
+            intrinsics_kind="parametric",
+            model="PINHOLE",
+            params=(500.0, 500.0, 320.0, 240.0),
+        )
+    )
+    m.add_image(
+        ImageV2(
+            image_id=1,
+            camera_id=1,
+            name="v0/f001.jpg",
+            registered=False,
+            qvec=None,
+            tvec=None,
+            time_ns=123_000_000,
+        )
+    )
+    write_v2_model(model_dir, m)
+
+    client = _make_app(tmp_path)
+    r_meta = client.get("/_format/colmap4d/stage1?part=metadata")
+    assert r_meta.status_code == 200
+    assert r_meta.json()["result"]["point_source"] == "none"
+    assert r_meta.json()["result"]["dense_diagnostic"] is None
+
+    r_cams = client.get("/_format/colmap4d/stage1?part=cameras")
+    assert r_cams.status_code == 200
+    cams_res = r_cams.json()["result"]
+    assert cams_res["camera_bounds"] is None
+    raw_imgs = _decode_wire_file(cams_res["files"], "images.bin")
+    assert struct.unpack_from("<Q", raw_imgs, 0)[0] == 0
+    tmeta = json.loads(_decode_wire_file(cams_res["files"], "time_meta.json").decode("utf-8"))
+    assert tmeta["has_poses"] is False
+    assert len(tmeta["unposed_images"]) == 1
+    assert tmeta["unposed_images"][0]["name"] == "v0/f001.jpg"
+    assert tmeta["unposed_images"][0]["time_ns"] == 123_000_000

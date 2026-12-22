@@ -202,6 +202,84 @@ export interface PreviewProps {
   matrix?: boolean;
 }
 
+function Colmap4DAutoDirPreview({
+  baseUrl,
+  handleId,
+  partial,
+  dimLabels,
+  camsOnly,
+  refreshToken,
+  member,
+}: {
+  baseUrl: string;
+  handleId?: string;
+  partial?: PartialArrayedInfo;
+  dimLabels?: string[];
+  camsOnly: boolean;
+  refreshToken: number;
+  member: string;
+}) {
+  const [detectedArrayed, setDetectedArrayed] = useState(false);
+  const [checkedArrayed, setCheckedArrayed] = useState(false);
+
+  useEffect(() => {
+    setDetectedArrayed(false);
+    setCheckedArrayed(false);
+  }, [baseUrl, handleId]);
+
+  const renderScalar = useCallback(
+    (url: string) => (
+      <Colmap4DPreview
+        key={url}
+        camsOnly={camsOnly}
+        refreshToken={refreshToken}
+        baseUrl={colmap4dUrl(url, member)}
+        imagesUrl={colmap4dUrl(url, "images")}
+      />
+    ),
+    [camsOnly, refreshToken, member],
+  );
+
+  const handleMissingTables = useCallback(async (): Promise<boolean> => {
+    if (!handleId || checkedArrayed) return false;
+    setCheckedArrayed(true);
+    try {
+      const summary = await getHandleSummary(handleId);
+      const entries = summary.fields?.entries ?? [];
+      const hasChildDirs = entries.some((e) => e.is_dir && !e.name.startsWith("."));
+      if (hasChildDirs) {
+        setDetectedArrayed(true);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }, [handleId, checkedArrayed]);
+
+  if (detectedArrayed) {
+    return (
+      <ArrayedPaginator
+        baseUrl={baseUrl}
+        handleId={handleId}
+        partial={partial}
+        dimLabels={dimLabels}
+        renderScalar={renderScalar}
+      />
+    );
+  }
+  return (
+    <Colmap4DPreview
+      key={baseUrl}
+      camsOnly={camsOnly}
+      refreshToken={refreshToken}
+      baseUrl={colmap4dUrl(baseUrl, member)}
+      imagesUrl={colmap4dUrl(baseUrl, "images")}
+      onMissingTables={handleId && !checkedArrayed ? handleMissingTables : undefined}
+    />
+  );
+}
+
 export function Preview({
   spec,
   baseUrl,
@@ -230,13 +308,25 @@ export function Preview({
   if (spec?.viewer === "colmap4d") {
     if (storage !== "dir") return <Status text="colmap4d preview requires a directory" kind="error" />;
     const camsOnly = Boolean(spec.options?.cams_only);
+    const member = spec?.member ?? ".";
     const render = (url: string) => <Colmap4DPreview key={url}
       camsOnly={camsOnly} refreshToken={refreshToken}
-      baseUrl={colmap4dUrl(url, spec?.member ?? (camsOnly ? "." : "sparse/0"))}
+      baseUrl={colmap4dUrl(url, member)}
       imagesUrl={colmap4dUrl(url, "images")} />;
-    return arrayed
-      ? <ArrayedPaginator baseUrl={baseUrl} handleId={handleId} partial={partial} dimLabels={dimLabels} renderScalar={render} />
-      : render(baseUrl);
+    if (arrayed || partial) {
+      return <ArrayedPaginator baseUrl={baseUrl} handleId={handleId} partial={partial} dimLabels={dimLabels} renderScalar={render} />;
+    }
+    return (
+      <Colmap4DAutoDirPreview
+        baseUrl={baseUrl}
+        handleId={handleId}
+        partial={partial}
+        dimLabels={dimLabels}
+        camsOnly={camsOnly}
+        refreshToken={refreshToken}
+        member={member}
+      />
+    );
   }
   if (spec?.viewer === "k4d" && storage === 'file') {
     return <K4dPreview url={baseUrl} refreshToken={refreshToken} />;

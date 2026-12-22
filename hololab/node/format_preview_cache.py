@@ -33,7 +33,12 @@ class SourceChangedError(RuntimeError):
 def library_identity(library: ModuleType) -> tuple:
     # Include implementation bytes as editable installs may retain their version.
     source = Path(library.__file__)
-    sources = (source, source.with_name("colmap_io.py"))
+    sources = [source, source.with_name("colmap_io.py")]
+    v2_dir = source.parent / "v2"
+    for v2_name in ("binary.py", "model.py", "schema.py"):
+        cand = v2_dir / v2_name
+        if cand.is_file():
+            sources.append(cand)
     try:
         release = version("colmap4d")
     except PackageNotFoundError:
@@ -108,6 +113,8 @@ def scan_key(
             for stem in stems:
                 for ext in ("bin", "txt"):
                     dependencies.append(_stamp(directory / f"{stem}.{ext}"))
+            dependencies.append(_stamp(directory / "manifest.json"))
+            dependencies.append(_stamp(directory / "tracks.bin"))
             if part != "points":
                 dependencies.append(_stamp(directory / "time_meta.json"))
         if part == "metadata":
@@ -121,7 +128,7 @@ def scan_key(
                 dependencies.extend(_stamp(p) for p in sorted(pixels.rglob("*")))
         if extra_paths:
             dependencies.extend(_stamp(p) for p in extra_paths)
-        identity = ("colmap4d-wire-v3", implementation, part, parameters, dependencies)
+        identity = ("colmap4d-wire-v4", implementation, part, parameters, dependencies)
         return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
     except (OSError, RuntimeError):
         return None

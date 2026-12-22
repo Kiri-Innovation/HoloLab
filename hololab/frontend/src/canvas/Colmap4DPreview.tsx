@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useCanvasContext } from './CanvasContext';
 import { useViewerInteraction, ViewerInteractionShield } from './ViewerInteraction';
 import { useViewerBusFrame } from './ViewerBus';
@@ -12,7 +12,10 @@ import {
 import {
   loadColmap4dMetadata,
   loadColmap4dPayload,
+  parseColmap4dTimeMeta,
   streamColmap4dPoints,
+  type Colmap4dTimeMeta,
+  type UnposedImageEntry,
 } from './colmap4dPayload';
 import {
   colmap4dThumbUrl,
@@ -45,8 +48,295 @@ const THUMB_FLUSH_BATCH = 8;
 const THUMB_FLUSH_MS = 200;
 const CONSECUTIVE_404_CUTOFF = 8;
 
-export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshToken = 0}: {
-  baseUrl: string; imagesUrl: string; camsOnly?: boolean; refreshToken?: number;
+function formatRelTimeSec(timeNs: number | null, originNs: number | null): string {
+  if (timeNs === null || originNs === null) return '无时间戳';
+  const sec = (timeNs - originNs) / 1e9;
+  return `${sec >= 0 ? '+' : ''}${sec.toFixed(3)}s`;
+}
+
+function UnposedColmap4DViewer({
+  imagesUrl,
+  meta,
+}: {
+  imagesUrl: string;
+  meta: Colmap4dTimeMeta;
+}) {
+  const frames: UnposedImageEntry[] = meta.unposed_images ?? [];
+  const [index, setIndex] = useState(0);
+  const [playing, setPlaying] = useState(false);
+
+  useEffect(() => {
+    setIndex(0);
+    setPlaying(false);
+  }, [imagesUrl, frames.length]);
+
+  useEffect(() => {
+    if (!playing || frames.length <= 1) return;
+    const id = window.setInterval(() => {
+      setIndex(prev => (prev + 1) % frames.length);
+    }, 100);
+    return () => window.clearInterval(id);
+  }, [playing, frames.length]);
+
+  const safeIdx = Math.min(index, Math.max(0, frames.length - 1));
+  const current = frames[safeIdx];
+  const originNs = useMemo(() => {
+    let minNs: number | null = null;
+    for (const f of frames) {
+      if (f.time_ns !== null && (minNs === null || f.time_ns < minNs)) {
+        minNs = f.time_ns;
+      }
+    }
+    return minNs;
+  }, [frames]);
+
+  const seg = meta.segment_info;
+  const segLabel =
+    seg && typeof seg.segment_index === 'number' && typeof seg.segment_count === 'number'
+      ? `分段 ${seg.segment_index + 1}/${seg.segment_count}`
+      : meta.pi4_stage || 'Stage 1';
+
+  const stripStart = Math.max(0, Math.min(safeIdx - 3, Math.max(0, frames.length - 7)));
+  const stripFrames = frames.slice(stripStart, stripStart + 7);
+
+  return (
+    <div
+      className="nodrag nowheel"
+      data-colmap4d-mode="unposed-temporal"
+      style={{
+        width: '100%',
+        minHeight: 360,
+        background: '#0b0e14',
+        color: '#e5e7eb',
+        borderRadius: 'var(--radius-sm, 4px)',
+        padding: 10,
+        boxSizing: 'border-box',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 8,
+        fontFamily: 'var(--font-sans, sans-serif)',
+      }}
+    >
+      <div
+        style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 6,
+          fontSize: 11,
+        }}
+      >
+        <div style={{display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap'}}>
+          <span
+            style={{
+              padding: '2px 6px',
+              borderRadius: 3,
+              background: 'rgba(59, 130, 246, 0.2)',
+              border: '1px solid rgba(96, 165, 250, 0.4)',
+              color: '#93c5fd',
+              fontFamily: 'var(--font-mono, monospace)',
+            }}
+          >
+            COLMAP4D v2 · 未标定位姿
+          </span>
+          <span style={{color: '#cbd5e1'}}>{segLabel}</span>
+          <span style={{color: '#94a3b8'}}>{frames.length} 帧</span>
+        </div>
+        {meta.clock_domain && (
+          <span
+            title={`clock_domain: ${meta.clock_domain}`}
+            style={{
+              color: '#94a3b8',
+              fontFamily: 'var(--font-mono, monospace)',
+              fontSize: 10,
+              maxWidth: 220,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {meta.clock_domain}
+          </span>
+        )}
+      </div>
+
+      <div
+        style={{
+          position: 'relative',
+          height: 240,
+          background: '#000',
+          borderRadius: 4,
+          overflow: 'hidden',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
+      >
+        {current ? (
+          <img
+            src={colmap4dThumbUrl(imagesUrl, current.name)}
+            alt={current.name}
+            style={{
+              maxWidth: '100%',
+              maxHeight: '100%',
+              objectFit: 'contain',
+              display: 'block',
+            }}
+          />
+        ) : (
+          <span style={{fontSize: 12, color: '#94a3b8'}}>无可显示帧</span>
+        )}
+      </div>
+
+      {current && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            fontSize: 11,
+            fontFamily: 'var(--font-mono, monospace)',
+            color: '#cbd5e1',
+          }}
+        >
+          <span
+            title={current.name}
+            style={{
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              minWidth: 0,
+            }}
+          >
+            #{safeIdx + 1}/{frames.length} · {current.name}
+          </span>
+          <span style={{flexShrink: 0, color: '#93c5fd'}}>
+            {formatRelTimeSec(current.time_ns, originNs)}
+            {current.time_ns !== null ? ` (${current.time_ns} ns)` : ''}
+          </span>
+        </div>
+      )}
+
+      {frames.length > 1 && (
+        <div style={{display: 'flex', alignItems: 'center', gap: 8}}>
+          <button
+            type="button"
+            onClick={() => setPlaying(p => !p)}
+            style={{
+              padding: '2px 8px',
+              fontSize: 11,
+              borderRadius: 3,
+              border: '1px solid rgba(255,255,255,0.22)',
+              background: playing ? 'rgba(59,130,246,0.35)' : 'rgba(255,255,255,0.08)',
+              color: '#fff',
+              cursor: 'pointer',
+              flexShrink: 0,
+            }}
+          >
+            {playing ? '暂停' : '播放'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setPlaying(false);
+              setIndex(i => Math.max(0, i - 1));
+            }}
+            disabled={safeIdx === 0}
+            style={{
+              padding: '2px 6px',
+              fontSize: 11,
+              borderRadius: 3,
+              border: '1px solid rgba(255,255,255,0.18)',
+              background: 'rgba(255,255,255,0.06)',
+              color: safeIdx === 0 ? '#64748b' : '#fff',
+              cursor: safeIdx === 0 ? 'default' : 'pointer',
+            }}
+          >
+            ‹
+          </button>
+          <input
+            type="range"
+            aria-label="帧时间进度条"
+            min={0}
+            max={frames.length - 1}
+            value={safeIdx}
+            onChange={e => {
+              setPlaying(false);
+              setIndex(Number(e.target.value));
+            }}
+            style={{flex: 1, accentColor: '#60a5fa', cursor: 'pointer'}}
+          />
+          <button
+            type="button"
+            onClick={() => {
+              setPlaying(false);
+              setIndex(i => Math.min(frames.length - 1, i + 1));
+            }}
+            disabled={safeIdx >= frames.length - 1}
+            style={{
+              padding: '2px 6px',
+              fontSize: 11,
+              borderRadius: 3,
+              border: '1px solid rgba(255,255,255,0.18)',
+              background: 'rgba(255,255,255,0.06)',
+              color: safeIdx >= frames.length - 1 ? '#64748b' : '#fff',
+              cursor: safeIdx >= frames.length - 1 ? 'default' : 'pointer',
+            }}
+          >
+            ›
+          </button>
+        </div>
+      )}
+
+      {stripFrames.length > 1 && (
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: `repeat(${stripFrames.length}, minmax(0, 1fr))`,
+            gap: 4,
+          }}
+        >
+          {stripFrames.map((item, offsetIdx) => {
+            const idx = stripStart + offsetIdx;
+            const active = idx === safeIdx;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setPlaying(false);
+                  setIndex(idx);
+                }}
+                title={`${item.name} (${formatRelTimeSec(item.time_ns, originNs)})`}
+                style={{
+                  padding: 0,
+                  border: active ? '2px solid #60a5fa' : '1px solid rgba(255,255,255,0.15)',
+                  borderRadius: 3,
+                  overflow: 'hidden',
+                  background: '#000',
+                  height: 44,
+                  cursor: 'pointer',
+                }}
+              >
+                <img
+                  src={colmap4dThumbUrl(imagesUrl, item.name)}
+                  alt={item.name}
+                  loading="lazy"
+                  style={{width: '100%', height: '100%', objectFit: 'cover', display: 'block'}}
+                />
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshToken = 0, onMissingTables}: {
+  baseUrl: string; imagesUrl: string; camsOnly?: boolean; refreshToken?: number; onMissingTables?: () => Promise<boolean>;
 }) {
   const {
     viewer_view,
@@ -60,6 +350,7 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
   const [cameraReady, setCameraReady] = useState(false);
   const connectViewerBus = useViewerBusFrame(frame, 0);
   const [loadedCameras, setLoadedCameras] = useState<{baseUrl: string; boundsView: WorkflowViewerView | null} | null>(null);
+  const [unposedMeta, setUnposedMeta] = useState<Colmap4dTimeMeta | null>(null);
   const camerasReady = loadedCameras?.baseUrl === baseUrl;
   const [fatalError, setFatalError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
@@ -71,6 +362,8 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
   const sentWorkflowDefaultRef = useRef(false);
   const setViewerDefaultRef = useRef(setViewerDefault);
   setViewerDefaultRef.current = setViewerDefault;
+  const onMissingTablesRef = useRef(onMissingTables);
+  onMissingTablesRef.current = onMissingTables;
   const pendingMessages = useRef<Array<Record<string, unknown>>>([]);
   const handshakenRef = useRef(false);
   const onTimeWindowRef = useRef<(win: TimeWindowState) => void>(() => {});
@@ -159,6 +452,7 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
 
     pendingMessages.current = [];
     setLoadedCameras(null);
+    setUnposedMeta(null);
     setFatalError(null);
     setPoints({state: camsOnly ? 'loaded' : 'idle', shown: 0, total: 0});
     setThumbs({state: camsOnly ? 'loaded' : 'idle', loaded: 0, windowTotal: 0, windowDone: 0, totalImages: 0});
@@ -334,14 +628,42 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
     ])
       .then(async ([p, metadata]) => {
         if (!alive || abort.signal.aborted) return;
+        const timeMeta = await parseColmap4dTimeMeta(p.files);
+        if (!alive || abort.signal.aborted) return;
+
+        // Unposed Stage-1 colmap4d.v2 segments (e.g. pi4-window-segment): NEVER fabricate
+        // fake 3D camera poses; render the honest temporal image viewer instead.
+        if (
+          timeMeta &&
+          timeMeta.has_poses === false &&
+          Array.isArray(timeMeta.unposed_images) &&
+          timeMeta.unposed_images.length > 0
+        ) {
+          setUnposedMeta(timeMeta);
+          setLoadedCameras({baseUrl, boundsView: null});
+          setPoints({state: 'loaded', shown: 0, total: 0});
+          setThumbs({
+            state: 'loaded',
+            loaded: timeMeta.unposed_images.length,
+            windowTotal: timeMeta.unposed_images.length,
+            windowDone: timeMeta.unposed_images.length,
+            totalImages: timeMeta.unposed_images.length,
+          });
+          return;
+        }
+
         const boundsView = buildColmap4dBoundsView(p.cameraBounds);
         postToViewer({type: 'colmap-load-files', files: p.files, name: 'colmap4d preview'});
         setLoadedCameras({baseUrl, boundsView});
 
         if (!camsOnly) {
-          if (metadata?.point_source === 'none' && metadata?.dense_diagnostic) {
-            retryPointsRef.current = () => setRetry(n => n + 1);
-            setPoints({state: 'error', shown: 0, total: 0, error: metadata.dense_diagnostic});
+          if (metadata?.point_source === 'none') {
+            if (metadata.dense_diagnostic) {
+              retryPointsRef.current = () => setRetry(n => n + 1);
+              setPoints({state: 'error', shown: 0, total: 0, error: metadata.dense_diagnostic});
+            } else {
+              setPoints({state: 'loaded', shown: 0, total: 0});
+            }
           } else {
             // Unified spatiotemporal point-cloud streaming for both standard points3D and point_map.
             startPointsStream();
@@ -360,7 +682,14 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
       })
       .catch((e) => {
         if (!alive || (e as Error).name === 'AbortError') return;
-        setFatalError((e as Error).message || '相机加载失败');
+        const msg = (e as Error).message || '相机加载失败';
+        if (onMissingTablesRef.current && msg.includes('HTTP 404')) {
+          void onMissingTablesRef.current().then((switched) => {
+            if (!switched && alive && !abort.signal.aborted) setFatalError(msg);
+          });
+          return;
+        }
+        setFatalError(msg);
       });
 
     return () => {
@@ -385,6 +714,10 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
   }
   if (thumbs.state === 'loading' && thumbs.windowTotal > 0) {
     progressParts.push(`缩略图 ${thumbs.windowDone} / ${thumbs.windowTotal}`);
+  }
+
+  if (unposedMeta && !fatalError) {
+    return <UnposedColmap4DViewer imagesUrl={imagesUrl} meta={unposedMeta} />;
   }
 
   return (

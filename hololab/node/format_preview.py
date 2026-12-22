@@ -86,6 +86,66 @@ def _select_point_indices(total: int, *, budget: int, offset: int, limit: int | 
     return [rng.randrange(i * total // take, (i + 1) * total // take) for i in range(take)]
 
 
+def _iter_streamed_v2_point_chunks(
+    library,
+    path: Path,
+    *,
+    budget: int,
+    offset: int,
+    limit: int | None,
+    chunk_size: int,
+    cancel_event: threading.Event,
+) -> Iterator[bytes]:
+    total = int(library.v2_point_count(path))
+    indices = _select_point_indices(total, budget=budget, offset=offset, limit=limit)
+    if not indices:
+        yield _encode_point_chunk(
+            chunk_index=0,
+            total=total,
+            shown=0,
+            chunk_records=[],
+            chunk_times={},
+            done=True,
+        )
+        return
+
+    first_limit = min(_FIRST_CHUNK_CAP, chunk_size) if len(indices) > chunk_size else chunk_size
+    chunk_index = 0
+    shown_total = 0
+
+    def next_chunk_cap(idx: int) -> int:
+        return first_limit if idx == 0 else chunk_size
+
+    cap = next_chunk_cap(0)
+    records: list[bytes] = []
+    chunk_times: dict[int, int] = {}
+    total_selected = len(indices)
+
+    for emitted, (pt, t_ns) in enumerate(library.iter_v2_point_records(path, indices), start=1):
+        if (emitted & 0x3FF) == 0 and cancel_event.is_set():
+            return
+        records.append(_POINT.pack(pt.id, *pt.xyz, *pt.rgb, pt.error, 0))
+        if t_ns is not None:
+            chunk_times[pt.id] = t_ns
+        is_last = emitted == total_selected
+        if len(records) >= cap or is_last:
+            shown_total += len(records)
+            yield _encode_point_chunk(
+                chunk_index=chunk_index,
+                total=total,
+                shown=shown_total,
+                chunk_records=records,
+                chunk_times=chunk_times,
+                done=is_last,
+            )
+            chunk_index += 1
+            cap = next_chunk_cap(chunk_index)
+            records = []
+            chunk_times = {}
+            if is_last:
+                return
+
+
 def _iter_streamed_point_chunks(
     library,
     path: Path,
@@ -96,6 +156,18 @@ def _iter_streamed_point_chunks(
     chunk_size: int,
     cancel_event: threading.Event,
 ) -> Iterator[bytes]:
+    is_v2_fn = getattr(library, "is_v2_preview_dir", None)
+    if callable(is_v2_fn) and is_v2_fn(path):
+        yield from _iter_streamed_v2_point_chunks(
+            library,
+            path,
+            budget=budget,
+            offset=offset,
+            limit=limit,
+            chunk_size=chunk_size,
+            cancel_event=cancel_event,
+        )
+        return
     root = library._directory(path)
     table = library._table(root, "points3D")
     times_table = library._table(root, "points_t", optional=True)
@@ -265,6 +337,22 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
             raise HTTPException(403, "path outside workspace")
         path = resolve_path(sub)
         if path is None or not path.is_dir():
+            # Legacy URLs appending /sparse/0 or /sparse still resolve to a v2 root dir.
+            parent_sub = None
+            clean_sub = sub.rstrip("/")
+            if clean_sub.endswith("/sparse/0"):
+                parent_sub = clean_sub[: -len("/sparse/0")]
+            elif clean_sub.endswith("/sparse"):
+                parent_sub = clean_sub[: -len("/sparse")]
+            if parent_sub:
+                candidate = resolve_path(parent_sub)
+                if (
+                    candidate is not None
+                    and candidate.is_dir()
+                    and (candidate / "manifest.json").is_file()
+                ):
+                    path = candidate
+        if path is None or not path.is_dir():
             raise HTTPException(404, "preview directory not found")
         if part == "cameras" and limit is not None and limit > 100_000:
             raise HTTPException(422, "camera page limit exceeds 100000")
@@ -294,8 +382,12 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
                 if caps.point_source == "none" and caps.dense_diagnostic:
                     raise HTTPException(422, caps.dense_diagnostic)
                 try:
-                    root = await asyncio.to_thread(library._directory, path)
-                    await asyncio.to_thread(library._table, root, "points3D")
+                    is_v2_fn = getattr(library, "is_v2_preview_dir", None)
+                    if callable(is_v2_fn) and await asyncio.to_thread(is_v2_fn, path):
+                        await asyncio.to_thread(library.v2_point_count, path)
+                    else:
+                        root = await asyncio.to_thread(library._directory, path)
+                        await asyncio.to_thread(library._table, root, "points3D")
                 except FileNotFoundError as exc:
                     raise HTTPException(404, str(exc)) from exc
                 except (ValueError, OSError) as exc:

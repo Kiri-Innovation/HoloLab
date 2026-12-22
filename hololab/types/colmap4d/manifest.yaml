@@ -2,11 +2,11 @@ kind: Type
 name: colmap4d
 preview:
   viewer: colmap4d
-  member: sparse/0
+  member: "."
 preview_rule:
   order: 0
   override: missing
   preview:
     viewer: colmap4d
-    member: sparse/0
+    member: "."
 preview_terminal: true

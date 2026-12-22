@@ -196,8 +196,16 @@ def _resolve_manifest_relpath(sparse: Path, relpath: str) -> Path | None:
     return sparse.joinpath(*parts)
 
 
+def _is_v2_dir(library, path: Path) -> bool:
+    fn = getattr(library, "is_v2_preview_dir", None)
+    return bool(callable(fn) and fn(path))
+
+
 def _has_points3d_fast(library, sparse: Path) -> tuple[bool, int | None]:
     """O(1) check for non-empty ``points3D`` without scanning huge TXT files."""
+    if _is_v2_dir(library, sparse):
+        count = int(library.v2_point_count(sparse))
+        return count > 0, count
     table = library._table(sparse, "points3D", optional=True)
     if table is None:
         return False, 0
@@ -222,16 +230,52 @@ def _dir_has_dense_markers(sparse: Path) -> bool:
 
 
 def _read_cameras_map(library, sparse: Path) -> dict[int, Any]:
-    """Read COLMAP ``cameras.{bin,txt}`` via ``colmap4d.colmap_io``."""
-    table = library._table(sparse, "cameras", optional=True)
-    if table is None:
-        return {}
+    """Read COLMAP ``cameras.{bin,txt}`` (v2 or legacy v1) as ``colmap_io.Camera``."""
     colmap_io = _import_optional_module("colmap4d.colmap_io")
     if colmap_io is None:
+        return {}
+    if _is_v2_dir(library, sparse):
+        v2_bin = _import_optional_module("colmap4d.v2.binary")
+        if v2_bin is None:
+            return {}
+        manifest = v2_bin.read_manifest(sparse)
+        cam_path = v2_bin.resolve_table_path(sparse, manifest, "cameras")
+        _, cams_v2 = v2_bin.read_table_file(cam_path, "cameras")
+        out: dict[int, Any] = {}
+        for cid, cam in cams_v2.items():
+            if getattr(cam, "intrinsics_kind", "parametric") == "parametric":
+                out[int(cid)] = colmap_io.Camera(
+                    int(cam.camera_id),
+                    cam.model,
+                    int(cam.width),
+                    int(cam.height),
+                    list(cam.params),
+                )
+        return out
+    table = library._table(sparse, "cameras", optional=True)
+    if table is None:
         return {}
     if table.suffix == ".bin":
         return colmap_io.read_cameras_bin(table)
     return colmap_io.read_cameras_txt(table)
+
+
+def _v2_time_sidecars(sparse: Path) -> Any | None:
+    """Synthesize ``colmap4d.sidecar.Sidecars`` from ``colmap4d.v2`` manifest + images.bin."""
+    v2_bin = _import_optional_module("colmap4d.v2.binary")
+    sidecar_mod = _import_optional_module("colmap4d.sidecar")
+    if v2_bin is None or sidecar_mod is None or not v2_bin.is_v2_model_dir(sparse):
+        return None
+    manifest = v2_bin.read_manifest(sparse)
+    img_path = v2_bin.resolve_table_path(sparse, manifest, "images")
+    _, images_v2 = v2_bin.read_table_file(img_path, "images")
+    times = {int(iid): int(im.time_ns) for iid, im in images_v2.items() if im.time_ns is not None}
+    time_meta: dict[str, Any] = {"time_unit": "ns"}
+    if manifest.clock_domain is not None:
+        time_meta["clock_domain"] = manifest.clock_domain
+    if manifest.time_convention is not None:
+        time_meta["time_convention"] = manifest.time_convention
+    return sidecar_mod.Sidecars(times=times, time_meta=time_meta)
 
 
 def _resolve_model_point_map_times(
@@ -254,7 +298,8 @@ def _resolve_model_point_map_times(
             "Installed colmap4d.point_map SDK is missing resolve_point_maps_times; "
             "update colmap4d on this compute node"
         )
-    resolved_map = resolve_all(sparse, include_legacy=True)
+    v2_sc = _v2_time_sidecars(sparse)
+    resolved_map = resolve_all(sparse, sidecars=v2_sc, include_legacy=True)
     if active_image_ids is not None:
         active = {iid: rt for iid, rt in resolved_map.items() if iid in active_image_ids}
     else:
@@ -490,6 +535,7 @@ def dense_points_extra_paths(library, path: Path) -> list[Path]:
         for ext in ("bin", "txt"):
             add_path(sparse / f"{stem}.{ext}")
     add_path(sparse / "time_meta.json")
+    add_path(sparse / "manifest.json")
 
     try:
         for entry in sorted(os.scandir(sparse), key=lambda e: e.name):
@@ -780,14 +826,40 @@ def _load_candidate_frames(
             raise ValueError(f"No compatible point_map entries: {next(iter(skipped.values()))}")
         raise FileNotFoundError(f"No point_map entries available in {sparse}")
 
-    images_table = library._table(sparse, "images")
     images_by_id: dict[int, Any] = {}
     wanted_ids = set(manifest.point_maps.keys())
-    for im in library._image_headers(images_table):
-        if im.id in wanted_ids:
-            images_by_id[im.id] = im
-            if len(images_by_id) == len(wanted_ids):
-                break
+    if _is_v2_dir(library, sparse):
+        v2_bin = _import_optional_module("colmap4d.v2.binary")
+        colmap_io = _import_optional_module("colmap4d.colmap_io")
+        if v2_bin is None or colmap_io is None:
+            raise RuntimeError("colmap4d.v2 SDK is not available on this compute node")
+        v2_manifest = v2_bin.read_manifest(sparse)
+        img_path = v2_bin.resolve_table_path(sparse, v2_manifest, "images")
+        _, imgs_v2 = v2_bin.read_table_file(img_path, "images")
+        for iid in wanted_ids:
+            im_v2 = imgs_v2.get(iid)
+            if (
+                im_v2 is not None
+                and im_v2.has_pose
+                and im_v2.qvec is not None
+                and im_v2.tvec is not None
+            ):
+                images_by_id[iid] = colmap_io.Image(
+                    int(im_v2.image_id),
+                    im_v2.name,
+                    int(im_v2.camera_id),
+                    list(im_v2.qvec),
+                    list(im_v2.tvec),
+                    None,
+                    None,
+                )
+    else:
+        images_table = library._table(sparse, "images")
+        for im in library._image_headers(images_table):
+            if im.id in wanted_ids:
+                images_by_id[im.id] = im
+                if len(images_by_id) == len(wanted_ids):
+                    break
 
     active_ids = set(images_by_id.keys())
     resolved_times_ns, time_sync_status, clock_domains = _resolve_model_point_map_times(

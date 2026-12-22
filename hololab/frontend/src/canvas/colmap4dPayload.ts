@@ -10,14 +10,64 @@ export interface ComponentSizes {
   points_geometry_bytes: number;
   points_time_bytes: number;
   image_size_error?: string | null;
-  point_source?: Colmap4dPointSource;
+  format?: string;
+  format_version?: number;
+  cameras_count?: number | null;
+  images_count?: number | null;
+  posed_image_count?: number | null;
+  unposed_image_count?: number | null;
   points3d_count?: number | null;
+  tracks_count?: number | null;
+  clock_domain?: string | null;
+  pi4_stage?: string | null;
+  point_source?: Colmap4dPointSource;
   dense_sources?: string[];
   dense_image_count?: number | null;
   dense_total_pixels?: number | null;
   dense_source_format?: string | null;
   dense_fields?: string[];
   dense_diagnostic?: string | null;
+}
+
+export interface UnposedImageEntry {
+  id: number;
+  camera_id: number;
+  name: string;
+  time_ns: number | null;
+}
+
+export interface Colmap4dTimeMeta {
+  format?: string;
+  format_version?: number;
+  clock_domain?: string | null;
+  time_convention?: string | null;
+  has_poses?: boolean;
+  posed_image_count?: number;
+  unposed_image_count?: number;
+  points3d_count?: number;
+  tracks_count?: number;
+  pi4_stage?: string | null;
+  time_range_ns?: [number, number] | null;
+  unposed_images?: UnposedImageEntry[];
+  segment_info?: {
+    segment_index?: number;
+    segment_count?: number;
+    frame_count?: number;
+    overlap_frames?: number;
+  };
+}
+
+export async function parseColmap4dTimeMeta(
+  files: Array<{name: string; blob: Blob}>,
+): Promise<Colmap4dTimeMeta | null> {
+  const file = files.find(f => f.name === 'time_meta.json');
+  if (!file) return null;
+  try {
+    const parsed = JSON.parse(await file.blob.text());
+    return parsed && typeof parsed === 'object' ? (parsed as Colmap4dTimeMeta) : null;
+  } catch {
+    return null;
+  }
 }
 interface WireFile {
   name: string;
