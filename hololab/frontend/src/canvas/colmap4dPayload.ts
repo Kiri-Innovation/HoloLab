@@ -18,6 +18,8 @@ export interface ComponentSizes {
   unposed_image_count?: number | null;
   points3d_count?: number | null;
   tracks_count?: number | null;
+  sensors_count?: number | null;
+  has_sensors_table?: boolean;
   clock_domain?: string | null;
   pi4_stage?: string | null;
   point_source?: Colmap4dPointSource;
@@ -29,12 +31,24 @@ export interface ComponentSizes {
   dense_diagnostic?: string | null;
 }
 
+export interface SensorSummaryEntry {
+  sensor_id: number;
+  name: string | null;
+  image_count: number;
+}
+
 export interface UnposedImageEntry {
   id: number;
   camera_id: number;
+  sensor_id?: number | null;
+  sensor_name?: string | null;
   name: string;
+  has_pose?: boolean;
   time_ns: number | null;
+  time_ns_str?: string | null;
 }
+
+export type ObservationEntry = UnposedImageEntry;
 
 export interface Colmap4dTimeMeta {
   format?: string;
@@ -42,12 +56,20 @@ export interface Colmap4dTimeMeta {
   clock_domain?: string | null;
   time_convention?: string | null;
   has_poses?: boolean;
+  cameras_count?: number;
   posed_image_count?: number;
   unposed_image_count?: number;
   points3d_count?: number;
   tracks_count?: number;
+  has_sensors_table?: boolean;
+  sensors_count?: number | null;
+  attributed_image_count?: number;
+  unattributed_image_count?: number;
+  sensors?: SensorSummaryEntry[];
   pi4_stage?: string | null;
   time_range_ns?: [number, number] | null;
+  time_range_ns_str?: [string, string] | null;
+  observations?: ObservationEntry[];
   unposed_images?: UnposedImageEntry[];
   segment_info?: {
     segment_index?: number;

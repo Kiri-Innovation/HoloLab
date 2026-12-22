@@ -77,6 +77,38 @@ def _stamp(path: Path) -> tuple:
     return (str(path), fields(link), str(resolved), fields(target))
 
 
+def _v2_manifest_table_paths(directory: Path) -> list[Path]:
+    """Read custom ``manifest.json["tables"]`` paths (including optional ``sensors``) safely."""
+    mpath = directory / "manifest.json"
+    if not mpath.is_file() or mpath.is_symlink():
+        return []
+    try:
+        data = json.loads(mpath.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict) or data.get("format") != "colmap4d.v2":
+        return []
+    tables = data.get("tables")
+    if not isinstance(tables, dict):
+        return []
+    out: list[Path] = []
+    root_resolved = directory.resolve()
+    for name in sorted(tables):
+        rel = tables[name]
+        if not isinstance(rel, str) or not rel or rel.startswith("/") or "\\" in rel:
+            continue
+        parts = rel.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            continue
+        cand = directory.joinpath(*parts)
+        try:
+            cand.resolve().relative_to(root_resolved)
+        except (OSError, ValueError):
+            continue
+        out.append(cand)
+    return out
+
+
 def scan_key(
     path: Path,
     part: str,
@@ -115,6 +147,9 @@ def scan_key(
                     dependencies.append(_stamp(directory / f"{stem}.{ext}"))
             dependencies.append(_stamp(directory / "manifest.json"))
             dependencies.append(_stamp(directory / "tracks.bin"))
+            dependencies.append(_stamp(directory / "sensors.bin"))
+            for custom_table in _v2_manifest_table_paths(directory):
+                dependencies.append(_stamp(custom_table))
             if part != "points":
                 dependencies.append(_stamp(directory / "time_meta.json"))
         if part == "metadata":
@@ -128,7 +163,7 @@ def scan_key(
                 dependencies.extend(_stamp(p) for p in sorted(pixels.rglob("*")))
         if extra_paths:
             dependencies.extend(_stamp(p) for p in extra_paths)
-        identity = ("colmap4d-wire-v4", implementation, part, parameters, dependencies)
+        identity = ("colmap4d-wire-v5", implementation, part, parameters, dependencies)
         return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
     except (OSError, RuntimeError):
         return None

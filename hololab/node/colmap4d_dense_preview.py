@@ -536,6 +536,16 @@ def dense_points_extra_paths(library, path: Path) -> list[Path]:
             add_path(sparse / f"{stem}.{ext}")
     add_path(sparse / "time_meta.json")
     add_path(sparse / "manifest.json")
+    if _is_v2_dir(library, sparse):
+        v2_bin = _import_optional_module("colmap4d.v2.binary")
+        if v2_bin is not None:
+            try:
+                v2_manifest = v2_bin.read_manifest(sparse)
+                for tname in ("cameras", "images", "sensors"):
+                    if tname in v2_manifest.tables:
+                        add_path(v2_bin.resolve_table_path(sparse, v2_manifest, tname))
+            except Exception:
+                pass
 
     try:
         for entry in sorted(os.scandir(sparse), key=lambda e: e.name):

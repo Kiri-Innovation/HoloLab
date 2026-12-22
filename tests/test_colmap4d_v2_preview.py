@@ -268,3 +268,99 @@ def test_v2_unposed_stage1_preview(tmp_path: Path):
     assert len(tmeta["unposed_images"]) == 1
     assert tmeta["unposed_images"][0]["name"] == "v0/f001.jpg"
     assert tmeta["unposed_images"][0]["time_ns"] == 123_000_000
+
+
+def test_v2_five_table_sensors_custom_paths_and_cache_invalidation(tmp_path: Path):
+    from colmap4d.v2 import SensorV2
+
+    model_dir = tmp_path / "five_table_posed"
+    m = ModelV2(
+        manifest=ManifestV2(
+            clock_domain="station_clock",
+            time_convention="mid_exposure",
+            tables={
+                "cameras": "sub/cams.bin",
+                "images": "sub/imgs.bin",
+                "points3D": "sub/pts.bin",
+                "tracks": "sub/trks.bin",
+                "sensors": "sub/sens.bin",
+            },
+        )
+    )
+    m.add_sensor(SensorV2(sensor_id=0, name="camA"))
+    m.add_sensor(SensorV2(sensor_id=1, name="camA"))
+    for cid in (1, 2, 3):
+        m.add_camera(
+            CameraV2(
+                camera_id=cid,
+                width=320,
+                height=240,
+                intrinsics_kind="parametric",
+                model="PINHOLE",
+                params=(300.0 + cid, 300.0 + cid, 160.0, 120.0),
+            )
+        )
+    m.add_image(
+        ImageV2(
+            image_id=1,
+            camera_id=1,
+            name="f0.jpg",
+            registered=True,
+            qvec=(1.0, 0.0, 0.0, 0.0),
+            tvec=(0.0, 0.0, 0.0),
+            time_ns=1796885594299494813,
+            sensor_id=0,
+        )
+    )
+    m.add_image(
+        ImageV2(
+            image_id=2,
+            camera_id=2,
+            name="f1.jpg",
+            registered=True,
+            qvec=(1.0, 0.0, 0.0, 0.0),
+            tvec=(1.0, 0.0, 0.0),
+            time_ns=1796885594549337912,
+            sensor_id=1,
+        )
+    )
+    m.add_image(
+        ImageV2(
+            image_id=3,
+            camera_id=3,
+            name="f2.jpg",
+            registered=True,
+            qvec=(1.0, 0.0, 0.0, 0.0),
+            tvec=(2.0, 0.0, 0.0),
+            time_ns=1796885594798164738,
+            sensor_id=None,
+        )
+    )
+    write_v2_model(model_dir, m)
+
+    client = _make_app(tmp_path)
+    r_meta = client.get("/_format/colmap4d/five_table_posed?part=metadata")
+    assert r_meta.status_code == 200
+    meta = r_meta.json()["result"]
+    assert meta["has_sensors_table"] is True
+    assert meta["sensors_count"] == 2
+    assert meta["cameras_count"] == 3
+
+    r_cam = client.get("/_format/colmap4d/five_table_posed?part=cameras")
+    assert r_cam.status_code == 200
+    tmeta = json.loads(_decode_wire_file(r_cam.json()["result"]["files"], "time_meta.json"))
+    assert tmeta["sensors_count"] == 2
+    assert tmeta["cameras_count"] == 3
+    assert tmeta["unattributed_image_count"] == 1
+    assert tmeta["sensors"] == [
+        {"sensor_id": 0, "name": "camA", "image_count": 1},
+        {"sensor_id": 1, "name": "camA", "image_count": 1},
+    ]
+    assert tmeta["time_range_ns_str"] == ["1796885594299494813", "1796885594798164738"]
+
+    # Mutate custom-path sensors table -> cache must automatically invalidate!
+    m.add_sensor(SensorV2(sensor_id=2, name="camB"))
+    write_v2_model(model_dir, m, overwrite=True)
+    r_meta2 = client.get("/_format/colmap4d/five_table_posed?part=metadata")
+    assert r_meta2.status_code == 200
+    assert r_meta2.json()["result"]["sensors_count"] == 3
