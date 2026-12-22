@@ -167,7 +167,6 @@ export function NodePreviews({ data, selection, fullscreen, fullscreenAvailable 
     viewer_view_managed,
     setViewerDefault,
   } = useCanvasContext();
-  const [colmap4dModeByPort, setColmap4dModeByPort] = useState<Record<string, "4d" | "spacetime">>({});
   const { currentPreview, defaultNodeViewer, defaultNodeViewerFrames } = selection;
   const expanded = currentPreview?.name ?? null;
   const runState = runtime?.state;
@@ -220,13 +219,6 @@ export function NodePreviews({ data, selection, fullscreen, fullscreenAvailable 
             }
             const showLive = target !== null && !target.deleted;
             if (showLive && target) {
-              const effectiveSpec = target.preview ?? port.preview ?? undefined;
-              const isColmap4dViewer =
-                expandKind === "viewer" && effectiveSpec?.viewer === "colmap4d";
-              const colmap4dViewMode: "4d" | "spacetime" =
-                colmap4dModeByPort[name] ?? "4d";
-              const isSpacetime = colmap4dViewMode === "spacetime";
-              const toggleLabel = isSpacetime ? "切换至 4D 视角" : "切换至时空覆盖图";
               const header = (
                 <div
                   style={{
@@ -238,7 +230,7 @@ export function NodePreviews({ data, selection, fullscreen, fullscreenAvailable 
                     color: "var(--inverse-muted)",
                   }}
                 >
-                  <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  <span style={{ flex: 1 }}>
                     {pack.name} · {name}
                   </span>
                   {previewFactsPendingPorts?.[name] && (
@@ -250,59 +242,6 @@ export function NodePreviews({ data, selection, fullscreen, fullscreenAvailable 
                     <span title={previewFactsFailedPorts[name]} style={{ fontSize: 9, color: "var(--warning)", whiteSpace: "nowrap" }}>
                       信息不可用
                     </span>
-                  )}
-                  {isColmap4dViewer && (
-                    <button
-                      type="button"
-                      data-colmap4d-view-toggle=""
-                      data-colmap4d-view-mode={colmap4dViewMode}
-                      aria-label={toggleLabel}
-                      aria-pressed={isSpacetime}
-                      title={toggleLabel}
-                      data-tooltip={toggleLabel}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setColmap4dModeByPort((prev) => ({
-                          ...prev,
-                          [name]: prev[name] === "spacetime" ? "4d" : "spacetime",
-                        }));
-                      }}
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        width: "var(--control-h-sm)",
-                        height: "var(--control-h-sm)",
-                        padding: 0,
-                        flexShrink: 0,
-                        borderRadius: "var(--radius-sm)",
-                        border: isSpacetime
-                          ? "1px solid var(--info, #38bdf8)"
-                          : "1px solid var(--inverse-border)",
-                        background: isSpacetime
-                          ? "rgba(56, 189, 248, 0.18)"
-                          : "transparent",
-                        color: isSpacetime ? "#7dd3fc" : "var(--inverse-muted)",
-                        cursor: "pointer",
-                      }}
-                    >
-                      {isSpacetime ? (
-                        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                          <path d="M8 1.75L13.5 4.75V11.25L8 14.25L2.5 11.25V4.75L8 1.75Z" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
-                          <path d="M8 8V14.25M8 8L13.5 4.75M8 8L2.5 4.75" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
-                        </svg>
-                      ) : (
-                        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                          <path d="M2 3.5H14M2 8H14M2 12.5H14" stroke="currentColor" strokeWidth="1" strokeOpacity="0.4" />
-                          <rect x="2.5" y="2.2" width="3.2" height="2.6" rx="0.6" fill="currentColor" />
-                          <rect x="7.8" y="2.2" width="3.2" height="2.6" rx="0.6" fill="currentColor" />
-                          <rect x="4.5" y="6.7" width="3.2" height="2.6" rx="0.6" fill="currentColor" />
-                          <rect x="10.2" y="6.7" width="3.2" height="2.6" rx="0.6" fill="currentColor" />
-                          <rect x="2.5" y="11.2" width="3.2" height="2.6" rx="0.6" fill="currentColor" />
-                          <rect x="8.8" y="11.2" width="3.2" height="2.6" rx="0.6" fill="currentColor" />
-                        </svg>
-                      )}
-                    </button>
                   )}
                   <OpenInCocoderButton
                     path={target.absolute_path}
@@ -327,8 +266,7 @@ export function NodePreviews({ data, selection, fullscreen, fullscreenAvailable 
                     <Preview
                       key={`${target.handle_id}:${previewRefreshToken}`}
                       // Runtime type resolution takes precedence over catalog defaults.
-                      spec={effectiveSpec}
-                      colmap4dViewMode={isColmap4dViewer ? colmap4dViewMode : undefined}
+                      spec={target.preview ?? port.preview ?? undefined}
                       baseUrl={target.proxy_url}
                       storage={target.storage}
                       handleId={target.handle_id}

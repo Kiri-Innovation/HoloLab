@@ -200,8 +200,6 @@ export interface PreviewProps {
   /** Remounting alone does not bypass browser image cache for file handles. */
   refreshToken?: number;
   matrix?: boolean;
-  /** Optional header-controlled view mode for colmap4d previews ('4d' | 'spacetime'). */
-  colmap4dViewMode?: "4d" | "spacetime";
 }
 
 function Colmap4DAutoDirPreview({
@@ -212,7 +210,6 @@ function Colmap4DAutoDirPreview({
   camsOnly,
   refreshToken,
   member,
-  viewMode,
 }: {
   baseUrl: string;
   handleId?: string;
@@ -221,7 +218,6 @@ function Colmap4DAutoDirPreview({
   camsOnly: boolean;
   refreshToken: number;
   member: string;
-  viewMode?: "4d" | "spacetime";
 }) {
   const [detectedArrayed, setDetectedArrayed] = useState(false);
   const [checkedArrayed, setCheckedArrayed] = useState(false);
@@ -237,12 +233,11 @@ function Colmap4DAutoDirPreview({
         key={url}
         camsOnly={camsOnly}
         refreshToken={refreshToken}
-        viewMode={viewMode}
         baseUrl={colmap4dUrl(url, member)}
         imagesUrl={colmap4dUrl(url, "images")}
       />
     ),
-    [camsOnly, refreshToken, member, viewMode],
+    [camsOnly, refreshToken, member],
   );
 
   const handleMissingTables = useCallback(async (): Promise<boolean> => {
@@ -278,7 +273,6 @@ function Colmap4DAutoDirPreview({
       key={baseUrl}
       camsOnly={camsOnly}
       refreshToken={refreshToken}
-      viewMode={viewMode}
       baseUrl={colmap4dUrl(baseUrl, member)}
       imagesUrl={colmap4dUrl(baseUrl, "images")}
       onMissingTables={handleId && !checkedArrayed ? handleMissingTables : undefined}
@@ -299,7 +293,6 @@ export function Preview({
   partial,
   refreshToken = 0,
   matrix = false,
-  colmap4dViewMode,
 }: PreviewProps) {
   if (spec?.entry) {
     return <NodeViewerFrame
@@ -317,7 +310,7 @@ export function Preview({
     const camsOnly = Boolean(spec.options?.cams_only);
     const member = spec?.member ?? ".";
     const render = (url: string) => <Colmap4DPreview key={url}
-      camsOnly={camsOnly} refreshToken={refreshToken} viewMode={colmap4dViewMode}
+      camsOnly={camsOnly} refreshToken={refreshToken}
       baseUrl={colmap4dUrl(url, member)}
       imagesUrl={colmap4dUrl(url, "images")} />;
     if (arrayed || partial) {
@@ -332,7 +325,6 @@ export function Preview({
         camsOnly={camsOnly}
         refreshToken={refreshToken}
         member={member}
-        viewMode={colmap4dViewMode}
       />
     );
   }

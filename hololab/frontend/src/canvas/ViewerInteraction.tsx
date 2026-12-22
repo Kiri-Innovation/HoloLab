@@ -106,8 +106,8 @@ export function viewerInteractionStyle(activated: boolean): CSSProperties {
   };
 }
 
-export function ViewerInteractionShield({ activate, forwardCanvasDrag = false }: {
-  activate: (event: ReactMouseEvent<HTMLDivElement>) => void; forwardCanvasDrag?: boolean;
+export function ViewerInteractionShield({ activate, forwardCanvasDrag = false, topOffset = 0 }: {
+  activate: (event: ReactMouseEvent<HTMLDivElement>) => void; forwardCanvasDrag?: boolean; topOffset?: number;
 }) {
   const start = useRef<{x: number; y: number} | null>(null);
   return <div onPointerDown={event => { if (forwardCanvasDrag) event.stopPropagation(); }} onMouseDown={event => {
@@ -126,7 +126,7 @@ export function ViewerInteractionShield({ activate, forwardCanvasDrag = false }:
     if (forwardCanvasDrag && start.current && Math.hypot(event.clientX-start.current.x, event.clientY-start.current.y) > 3) return;
     activate(event);
   }} style={{
-    position: "absolute", inset: 0, zIndex: 10,
+    position: "absolute", top: topOffset, right: 0, bottom: 0, left: 0, zIndex: 10,
     cursor: "default", background: "transparent",
   }} />;
 }
