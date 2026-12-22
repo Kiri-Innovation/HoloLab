@@ -395,7 +395,7 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
         );
 
         const boundsView = isUnposed ? null : buildColmap4dBoundsView(p.cameraBounds);
-        postToViewer({type: 'colmap-load-files', files: p.files, name: 'colmap4d preview'});
+        postToViewer({type: 'colmap-load-files', files: p.files, name: 'colmap4d preview', datasetKey: baseUrl});
         setLoadedCameras({baseUrl, boundsView, unposed: isUnposed});
 
         if (isUnposed) {
