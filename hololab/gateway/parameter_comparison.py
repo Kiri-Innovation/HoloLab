@@ -1,8 +1,12 @@
-"""Schema-aware comparison only; never coerce saved or execution parameters.
+"""JSON-numeric and schema-aware comparison; never coerce saved or execution parameters.
 
 JSON has one number type, whereas Python preserves ``10`` versus ``10.0``.
-Only a compatible, recorded float declaration permits that equivalence.
-Undeclared historical values retain their exact scalar types.
+Finite int/float values with equal numeric value match without requiring
+whole-node schema compatibility (for example across code/manifest revisions,
+removed historical parameters, or nested structures), while booleans, strings,
+``None``, non-finite floats, and precision differences stay distinct. Compatible
+per-key parameter schemas continue to enforce exact int64 decoding, type/range
+validation, and enum strictness.
 """
 
 from __future__ import annotations
@@ -32,6 +36,31 @@ def strict_value_equal(left: Any, right: Any) -> bool:
         )
     if isinstance(left, float) and not math.isfinite(left):
         return False
+    return left == right
+
+
+def json_value_equal(left: Any, right: Any) -> bool:
+    """JSON equality where finite int/float of equal value match, never aliasing bool."""
+    if type(left) is bool or type(right) is bool:
+        return type(left) is type(right) and left is right
+    if type(left) in (int, float) and type(right) in (int, float):
+        if (isinstance(left, float) and not math.isfinite(left)) or (
+            isinstance(right, float) and not math.isfinite(right)
+        ):
+            return False
+        # Python compares int and float by exact mathematical value without
+        # lossy float(int) rounding (e.g. 9007199254740992.0 != 9007199254740993).
+        return left == right
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            json_value_equal(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            json_value_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
     return left == right
 
 
@@ -141,58 +170,51 @@ def _compatible_specs(current, node, frozen, old) -> dict[str, ParamSpec]:
     left, right = _declaration(current, node), _declaration(frozen, old)
     if left is None or right is None:
         return {}
-    for key in ("manifest_hash", "code_sha256"):
-        if left.get(key) and right.get(key) and left[key] != right[key]:
-            return {}
     a, b = left.get("params"), right.get("params")
-    if not isinstance(a, dict) or not isinstance(b, dict) or a.keys() != b.keys():
+    if not isinstance(a, dict) or not isinstance(b, dict):
         return {}
     cache = _schemas.get()
     pair = (id(a), id(b))
     if cache is not None and pair in cache:
         return cache[pair][2]
 
-    left_schema = _schema_for(a)
-    right_schema = _schema_for(b) if left_schema is not None else None
-    result = (
-        left_schema[0]
-        if left_schema is not None
-        and right_schema is not None
-        and strict_value_equal(left_schema[1], right_schema[1])
-        else {}
-    )
+    left_parsed, left_norm = _schema_for(a)
+    right_parsed, right_norm = _schema_for(b)
+    result = {
+        key: left_parsed[key]
+        for key in left_parsed.keys() & right_parsed.keys()
+        if strict_value_equal(left_norm[key], right_norm[key])
+    }
     if cache is not None:
         cache[pair] = (a, b, result)
     return result
 
 
-def _schema_for(raw):
+def _schema_for(raw: dict) -> tuple[dict[str, ParamSpec], dict[str, dict[str, Any]]]:
     cache = _schemas.get()
     if cache is not None and id(raw) in cache:
         return cache[id(raw)][1]
-    try:
-        parsed = {key: ParamSpec.model_validate(declaration) for key, declaration in raw.items()}
-    except (ValueError, TypeError):
-        resolved = None
-    else:
+    parsed: dict[str, ParamSpec] = {}
+    normalized: dict[str, dict[str, Any]] = {}
+    for key, declaration in raw.items():
+        try:
+            spec = ParamSpec.model_validate(declaration)
+        except (ValueError, TypeError):
+            continue
         # Catalogs expand defaults. Keep unknown extension fields and compare
         # through the same schema parser as sparse captured manifests.
-        resolved = (
-            parsed,
-            {
-                key: {
-                    "spec": parsed[key].model_dump(mode="json"),
-                    "extensions": {
-                        name: value
-                        for name, value in declaration.items()
-                        if name not in ParamSpec.model_fields
-                    }
-                    if isinstance(declaration, dict)
-                    else {},
-                }
-                for key, declaration in raw.items()
-            },
-        )
+        parsed[key] = spec
+        normalized[key] = {
+            "spec": spec.model_dump(mode="json"),
+            "extensions": {
+                name: value
+                for name, value in declaration.items()
+                if name not in ParamSpec.model_fields
+            }
+            if isinstance(declaration, dict)
+            else {},
+        }
+    resolved = (parsed, normalized)
     if cache is not None:
         cache[id(raw)] = (raw, resolved)
     return resolved
@@ -200,7 +222,7 @@ def _schema_for(raw):
 
 def _value_equal(left: Any, right: Any, spec: ParamSpec | None) -> bool:
     if spec is None:
-        return strict_value_equal(left, right)
+        return json_value_equal(left, right)
     if spec.type in (ParamType.FLOAT, ParamType.INT, ParamType.ARRAY):
         try:
             left = spec.decode_integer_value("comparison", left)
