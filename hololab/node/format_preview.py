@@ -96,8 +96,17 @@ def _iter_streamed_v2_point_chunks(
     chunk_size: int,
     cancel_event: threading.Event,
 ) -> Iterator[bytes]:
-    total = int(library.v2_point_count(path))
-    indices = _select_point_indices(total, budget=budget, offset=offset, limit=limit)
+    plan = None
+    if limit is None and offset == 0:
+        plan_fn = getattr(library, "plan_v2_track_first_preview", None)
+        if callable(plan_fn):
+            plan = plan_fn(path, budget=budget, seed=0)
+    if plan is not None:
+        total = plan.total_points
+        indices = plan.selected_point_indices
+    else:
+        total = int(library.v2_point_count(path))
+        indices = _select_point_indices(total, budget=budget, offset=offset, limit=limit)
     if not indices:
         yield _encode_point_chunk(
             chunk_index=0,

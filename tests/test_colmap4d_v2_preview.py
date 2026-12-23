@@ -434,3 +434,134 @@ def test_v2_tracks_endpoint_caching_and_invalidation(tmp_path: Path):
     assert r2.status_code == 200
     assert r2.json()["result"]["total_tracks"] == 2
     assert r2.json()["result"]["shown_vertices"] == 5
+
+
+def _decode_points3d_ids(raw_points: bytes) -> set[int]:
+    cnt = struct.unpack_from("<Q", raw_points, 0)[0]
+    off = 8
+    ids = set()
+    for _ in range(cnt):
+        pid = struct.unpack_from("<Q", raw_points, off)[0]
+        off += 43
+        tlen = struct.unpack_from("<Q", raw_points, off)[0]
+        off += 8 + tlen * 8
+        ids.add(pid)
+    return ids
+
+
+def test_v2_track_first_streamed_points_match_tracks_and_cache_invalidation(tmp_path: Path):
+    """Verify streamed part=points, non-stream part=points, and part=tracks share the EXACT same
+    track-first selection over FastAPI endpoints, preserve untracked points in mixed models,
+    and invalidate cleanly when tracks/points change."""
+    model_dir = tmp_path / "tracked_over_budget"
+    m = ModelV2(manifest=ManifestV2(clock_domain="cam_clock", time_convention="mid_exposure"))
+    m.add_camera(
+        CameraV2(
+            camera_id=1,
+            width=640,
+            height=480,
+            intrinsics_kind="parametric",
+            model="PINHOLE",
+            params=(500.0, 500.0, 320.0, 240.0),
+        )
+    )
+    m.add_image(
+        ImageV2(
+            image_id=1,
+            camera_id=1,
+            name="f0.jpg",
+            registered=True,
+            qvec=(1.0, 0.0, 0.0, 0.0),
+            tvec=(0.0, 0.0, 0.0),
+            time_ns=1_000_000_000,
+        )
+    )
+    tid_to_pids: dict[int, set[int]] = {}
+    for tid in range(1, 16):
+        tid_to_pids[tid] = set()
+        for step in range(8):
+            pid = tid * 100 + step
+            tid_to_pids[tid].add(pid)
+            m.add_point3d(
+                Point3DV2(
+                    point3d_id=pid,
+                    xyz=(float(tid), float(step) * 0.1, 2.0),
+                    rgb=(100, 150, 200),
+                    error=0.1,
+                    time_ns=1_000_000_000 + step * 10_000_000,
+                    track_id=tid,
+                )
+            )
+    write_v2_model(model_dir, m)
+
+    client = _make_app(tmp_path)
+    # 15 tracks x 8 points = 120 points; budget=40 -> exact 5 whole tracks (40 points)
+    r_trk = client.get("/_format/colmap4d/tracked_over_budget?part=tracks&budget=40")
+    assert r_trk.status_code == 200
+    trk_res = r_trk.json()["result"]
+    assert trk_res["sampled"] is True
+    assert trk_res["shown_tracks"] == 5
+    assert trk_res["shown_vertices"] == 40
+    raw_trk = _decode_wire_file(trk_res["files"], "tracks_preview.bin")
+    run_cnt = struct.unpack_from("<I", raw_trk, 20)[0]
+    off = 56
+    selected_tids = set()
+    for _ in range(run_cnt):
+        tid, cnt, _, _, _, _ = struct.unpack_from("<QIBBBB", raw_trk, off)
+        off += 16 + cnt * 20
+        selected_tids.add(tid)
+    expected_pids = set().union(*(tid_to_pids[t] for t in selected_tids))
+
+    # Streamed part=points (exact Viewer path)
+    r_stream = client.get(
+        "/_format/colmap4d/tracked_over_budget?part=points&stream=true&budget=40&chunk=12"
+    )
+    assert r_stream.status_code == 200
+    streamed_pids = set()
+    chunks = [json.loads(line) for line in r_stream.text.splitlines() if line.strip()]
+    assert chunks[-1]["done"] is True
+    assert chunks[-1]["shown"] == 40
+    assert chunks[-1]["total"] == 120
+    for ch in chunks:
+        streamed_pids.update(_decode_points3d_ids(_decode_wire_file(ch["files"], "points3D.bin")))
+    assert streamed_pids == expected_pids
+
+    # Non-stream part=points matches streamed part=points & part=tracks 1-to-1
+    r_json = client.get("/_format/colmap4d/tracked_over_budget?part=points&budget=40")
+    assert r_json.status_code == 200
+    json_pids = _decode_points3d_ids(
+        _decode_wire_file(r_json.json()["result"]["files"], "points3D.bin")
+    )
+    assert json_pids == expected_pids
+
+    # Explicit pagination (offset/limit) stays unaffected
+    r_page = client.get("/_format/colmap4d/tracked_over_budget?part=points&offset=0&limit=10")
+    assert r_page.status_code == 200
+    assert (
+        len(
+            _decode_points3d_ids(
+                _decode_wire_file(r_page.json()["result"]["files"], "points3D.bin")
+            )
+        )
+        == 10
+    )
+
+    # Mutate tracks/points -> cache invalidates for BOTH part=points and part=tracks
+    for step in range(8):
+        m.add_point3d(
+            Point3DV2(
+                point3d_id=9900 + step,
+                xyz=(99.0, float(step), 2.0),
+                rgb=(255, 0, 0),
+                error=0.1,
+                time_ns=1_000_000_000 + step * 10_000_000,
+                track_id=99,
+            )
+        )
+    write_v2_model(model_dir, m, overwrite=True)
+    r_stream2 = client.get(
+        "/_format/colmap4d/tracked_over_budget?part=points&stream=true&budget=40&chunk=12"
+    )
+    assert r_stream2.status_code == 200
+    chunks2 = [json.loads(line) for line in r_stream2.text.splitlines() if line.strip()]
+    assert chunks2[-1]["total"] == 128

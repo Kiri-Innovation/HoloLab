@@ -164,7 +164,7 @@ def scan_key(
                 dependencies.extend(_stamp(p) for p in sorted(pixels.rglob("*")))
         if extra_paths:
             dependencies.extend(_stamp(p) for p in extra_paths)
-        identity = ("colmap4d-wire-v6", implementation, part, parameters, dependencies)
+        identity = ("colmap4d-wire-v7", implementation, part, parameters, dependencies)
         return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
     except (OSError, RuntimeError):
         return None
