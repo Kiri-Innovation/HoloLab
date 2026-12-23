@@ -323,7 +323,7 @@ export function NodeInspector({
                 }}
                 onChange={onParamsChange} />
               {pin(names)}
-              {spec.description && <ParameterHelp key={`${selected.id}:${name}`} name={name}>{spec.description}</ParameterHelp>}
+              {spec.description && <ParameterHelp key={`${selected.id}:${name}`} name={names.length > 1 ? names.join(" / ") : name}>{spec.description}</ParameterHelp>}
             </div>
           )
         )}
@@ -397,7 +397,7 @@ function ParameterHelp({ name, children }: { name: string; children: ReactNode }
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [open, children]);
+  }, [open, name, children]);
 
   return <>
     <button ref={anchor} type="button" className="hl-parameter-help"
@@ -409,9 +409,16 @@ function ParameterHelp({ name, children }: { name: string; children: ReactNode }
     {open && createPortal(<div ref={card} id={id} role="tooltip"
       className="hl-parameter-tooltip" data-arrow-side={arrowSide} style={position}>
       <span className="hl-parameter-tooltip-arrow" aria-hidden="true" />
-      <div className="hl-parameter-tooltip-content">{children}</div>
+      <ParameterHelpContent name={name}>{children}</ParameterHelpContent>
     </div>, document.body)}
   </>;
+}
+
+export function ParameterHelpContent({ name, children }: { name: string; children: ReactNode }) {
+  return <div className="hl-parameter-tooltip-content">
+    <div className="hl-parameter-tooltip-name"><code>{name}</code></div>
+    <div className="hl-parameter-tooltip-description">{children}</div>
+  </div>;
 }
 
 function PackDescription({ pack }: { pack: CatalogPack }) {

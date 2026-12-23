@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { CatalogPack, GraphNode } from "../wire";
 import { isTooltipTargetTruncated } from "../ui/TooltipLayer";
-import { NodeInspector } from "./NodeInspector";
+import { NodeInspector, ParameterHelpContent } from "./NodeInspector";
 import { WorkflowVariables } from "./WorkflowVariables";
 
 const samplePack = {
@@ -85,5 +85,15 @@ describe("truncated parameter and variable name tooltips", () => {
     );
     expect(html).toContain('<strong data-tooltip="very_long_workflow_variable_name" data-tooltip-when-truncated="true" data-tooltip-delay="150" data-tooltip-align="left">very_long_workflow_variable_name</strong>');
     expect(html).not.toContain('<strong title="very_long_workflow_variable_name"');
+  });
+
+  it("renders full original parameter name alongside description inside the ? help card", () => {
+    const html = renderToStaticMarkup(
+      <ParameterHelpContent name="window_duration_ms">
+        Optional explicit physical window duration in milliseconds (overrides window_frames when &gt; 0).
+      </ParameterHelpContent>,
+    );
+    expect(html).toContain('<div class="hl-parameter-tooltip-name"><code>window_duration_ms</code></div>');
+    expect(html).toContain("Optional explicit physical window duration in milliseconds");
   });
 });

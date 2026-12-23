@@ -25,6 +25,9 @@
 .hl-inspector-parameters .hl-parameter-help:focus-visible { outline: 1px solid var(--border-focus); outline-offset: 2px; }
 .hl-parameter-tooltip { position: fixed; z-index: 12000; width: 320px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); box-sizing: border-box; overflow: visible; background: var(--overlay); border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: var(--shadow-2); color: var(--text-body); font-size: var(--fs-xs); line-height: 1.5; overflow-wrap: anywhere; white-space: pre-line; pointer-events: none; }
 .hl-parameter-tooltip-content { max-height: calc(100vh - 18px); box-sizing: border-box; overflow: auto; padding: 10px 12px; }
+.hl-parameter-tooltip-name { margin-bottom: 4px; color: var(--text); font-weight: var(--fw-semibold); overflow-wrap: anywhere; }
+.hl-parameter-tooltip-name code { font-family: var(--font-mono); font-size: var(--fs-xs); font-weight: var(--fw-semibold); color: inherit; }
+.hl-parameter-tooltip-description { color: var(--text-body); }
 .hl-parameter-tooltip-arrow { position: absolute; top: var(--parameter-arrow-y, 12px); left: -5px; width: 8px; height: 8px; box-sizing: border-box; transform: translateY(-50%) rotate(45deg); background: var(--overlay); border-left: 1px solid var(--border); border-bottom: 1px solid var(--border); }
 .hl-parameter-tooltip[data-arrow-side="right"] .hl-parameter-tooltip-arrow { left: auto; right: -5px; border: 0; border-top: 1px solid var(--border); border-right: 1px solid var(--border); }
 
