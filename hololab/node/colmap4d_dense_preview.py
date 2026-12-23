@@ -260,6 +260,140 @@ def _read_cameras_map(library, sparse: Path) -> dict[int, Any]:
     return colmap_io.read_cameras_txt(table)
 
 
+def _read_v2_image_headers_fast(
+    v2_bin: Any,
+    img_path: Path,
+    wanted_ids: set[int] | None = None,
+) -> list[
+    tuple[
+        int,
+        int,
+        str,
+        bool,
+        tuple[float, float, float, float] | None,
+        tuple[float, float, float] | None,
+        int | None,
+    ]
+]:
+    """Read v2 ``images.bin`` headers (id, camera_id, name, pose, time_ns) without decoding points2D.
+
+    A Stage 2 tracked ``images.bin`` can store millions of 2D observations (>100 MB),
+    whereas capability probing and point-map frame loading only need fixed per-image
+    headers. Falls back to ``v2_bin.read_table_file`` if private binary layout symbols
+    are unavailable (e.g. mocked SDK in tests).
+    """
+    idx_struct = getattr(v2_bin, "_INDEX_ENTRY", None)
+    img_core = getattr(v2_bin, "_IMG_CORE", None)
+    flag_pose = getattr(v2_bin, "_IMG_FLAG_HAS_POSE", None)
+    flag_time = getattr(v2_bin, "_IMG_FLAG_HAS_TIME", None)
+    flags_known = getattr(v2_bin, "_IMG_FLAGS_KNOWN", None)
+    pose_struct = getattr(v2_bin, "_POSE_STRUCT", None)
+    i64_struct = getattr(v2_bin, "_I64", None)
+    read_hdr = getattr(v2_bin, "read_table_header", None)
+    if (
+        idx_struct is None
+        or img_core is None
+        or flag_pose is None
+        or flag_time is None
+        or flags_known is None
+        or pose_struct is None
+        or i64_struct is None
+        or not callable(read_hdr)
+    ):
+        _, images_v2 = v2_bin.read_table_file(img_path, "images")
+        out = []
+        for iid, im in images_v2.items():
+            if wanted_ids is not None and int(iid) not in wanted_ids:
+                continue
+            has_pose = bool(im.has_pose and im.qvec is not None and im.tvec is not None)
+            out.append(
+                (
+                    int(im.image_id),
+                    int(im.camera_id),
+                    im.name,
+                    has_pose,
+                    tuple(im.qvec) if has_pose else None,
+                    tuple(im.tvec) if has_pose else None,
+                    int(im.time_ns) if im.time_ns is not None else None,
+                )
+            )
+        return out
+
+    header = read_hdr(img_path, "images")
+    out = []
+    with img_path.open("rb") as fh:
+        fh.seek(header.index_offset)
+        idx_bytes = header.record_count * idx_struct.size
+        idx_raw = fh.read(idx_bytes)
+        if len(idx_raw) != idx_bytes:
+            raise ValueError(f"{img_path}: truncated index block")
+        prev_id: int | None = None
+        prev_end = header.payload_offset
+        for i in range(header.record_count):
+            rid, rec_off, rec_len = idx_struct.unpack_from(idx_raw, i * idx_struct.size)
+            if prev_id is not None and rid <= prev_id:
+                raise ValueError(
+                    f"{img_path}: index record IDs must be strictly ascending "
+                    f"(got {rid} after {prev_id})"
+                )
+            if rec_off < header.payload_offset or rec_off + rec_len > header.file_size:
+                raise ValueError(f"{img_path}: index entry {i} (id={rid}) out of payload bounds")
+            if rec_off < prev_end:
+                raise ValueError(f"{img_path}: overlapping payload entry {i} (id={rid})")
+            prev_id = rid
+            prev_end = rec_off + rec_len
+            if wanted_ids is not None and rid not in wanted_ids:
+                continue
+            fh.seek(rec_off)
+            head = fh.read(min(rec_len, 512))
+            if len(head) < img_core.size:
+                raise ValueError(f"{img_path}[id={rid}]: truncated image record")
+            iid, cid, flags, reserved, name_len = img_core.unpack_from(head, 0)
+            if iid != rid:
+                raise ValueError(f"{img_path}[id={rid}]: record image_id {iid} != index id {rid}")
+            if reserved != 0 or (flags & ~flags_known):
+                raise ValueError(
+                    f"{img_path}[id={rid}]: invalid image flags 0x{flags:02x} / reserved {reserved}"
+                )
+            has_pose = bool(flags & flag_pose)
+            has_time = bool(flags & flag_time)
+            needed = (
+                img_core.size
+                + name_len
+                + (pose_struct.size if has_pose else 0)
+                + (8 if has_time else 0)
+            )
+            if needed > rec_len:
+                raise ValueError(f"{img_path}[id={rid}]: truncated image header fields")
+            if needed > len(head):
+                extra = fh.read(needed - len(head))
+                if len(extra) != needed - len(head):
+                    raise ValueError(f"{img_path}[id={rid}]: truncated image header fields")
+                head = head + extra
+            off = img_core.size
+            try:
+                name = head[off : off + name_len].decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"{img_path}[id={rid}]: invalid UTF-8 image name") from exc
+            off += name_len
+            qvec = tvec = None
+            if has_pose:
+                qw, qx, qy, qz, tx, ty, tz = pose_struct.unpack_from(head, off)
+                qvec = (qw, qx, qy, qz)
+                tvec = (tx, ty, tz)
+                off += pose_struct.size
+            time_ns = None
+            if has_time:
+                (time_ns,) = i64_struct.unpack_from(head, off)
+            out.append((int(iid), int(cid), name, has_pose, qvec, tvec, time_ns))
+        if prev_end != header.file_size:
+            raise ValueError(
+                f"{img_path}: unindexed trailing payload bytes "
+                f"({header.file_size - prev_end} bytes)"
+            )
+    return out
+
+
 def _v2_time_sidecars(sparse: Path) -> Any | None:
     """Synthesize ``colmap4d.sidecar.Sidecars`` from ``colmap4d.v2`` manifest + images.bin."""
     v2_bin = _import_optional_module("colmap4d.v2.binary")
@@ -268,8 +402,8 @@ def _v2_time_sidecars(sparse: Path) -> Any | None:
         return None
     manifest = v2_bin.read_manifest(sparse)
     img_path = v2_bin.resolve_table_path(sparse, manifest, "images")
-    _, images_v2 = v2_bin.read_table_file(img_path, "images")
-    times = {int(iid): int(im.time_ns) for iid, im in images_v2.items() if im.time_ns is not None}
+    headers = _read_v2_image_headers_fast(v2_bin, img_path)
+    times = {iid: time_ns for iid, _, _, _, _, _, time_ns in headers if time_ns is not None}
     time_meta: dict[str, Any] = {"time_unit": "ns"}
     if manifest.clock_domain is not None:
         time_meta["clock_domain"] = manifest.clock_domain
@@ -448,10 +582,23 @@ def _probe_unified_point_maps(library, sparse: Path) -> tuple[bool, dict[str, An
     return True, info, None
 
 
-def detect_dense_capabilities(library, path: Path) -> DenseCapabilities:
+def detect_dense_capabilities(
+    library,
+    path: Path,
+    *,
+    probe_dense_if_points3d: bool = True,
+) -> DenseCapabilities:
     """Detect active 3D point source without reading dense payload bodies."""
     sparse = library._directory(path)
     has_p3d, p3d_count = _has_points3d_fast(library, sparse)
+    if has_p3d and not probe_dense_if_points3d:
+        return DenseCapabilities(
+            point_source="points3d",
+            points3d_count=p3d_count,
+            has_points3d=True,
+            dense_sources=(),
+            dense_image_count=None,
+        )
     has_pm, pm_info, pm_diag = _probe_unified_point_maps(library, sparse)
 
     dense_sources = ("point_map",) if has_pm else ()
@@ -845,21 +992,16 @@ def _load_candidate_frames(
             raise RuntimeError("colmap4d.v2 SDK is not available on this compute node")
         v2_manifest = v2_bin.read_manifest(sparse)
         img_path = v2_bin.resolve_table_path(sparse, v2_manifest, "images")
-        _, imgs_v2 = v2_bin.read_table_file(img_path, "images")
-        for iid in wanted_ids:
-            im_v2 = imgs_v2.get(iid)
-            if (
-                im_v2 is not None
-                and im_v2.has_pose
-                and im_v2.qvec is not None
-                and im_v2.tvec is not None
-            ):
+        for iid, cid, name, has_pose, qvec, tvec, _time_ns in _read_v2_image_headers_fast(
+            v2_bin, img_path, wanted_ids=wanted_ids
+        ):
+            if has_pose and qvec is not None and tvec is not None:
                 images_by_id[iid] = colmap_io.Image(
-                    int(im_v2.image_id),
-                    im_v2.name,
-                    int(im_v2.camera_id),
-                    list(im_v2.qvec),
-                    list(im_v2.tvec),
+                    iid,
+                    name,
+                    cid,
+                    list(qvec),
+                    list(tvec),
                     None,
                     None,
                 )

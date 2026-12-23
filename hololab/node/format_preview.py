@@ -378,7 +378,12 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
             # Resolve active point source (standard points3D vs unified/legacy point_map)
             # upfront so 404/422/503 return clean HTTP errors before opening the NDJSON stream.
             try:
-                caps = await asyncio.to_thread(detect_dense_capabilities, library, path)
+                caps = await asyncio.to_thread(
+                    detect_dense_capabilities,
+                    library,
+                    path,
+                    probe_dense_if_points3d=False,
+                )
             except FileNotFoundError as exc:
                 raise HTTPException(404, str(exc)) from exc
             except RuntimeError as exc:
@@ -545,7 +550,15 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
             )
 
         def call():
-            caps_for_points = detect_dense_capabilities(library, path) if part == "points" else None
+            caps_for_points = (
+                detect_dense_capabilities(
+                    library,
+                    path,
+                    probe_dense_if_points3d=False,
+                )
+                if part == "points"
+                else None
+            )
             use_pm_json = (
                 caps_for_points is not None and caps_for_points.point_source == "point_map"
             )

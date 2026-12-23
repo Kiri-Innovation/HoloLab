@@ -565,3 +565,116 @@ def test_v2_track_first_streamed_points_match_tracks_and_cache_invalidation(tmp_
     assert r_stream2.status_code == 200
     chunks2 = [json.loads(line) for line in r_stream2.text.splitlines() if line.strip()]
     assert chunks2[-1]["total"] == 128
+
+
+def test_v2_preview_avoids_full_images_table_decode_for_points_and_metadata(
+    tmp_path: Path, monkeypatch
+):
+    """Stage 2 v2 models with large images.bin must not decode points2D during capability probe."""
+    from colmap4d.v2 import Point2DV2
+    from colmap4d.v2 import binary as v2_bin
+
+    model_dir = tmp_path / "stage2_heavy_images"
+    long_name = "v001/" + ("a" * 600) + ".jpg"
+    m = ModelV2(
+        manifest=ManifestV2(
+            clock_domain="hololab_clocksync_server_epoch",
+            time_convention="mid_exposure",
+            extra={"pi4_stage": "stage2_segment_track"},
+        )
+    )
+    m.add_camera(
+        CameraV2(
+            camera_id=1,
+            width=4,
+            height=4,
+            intrinsics_kind="parametric",
+            model="PINHOLE",
+            params=(4.0, 4.0, 2.0, 2.0),
+        )
+    )
+    m.add_point3d(
+        Point3DV2(
+            point3d_id=7,
+            xyz=(1.25, -0.5, 3.0),
+            rgb=(200, 100, 50),
+            error=0.1,
+            time_ns=5_000_000_000,
+            track_id=1,
+        )
+    )
+    m.add_image(
+        ImageV2(
+            image_id=1,
+            camera_id=1,
+            name=long_name,
+            registered=True,
+            qvec=(1.0, 0.0, 0.0, 0.0),
+            tvec=(0.1, 0.2, 0.3),
+            time_ns=5_000_000_000,
+            point_map_id=1,
+            points2D=[Point2DV2(x=1.0, y=2.0, point3d_id=7)],
+        )
+    )
+    write_v2_model(model_dir, m)
+
+    xyz = np.ones((4, 4, 3), dtype=np.float32) * 2.0
+    pm_rel = "point_maps/image_1.c4pm"
+    write_point_map_file(
+        model_dir / pm_rel,
+        image_id=1,
+        camera_id=1,
+        fields=("X", "Y", "Z"),
+        xyz=xyz,
+        dtype="float32",
+    )
+    write_point_maps_manifest(
+        model_dir,
+        {
+            1: PointMapMeta(
+                image_id=1,
+                camera_id=1,
+                path=pm_rel,
+                fields=("X", "Y", "Z"),
+                pixel_domain=PixelDomain.identity(4, 4, pixel_convention="integer_center"),
+                dtype="float32",
+                time_source="inherit_image",
+            )
+        },
+    )
+
+    real_read_table_file = v2_bin.read_table_file
+
+    def guarded_read_table_file(path, table, *args, **kwargs):
+        if table == "images":
+            raise AssertionError("Full images.bin table decode must not run for preview probes")
+        return real_read_table_file(path, table, *args, **kwargs)
+
+    monkeypatch.setattr(v2_bin, "read_table_file", guarded_read_table_file)
+
+    client = _make_app(tmp_path)
+
+    # part=metadata still resolves dense point_map time sync using header-only image read.
+    r_meta = client.get("/_format/colmap4d/stage2_heavy_images?part=metadata")
+    assert r_meta.status_code == 200
+    meta = r_meta.json()["result"]
+    assert meta["point_source"] == "points3d"
+    assert meta["points3d_count"] == 1
+    assert meta["dense_sources"] == ["point_map"]
+    assert meta["dense_image_count"] == 1
+    assert meta["dense_time_sync_status"] == "synchronized"
+    assert meta["dense_clock_domains"] == ["hololab_clocksync_server_epoch"]
+
+    # part=points&stream=true must skip dense probing completely when points3D is non-empty.
+    import hololab.node.colmap4d_dense_preview as dense_mod
+
+    def fail_probe(*args, **kwargs):
+        raise AssertionError("_probe_unified_point_maps must not run for part=points with points3D")
+
+    monkeypatch.setattr(dense_mod, "_probe_unified_point_maps", fail_probe)
+    r_pts = client.get("/_format/colmap4d/stage2_heavy_images?part=points&stream=true&budget=100")
+    assert r_pts.status_code == 200
+    chunks = [json.loads(line) for line in r_pts.text.splitlines() if line.strip()]
+    assert chunks[-1]["done"] is True
+    assert chunks[-1]["shown"] == 1
+    assert chunks[-1]["total"] == 1
