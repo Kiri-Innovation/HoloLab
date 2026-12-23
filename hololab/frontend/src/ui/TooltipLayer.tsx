@@ -6,6 +6,13 @@ import { tooltipGeometry } from "./tooltipGeometry";
 
 import { CONNECTION_TOOLTIP_EVENT, type ConnectionTooltip } from "./connectionTooltip";
 
+export function isTooltipTargetTruncated(target: Pick<HTMLElement, "scrollWidth" | "clientWidth" | "scrollHeight" | "clientHeight">): boolean {
+  return target.scrollWidth > target.clientWidth || target.scrollHeight > target.clientHeight;
+}
+
+const shouldSuppressForTruncation = (target: HTMLElement) =>
+  target.dataset.tooltipWhenTruncated === "true" && !isTooltipTargetTruncated(target);
+
 const readContent = (target: HTMLElement) => ({ afterTitle: target.dataset.tooltipAfterTitle, afterDeclared: target.dataset.tooltipAfterDeclared, afterActual: target.dataset.tooltipAfterActual, typeName: target.dataset.tooltipType, declared: target.dataset.tooltipDeclared, actual: target.dataset.tooltipActual, text: target.dataset.tooltip ?? "",
   status: target.dataset.tooltipStatus, reason: target.dataset.tooltipReason, action: target.dataset.tooltipAction,
   title: target.dataset.tooltipTitle, version: target.dataset.tooltipVersion, device: target.dataset.tooltipDevice });
@@ -35,7 +42,7 @@ export function TooltipLayer() {
     const show = (target: HTMLElement, delay: number) => {
       hide();
       const display = () => {
-        if (pointerDown || !target.isConnected || !target.dataset.tooltip) return;
+        if (pointerDown || !target.isConnected || !target.dataset.tooltip || shouldSuppressForTruncation(target)) return;
         setTip({ target, ...readContent(target) });
       };
       if (delay) timer = setTimeout(display, delay);
@@ -102,7 +109,7 @@ export function TooltipLayer() {
       // Playback may end, or a toggle may change while focus/hover stays put.
       const content = readContent(tip.target);
       if (!connectionTip) {
-        if (!content.text) { setTip(null); return; }
+        if (!content.text || shouldSuppressForTruncation(tip.target)) { setTip(null); return; }
         if (content.afterTitle !== tip.afterTitle || content.afterDeclared !== tip.afterDeclared || content.afterActual !== tip.afterActual || content.typeName !== tip.typeName || content.declared !== tip.declared || content.actual !== tip.actual || content.text !== tip.text || content.title !== tip.title || content.version !== tip.version || content.device !== tip.device || content.status !== tip.status || content.reason !== tip.reason || content.action !== tip.action) { setTip({ target: tip.target, ...content }); return; }
       }
       const matrix = viewport ? new DOMMatrixReadOnly(getComputedStyle(viewport).transform) : null;

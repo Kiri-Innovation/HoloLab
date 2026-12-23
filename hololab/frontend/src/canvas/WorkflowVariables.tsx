@@ -108,7 +108,7 @@ export function WorkflowVariables({ variables, values, browseNodeFor, onChange, 
           const local = Object.hasOwn(values, key);
           const effective = local ? values[key] : variable.default;
           return <li className="hl-variable-list-row" key={key}>
-            <strong title={key}>{key}</strong>
+            <strong data-tooltip={key} data-tooltip-when-truncated="true" data-tooltip-delay="150" data-tooltip-align="left">{key}</strong>
             <span className="hl-evidence-muted">{variable.type}</span>
             <div className="hl-variable-inline-value" data-value-source={local ? "local" : "default"}
               title={local ? "本地覆盖值" : "继承共享默认值"}>

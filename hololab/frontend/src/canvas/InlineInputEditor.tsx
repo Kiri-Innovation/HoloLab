@@ -71,7 +71,7 @@ function InlineInputField({
         >
           <InputSourceIcon source={source} />
         </button>
-        <code>{name}</code>
+        <code data-tooltip={name} data-tooltip-when-truncated="true" data-tooltip-delay="150" data-tooltip-align="left">{name}</code>
       </div>
       {editable && expanded && (
         <div id={controlsId} className={`hl-inspector-input-controls${array || vector ? ' hl-inspector-input-controls--wide' : ''}`}>

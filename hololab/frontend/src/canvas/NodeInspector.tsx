@@ -334,8 +334,10 @@ export function NodeInspector({
 }
 
 function ParameterLabel({ name, type, optional }: { name: string; type: string; optional?: boolean }) {
-  return <div style={LABEL} title={`${name}${optional ? " · optional" : ""}`}>
-    <code>{name}</code><span className="hl-parameter-type" title={type}>{type}</span>
+  const fullName = `${name}${optional ? " · optional" : ""}`;
+  return <div style={LABEL}>
+    <code data-tooltip={fullName} data-tooltip-when-truncated="true" data-tooltip-delay="150" data-tooltip-align="left">{name}</code>
+    <span className="hl-parameter-type" data-tooltip={type} data-tooltip-when-truncated="true" data-tooltip-delay="150">{type}</span>
   </div>;
 }
 

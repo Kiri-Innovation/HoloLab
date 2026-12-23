@@ -64,7 +64,10 @@ export function PinnedParameters({ id, data, wheelOwner = "local" }: {
         onBindingChange={context.onBindingChange ? variable => context.onBindingChange?.(id, name, variable) : undefined}
         onChange={patch => context.onParamsChange?.(id, patch)} />;
       return <div className="hl-inspector-field" key={name}>
-      <div className="hl-pinned-label" title={`${label} · ${type}`}><code>{label}</code><span className="hl-parameter-type">{type}</span></div>
+      <div className="hl-pinned-label">
+        <code data-tooltip={label} data-tooltip-when-truncated="true" data-tooltip-delay="150" data-tooltip-align="left">{label}</code>
+        <span className="hl-parameter-type" data-tooltip={type} data-tooltip-when-truncated="true" data-tooltip-delay="150">{type}</span>
+      </div>
       {data.readOnly ? <div className="hl-pinned-readonly" aria-label={`${label} (read only)`}>
         {names.map(key => {
           const value = Object.prototype.hasOwnProperty.call(editable, key) ? editable[key] : data.pack.params[key]?.default;
