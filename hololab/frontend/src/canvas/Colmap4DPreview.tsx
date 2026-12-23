@@ -12,6 +12,7 @@ import {
 import {
   loadColmap4dMetadata,
   loadColmap4dPayload,
+  loadColmap4dTracks,
   parseColmap4dTimeMeta,
   streamColmap4dPoints,
 } from './colmap4dPayload';
@@ -79,6 +80,7 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
   const handshakenRef = useRef(false);
   const onTimeWindowRef = useRef<(win: TimeWindowState) => void>(() => {});
   const onRequestImageRef = useRef<(name: string) => void>(() => {});
+  const onRequestTracksRef = useRef<() => void>(() => {});
   const activateRef = useRef(activate);
   activateRef.current = activate;
   const retryPointsRef = useRef<() => void>(() => {});
@@ -120,6 +122,10 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
       if (data.type === 'colmap-request-image') {
         const name = typeof data.name === 'string' ? data.name : '';
         if (name) onRequestImageRef.current(name);
+        return;
+      }
+      if (data.type === 'colmap-request-tracks') {
+        onRequestTracksRef.current();
         return;
       }
       if (data.type === 'colmap-view-mode') {
@@ -199,6 +205,9 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
     let pendingThumbBatch: Array<{name: string; blob: Blob}> = [];
     let flushTimer: number | null = null;
     let pointsAbort: AbortController | null = null;
+    let tracksLoaded = false;
+    let tracksInFlight = false;
+    let modelTracksCount = 0;
 
     const flushThumbs = () => {
       if (flushTimer !== null) {
@@ -258,6 +267,43 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
     };
 
     onRequestImageRef.current = fetchOnDemandThumb;
+
+    const fetchOnDemandTracks = () => {
+      if (!alive || abort.signal.aborted || tracksLoaded || tracksInFlight || modelTracksCount <= 0) {
+        return;
+      }
+      tracksInFlight = true;
+      void loadColmap4dTracks(baseUrl, abort.signal, cache)
+        .then((res) => {
+          if (!alive || abort.signal.aborted) return;
+          tracksLoaded = true;
+          postToViewer({
+            type: 'colmap-append-tracks',
+            files: res.files,
+            meta: {
+              totalTracks: res.totalTracks,
+              shownTracks: res.shownTracks,
+              segmentRunCount: res.segmentRunCount,
+              totalVertices: res.totalVertices,
+              shownVertices: res.shownVertices,
+              gapThresholdNs: res.gapThresholdNs,
+              brokenGapCount: res.brokenGapCount,
+              sampled: res.sampled,
+            },
+          });
+        })
+        .catch(() => {
+          // Notify viewer that track load finished without data so loading indicator clears cleanly.
+          if (alive && !abort.signal.aborted) {
+            postToViewer({type: 'colmap-tracks-error'});
+          }
+        })
+        .finally(() => {
+          tracksInFlight = false;
+        });
+    };
+
+    onRequestTracksRef.current = fetchOnDemandTracks;
 
     const pumpThumbs = () => {
       if (!alive || abort.signal.aborted || camsOnly || !imagesUrl || timedItems.length === 0 || thumbsHaltedForMissingDir) {
@@ -386,6 +432,7 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
         if (!alive || abort.signal.aborted) return;
         const timeMeta = await parseColmap4dTimeMeta(p.files);
         if (!alive || abort.signal.aborted) return;
+        modelTracksCount = typeof timeMeta?.tracks_count === 'number' ? timeMeta.tracks_count : 0;
 
         const isUnposed = Boolean(
           timeMeta &&
@@ -456,6 +503,7 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
       abort.abort();
       pointsAbort?.abort();
       onRequestImageRef.current = () => {};
+      onRequestTracksRef.current = () => {};
       if (flushTimer !== null) window.clearTimeout(flushTimer);
     };
   }, [baseUrl, imagesUrl, camsOnly, refreshToken, retry]);

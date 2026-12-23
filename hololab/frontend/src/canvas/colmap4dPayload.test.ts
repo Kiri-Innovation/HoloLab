@@ -3,6 +3,7 @@ import {
   colmap4dRequestUrl,
   loadColmap4dMetadata,
   loadColmap4dPayload,
+  loadColmap4dTracks,
   streamColmap4dPoints,
 } from './colmap4dPayload';
 const base = '/proxy/node/w/workflow/j/job/colmap4d/sparse/0';
@@ -178,4 +179,33 @@ test('reads unified point_map metadata capabilities and streams point_map chunks
   });
   expect(res).toEqual({total: 44236800, shown: 200000});
   expect(seen).toEqual([10000, 200000]);
+});
+
+test('loads authoritative colmap4d tracks payload via part=tracks', async () => {
+  expect(colmap4dRequestUrl(base, 'tracks', {budget: 200000}))
+    .toBe('/proxy/node/_format/colmap4d/w/workflow/j/job/colmap4d/sparse/0?part=tracks&budget=200000');
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    format: 'colmap4d',
+    part: 'tracks',
+    result: {
+      files: [{name: 'tracks_preview.bin', base64: btoa('C4TP0001')}],
+      total_tracks: 1273,
+      shown_tracks: 1273,
+      total_vertices: 192995,
+      shown_vertices: 192923,
+      segment_run_count: 1406,
+      gap_threshold_ns: 35271159,
+      broken_gap_count: 205,
+      missing_point_refs: 0,
+      untimed_skipped: 0,
+      sampled: false,
+    },
+  })));
+  const tracks = await loadColmap4dTracks(base, new AbortController().signal, undefined, 200000);
+  expect(tracks.totalTracks).toBe(1273);
+  expect(tracks.shownTracks).toBe(1273);
+  expect(tracks.segmentRunCount).toBe(1406);
+  expect(tracks.brokenGapCount).toBe(205);
+  expect(tracks.sampled).toBe(false);
+  expect(await tracks.files[0].blob.text()).toBe('C4TP0001');
 });

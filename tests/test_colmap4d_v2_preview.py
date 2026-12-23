@@ -364,3 +364,73 @@ def test_v2_five_table_sensors_custom_paths_and_cache_invalidation(tmp_path: Pat
     r_meta2 = client.get("/_format/colmap4d/five_table_posed?part=metadata")
     assert r_meta2.status_code == 200
     assert r_meta2.json()["result"]["sensors_count"] == 3
+
+
+def test_v2_tracks_endpoint_caching_and_invalidation(tmp_path: Path):
+    model_dir = tmp_path / "tracked_v2"
+    m = ModelV2(manifest=ManifestV2(clock_domain="cam_clock", time_convention="mid_exposure"))
+    m.add_camera(
+        CameraV2(
+            camera_id=1,
+            width=640,
+            height=480,
+            intrinsics_kind="parametric",
+            model="PINHOLE",
+            params=(500.0, 500.0, 320.0, 240.0),
+        )
+    )
+    m.add_image(
+        ImageV2(
+            image_id=1,
+            camera_id=1,
+            name="f0.jpg",
+            registered=True,
+            qvec=(1.0, 0.0, 0.0, 0.0),
+            tvec=(0.0, 0.0, 0.0),
+            time_ns=1_000_000_000,
+        )
+    )
+    for i in range(3):
+        m.add_point3d(
+            Point3DV2(
+                point3d_id=10 + i,
+                xyz=(float(i), 0.0, 2.0),
+                rgb=(100, 150, 200),
+                error=0.1,
+                time_ns=1_000_000_000 + i * 10_000_000,
+                track_id=5,
+            )
+        )
+    write_v2_model(model_dir, m)
+
+    client = _make_app(tmp_path)
+    r1 = client.get("/_format/colmap4d/tracked_v2?part=tracks")
+    assert r1.status_code == 200
+    body = r1.json()
+    assert body["format"] == "colmap4d"
+    assert body["part"] == "tracks"
+    res = body["result"]
+    assert res["total_tracks"] == 1
+    assert res["shown_tracks"] == 1
+    assert res["segment_run_count"] == 1
+    assert res["shown_vertices"] == 3
+    raw = _decode_wire_file(res["files"], "tracks_preview.bin")
+    assert raw[:8] == b"C4TP0001"
+
+    # Mutate tracks/points -> FormatPreviewCache must invalidate and reflect 2 tracks
+    for i in range(2):
+        m.add_point3d(
+            Point3DV2(
+                point3d_id=20 + i,
+                xyz=(0.0, float(i), 3.0),
+                rgb=(220, 80, 40),
+                error=0.1,
+                time_ns=1_000_000_000 + i * 10_000_000,
+                track_id=6,
+            )
+        )
+    write_v2_model(model_dir, m, overwrite=True)
+    r2 = client.get("/_format/colmap4d/tracked_v2?part=tracks")
+    assert r2.status_code == 200
+    assert r2.json()["result"]["total_tracks"] == 2
+    assert r2.json()["result"]["shown_vertices"] == 5

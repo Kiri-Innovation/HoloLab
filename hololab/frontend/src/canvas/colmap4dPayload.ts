@@ -132,7 +132,7 @@ function decodeWireFiles(files: WireFile[]) {
 }
 export function colmap4dRequestUrl(
   proxyUrl: string,
-  part: 'metadata' | 'cameras' | 'points',
+  part: 'metadata' | 'cameras' | 'points' | 'tracks',
   params?: Record<string, string | number | boolean | undefined>,
 ) {
   const path = colmap4dUrl(proxyUrl);
@@ -148,7 +148,7 @@ export function colmap4dRequestUrl(
 }
 async function request<T>(
   proxyUrl: string,
-  part: 'metadata' | 'cameras' | 'points',
+  part: 'metadata' | 'cameras' | 'points' | 'tracks',
   signal: AbortSignal,
   cache?: RequestCache,
   params?: Record<string, string | number | boolean | undefined>,
@@ -164,6 +164,47 @@ async function request<T>(
 }
 export function loadColmap4dMetadata(proxyUrl: string, signal: AbortSignal, cache?: RequestCache) {
   return request<ComponentSizes>(proxyUrl, 'metadata', signal, cache);
+}
+export interface Colmap4dTracksPayload {
+  files: {name: string; blob: Blob}[];
+  totalTracks: number;
+  shownTracks: number;
+  segmentRunCount: number;
+  totalVertices: number;
+  shownVertices: number;
+  gapThresholdNs: number;
+  brokenGapCount: number;
+  sampled: boolean;
+}
+interface WireTracksPreview {
+  files: WireFile[];
+  total_tracks: number;
+  shown_tracks: number;
+  segment_run_count: number;
+  total_vertices: number;
+  shown_vertices: number;
+  gap_threshold_ns: number;
+  broken_gap_count: number;
+  sampled: boolean;
+}
+export async function loadColmap4dTracks(
+  proxyUrl: string,
+  signal: AbortSignal,
+  cache?: RequestCache,
+  budget = 200_000,
+): Promise<Colmap4dTracksPayload> {
+  const p = await request<WireTracksPreview>(proxyUrl, 'tracks', signal, cache, {budget});
+  return {
+    files: decodeWireFiles(p.files),
+    totalTracks: p.total_tracks ?? 0,
+    shownTracks: p.shown_tracks ?? 0,
+    segmentRunCount: p.segment_run_count ?? 0,
+    totalVertices: p.total_vertices ?? 0,
+    shownVertices: p.shown_vertices ?? 0,
+    gapThresholdNs: p.gap_threshold_ns ?? 0,
+    brokenGapCount: p.broken_gap_count ?? 0,
+    sampled: Boolean(p.sampled),
+  };
 }
 export async function loadColmap4dPayload(proxyUrl: string, part: 'cameras' | 'points', signal: AbortSignal, cache?: RequestCache) {
   const p = await request<WirePreview>(proxyUrl, part, signal, cache);

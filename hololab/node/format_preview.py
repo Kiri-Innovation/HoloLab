@@ -326,7 +326,7 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
     @app.get("/_format/colmap4d/{sub:path}")
     async def colmap4d_preview(
         sub: str,
-        part: Literal["metadata", "cameras", "points"] = "metadata",
+        part: Literal["metadata", "cameras", "points", "tracks"] = "metadata",
         budget: int = Query(default=200_000, ge=1, le=200_000),
         offset: int = Query(default=0, ge=0, le=1_000_000_000),
         limit: int | None = Query(default=None, ge=1, le=200_000),
@@ -555,6 +555,13 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
                     result["dense_time_sync_status"] = caps.dense_time_sync_status
                     result["dense_clock_domains"] = list(caps.dense_clock_domains)
                     result["dense_diagnostic"] = caps.dense_diagnostic
+                elif part == "tracks":
+                    trk = library.preview_tracks(path, budget=budget)
+                    result = asdict(trk)
+                    result["files"] = [
+                        {"name": name, "base64": base64.b64encode(data).decode("ascii")}
+                        for name, data in result["files"].items()
+                    ]
                 elif part == "points" and use_pm_json:
                     result = build_point_map_preview_json(
                         library,
