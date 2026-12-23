@@ -95,7 +95,7 @@ test("Command mouse scrub links only opted-in timelines within its canvas", asyn
   if (pi4Assets) {
     await page.route("**/timeline-fixture/pi4/*", async route => {
       const file = new URL(route.request().url()).pathname.split("/").at(-1);
-      if (!file || !["index.html", "preview.css", "preview.js"].includes(file)) return route.abort();
+      if (!file || !["index.html", "preview.css", "preview.js", "orbit-control.js"].includes(file)) return route.abort();
       const contentType = file.endsWith(".js") ? "text/javascript" : file.endsWith(".css") ? "text/css" : "text/html";
       const body = await readFile(join(pi4Assets, file));
       return route.fulfill({ body, contentType });

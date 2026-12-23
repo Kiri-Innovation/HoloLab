@@ -1,3 +1,14 @@
+import {
+  DEFAULT_FOCUS_DURATION_MS,
+  DEFAULT_MAX_ORBIT_RADIUS,
+  DEFAULT_MIN_FOCUS_DISTANCE,
+  DEFAULT_MIN_ORBIT_RADIUS,
+  computeOrbitFocusGoal,
+  pickVisiblePi4Point,
+  stepOrbitFocusTransition,
+  stepOrbitForwardBackward,
+} from "./orbit-control.js";
+
 const byId = (id) => document.getElementById(id);
 const canvas = byId("point-cloud");
 const status = byId("viewer-status");
@@ -136,9 +147,11 @@ function makeRenderer() {
   const position = gl.getAttribLocation(program, "position");
   const color = gl.getAttribLocation(program, "color");
   const viewportLimits = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
+  const pointSizeRange = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE);
+  const maxPointSize = pointSizeRange?.[1] > 0 ? pointSizeRange[1] : 1024;
   const maxSide = Math.min(4096, gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
   const maxPixels = 4 * 1024 * 1024;
-  let pixelRatio, aspect;
+  let pixelRatio, aspect = 1;
   const lineBuffer = gl.createBuffer();
   const sceneBuffers = [];
   function buffer(data) {
@@ -205,6 +218,15 @@ function makeRenderer() {
       gl.vertexAttrib3fv(color, rgb);
       gl.drawArrays(gl.LINES, 0, vertices.length / 3);
     },
+    viewportMetrics() {
+      return {
+        fbWidth: gl.drawingBufferWidth || canvas.width,
+        fbHeight: gl.drawingBufferHeight || canvas.height,
+        aspect,
+        verticalProjection,
+        maxPointSize,
+      };
+    },
   };
 }
 
@@ -215,8 +237,105 @@ let frame = 0;
 let playing = false;
 let animation = 0;
 let target, distance, yaw, pitch, orbitBasis;
+let focusTransition = null;
+let focusFrame = null;
+const DRAG_THRESHOLD_PX = 5;
+const RECENT_DRAG_WINDOW_MS = 250;
+let lastDragAt = -Infinity;
+
+function orbitOrientation() {
+  const offset = add(
+    scale(orbitBasis.outward, Math.cos(yaw) * Math.cos(pitch)),
+    add(scale(orbitBasis.right, Math.sin(yaw) * Math.cos(pitch)), scale(orbitBasis.up, Math.sin(pitch))),
+  );
+  const forward = scale(offset, -1);
+  const right = unit(cross(forward, orbitBasis.up));
+  return { offset, right, up: cross(right, forward), forward };
+}
+
+function cancelFocusTransition(syncTargetToCamera = true) {
+  if (!focusTransition) return false;
+  const active = focusTransition;
+  focusTransition = null;
+  if (focusFrame !== null) {
+    cancelAnimationFrame(focusFrame);
+    focusFrame = null;
+  }
+  if (syncTargetToCamera && orbitBasis) {
+    const { forward } = orbitOrientation();
+    target = add(active.currentPos, scale(forward, distance));
+  }
+  return true;
+}
+
+function tickFocusTransition(now) {
+  focusFrame = null;
+  if (!scene || !focusTransition) return;
+  const step = stepOrbitFocusTransition(focusTransition, 0, now);
+  if (!step) {
+    focusTransition = null;
+    return;
+  }
+  focusTransition.elapsedMs = step.elapsedMs;
+  focusTransition.currentPos = step.position;
+  if (step.done) {
+    target = [...focusTransition.target];
+    distance = focusTransition.orbitRadius;
+    focusTransition = null;
+  }
+  render();
+  if (focusTransition) {
+    focusFrame = requestAnimationFrame(tickFocusTransition);
+  }
+}
+
+function startOrbitFocusTransition(hitPoint, durationMs = DEFAULT_FOCUS_DURATION_MS) {
+  const cam = cameraForTranslation();
+  const goal = computeOrbitFocusGoal(
+    cam.eye,
+    cam.forward,
+    hitPoint,
+    DEFAULT_MIN_FOCUS_DISTANCE,
+    DEFAULT_MAX_ORBIT_RADIUS,
+  );
+  if (!goal) return false;
+
+  // Immediately update orbit target and distance to the picked hit point.
+  target = [...goal.target];
+  distance = goal.orbitRadius;
+
+  const moveDist = Math.hypot(
+    goal.endPos[0] - goal.startPos[0],
+    goal.endPos[1] - goal.startPos[1],
+    goal.endPos[2] - goal.startPos[2],
+  );
+  if (focusFrame !== null) {
+    cancelAnimationFrame(focusFrame);
+    focusFrame = null;
+  }
+  if (moveDist < 1e-6) {
+    focusTransition = null;
+    render();
+    return true;
+  }
+
+  focusTransition = {
+    startPos: goal.startPos,
+    endPos: goal.endPos,
+    currentPos: [...goal.startPos],
+    target: goal.target,
+    orbitRadius: goal.orbitRadius,
+    startedAt: performance.now(),
+    elapsedMs: 0,
+    durationMs: durationMs > 0 ? durationMs : DEFAULT_FOCUS_DURATION_MS,
+  };
+  render();
+  focusFrame = requestAnimationFrame(tickFocusTransition);
+  return true;
+}
 
 function resetOrbit() {
+  cancelFocusTransition(false);
   const bounds = scene.manifest.viewBounds ?? scene.manifest.bounds;
   target = scale(add(bounds.min, bounds.max), 0.5);
   distance = Math.max(0.1, Math.hypot(...subtract(bounds.max, bounds.min)) * 1.5);
@@ -228,13 +347,9 @@ function resetOrbit() {
 }
 
 function orbitCamera() {
-  const offset = add(
-    scale(orbitBasis.outward, Math.cos(yaw) * Math.cos(pitch)),
-    add(scale(orbitBasis.right, Math.sin(yaw) * Math.cos(pitch)), scale(orbitBasis.up, Math.sin(pitch))),
-  );
-  const forward = scale(offset, -1);
-  const right = unit(cross(forward, orbitBasis.up));
-  return { eye: add(target, scale(offset, distance)), right, up: cross(right, forward), forward };
+  const { offset, right, up, forward } = orbitOrientation();
+  const eye = focusTransition ? focusTransition.currentPos : add(target, scale(offset, distance));
+  return { eye, right, up, forward };
 }
 
 function cameraPoint(frameIndex, corner) {
@@ -253,6 +368,7 @@ function capturedCamera(index) {
 }
 
 function cameraForTranslation() {
+  cancelFocusTransition(true);
   if (follow.getAttribute("aria-pressed") === "false") return orbitCamera();
   const camera = capturedCamera(frame);
   const { eye, right, up, forward } = camera;
@@ -261,6 +377,26 @@ function cameraForTranslation() {
   target = add(eye, scale(forward, distance));
   follow.setAttribute("aria-pressed", "false");
   return camera;
+}
+
+function currentPointDiameter() {
+  return pointDiameterUnit * pointSizeMultiplier * pointSize.valueAsNumber * (scene.manifest.pointScale ?? 1);
+}
+
+function visiblePointLayers() {
+  const diameter = currentPointDiameter();
+  const result = [];
+  if (layers[0].checked && scene.manifest.points > 0) {
+    result.push({ positions: scene.xyz, start: 0, count: scene.manifest.points, worldDiameter: diameter });
+  }
+  if (layers[1].checked) {
+    const start = scene.offsets[frame];
+    const count = scene.offsets[frame + 1] - start;
+    if (count > 0) {
+      result.push({ positions: scene.frameXYZ, start, count, worldDiameter: diameter * 1.3 });
+    }
+  }
+  return result;
 }
 
 function trackLines() {
@@ -295,7 +431,7 @@ function cameraLines() {
 function render() {
   if (!scene) return;
   renderer.begin(follow.getAttribute("aria-pressed") === "true" ? capturedCamera(frame) : orbitCamera());
-  const diameter = pointDiameterUnit * pointSizeMultiplier * pointSize.valueAsNumber * (scene.manifest.pointScale ?? 1);
+  const diameter = currentPointDiameter();
   if (layers[0].checked) renderer.points(scene.cloudBuffers, 0, scene.manifest.points, diameter);
   if (layers[1].checked) {
     const start = scene.offsets[frame];
@@ -304,6 +440,25 @@ function render() {
   if (layers[2].checked) renderer.lines(trackLines(), [0.98, 0.55, 0.25]);
   if (layers[3].checked) renderer.lines(cameraLines(), [0.42, 0.82, 1]);
 }
+
+canvas.__holoOrbitState = () => {
+  if (!scene || !orbitBasis || !target) return null;
+  const isFollow = follow.getAttribute("aria-pressed") === "true";
+  const cam = isFollow ? capturedCamera(frame) : orbitCamera();
+  return {
+    target: [...target],
+    distance,
+    position: [...cam.eye],
+    forward: [...cam.forward],
+    right: [...cam.right],
+    up: [...cam.up],
+    yaw,
+    pitch,
+    follow: isFollow,
+    frame,
+    transitioning: focusTransition !== null,
+  };
+};
 
 function setFrame(value) {
   frame = Math.max(0, Math.min(scene.manifest.frames - 1, value));
@@ -374,6 +529,7 @@ pointSize.addEventListener("input", () => {
 for (const layer of layers) layer.addEventListener("change", render);
 reset.addEventListener("click", () => { resetOrbit(); render(); });
 follow.addEventListener("click", () => {
+  cancelFocusTransition(true);
   follow.setAttribute("aria-pressed", String(follow.getAttribute("aria-pressed") !== "true"));
   render();
 });
@@ -452,7 +608,16 @@ function canvasInteractive() {
 let drag;
 canvas.addEventListener("pointerdown", (event) => {
   if (!canvasInteractive() || drag || (event.button !== 0 && event.button !== 2)) return;
-  drag = { id: event.pointerId, button: event.button, x: event.clientX, y: event.clientY };
+  cancelFocusTransition(true);
+  drag = {
+    id: event.pointerId,
+    button: event.button,
+    x: event.clientX,
+    y: event.clientY,
+    startX: event.clientX,
+    startY: event.clientY,
+    dragged: false,
+  };
   canvas.focus({ preventScroll: true });
   canvas.setPointerCapture(event.pointerId);
 });
@@ -464,11 +629,17 @@ canvas.addEventListener("pointermove", (event) => {
     drag = null;
     return;
   }
+  if (Math.abs(event.clientX - drag.startX) > DRAG_THRESHOLD_PX ||
+      Math.abs(event.clientY - drag.startY) > DRAG_THRESHOLD_PX) {
+    drag.dragged = true;
+    lastDragAt = performance.now();
+  }
   const dx = event.clientX - drag.x;
   const dy = event.clientY - drag.y;
   drag.x = event.clientX;
   drag.y = event.clientY;
   if (!dx && !dy) return;
+  cancelFocusTransition(true);
   if (drag.button === 2 || event.shiftKey) {
     const { right, up } = cameraForTranslation();
     const step = distance / Math.max(1, canvas.clientHeight);
@@ -485,18 +656,35 @@ for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
     if (drag?.id === event.pointerId) drag = null;
   });
 }
+canvas.addEventListener("dblclick", (event) => {
+  if (event.target !== canvas || event.button !== 0 || event.defaultPrevented || !canvasInteractive() || !renderer) return;
+  if (drag?.dragged || (performance.now() - lastDragAt) < RECENT_DRAG_WINDOW_MS) return;
+  const activeCamera = follow.getAttribute("aria-pressed") === "true" ? capturedCamera(frame) : orbitCamera();
+  const rect = canvas.getBoundingClientRect();
+  const hit = pickVisiblePi4Point(
+    visiblePointLayers(),
+    event.clientX,
+    event.clientY,
+    activeCamera,
+    { rect, ...renderer.viewportMetrics() },
+  );
+  if (!hit) return;
+  event.preventDefault();
+  startOrbitFocusTransition(hit.point);
+});
 canvas.addEventListener("contextmenu", (event) => {
   if (canvasInteractive()) event.preventDefault();
 });
 canvas.addEventListener("wheel", (event) => {
   if (!scene) return;
   event.preventDefault();
+  cancelFocusTransition(true);
   follow.setAttribute("aria-pressed", "false");
   const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1);
-  distance = Math.max(0.015, Math.min(250, distance * Math.exp(delta * 0.001)));
+  distance = Math.max(DEFAULT_MIN_FOCUS_DISTANCE, Math.min(DEFAULT_MAX_ORBIT_RADIUS, distance * Math.exp(delta * 0.001)));
   render();
 }, { passive: false });
-const movementCodes = new Set(["KeyW", "KeyA", "KeyS", "KeyD"]);
+const movementCodes = new Set(["KeyW", "KeyA", "KeyS", "KeyD", "ArrowUp", "ArrowDown"]);
 const movementKeys = new Set();
 let movementFrame = null;
 let movementTime = 0;
@@ -512,7 +700,8 @@ function stopMovement() {
 }
 
 function scheduleMovement() {
-  const front = Number(movementKeys.has("KeyW")) - Number(movementKeys.has("KeyS"));
+  const front = Number(movementKeys.has("KeyW") || movementKeys.has("ArrowUp"))
+              - Number(movementKeys.has("KeyS") || movementKeys.has("ArrowDown"));
   const side = Number(movementKeys.has("KeyD")) - Number(movementKeys.has("KeyA"));
   if (!front && !side) {
     cancelAnimationFrame(movementFrame);
@@ -526,20 +715,45 @@ function scheduleMovement() {
 function moveCamera(now) {
   movementFrame = null;
   if (!canMoveWithKeys()) return stopMovement();
-  const front = Number(movementKeys.has("KeyW")) - Number(movementKeys.has("KeyS"));
+  const front = Number(movementKeys.has("KeyW") || movementKeys.has("ArrowUp"))
+              - Number(movementKeys.has("KeyS") || movementKeys.has("ArrowDown"));
   const side = Number(movementKeys.has("KeyD")) - Number(movementKeys.has("KeyA"));
+  if (!front && !side) return;
   const elapsed = Math.max(0, Math.min(0.05, (now - movementTime) / 1000));
   movementTime = now;
-  const { forward, right } = cameraForTranslation();
-  const direction = unit(add(scale(forward, front), scale(right, side)));
-  target = add(target, scale(direction, elapsed * distance * 0.8));
+  const cam = cameraForTranslation();
+  const baseSpeed = Math.max(DEFAULT_MIN_FOCUS_DISTANCE, distance) * 0.8;
+  const norm = front && side ? Math.SQRT1_2 : 1;
+  const stepDist = elapsed * baseSpeed * norm;
+  if (front) {
+    const res = stepOrbitForwardBackward({
+      position: cam.eye,
+      target,
+      forward: cam.forward,
+      distance,
+      step: front * stepDist,
+      minOrbitRadius: DEFAULT_MIN_ORBIT_RADIUS,
+      maxOrbitRadius: DEFAULT_MAX_ORBIT_RADIUS,
+      hardMinDistance: DEFAULT_MIN_FOCUS_DISTANCE,
+    });
+    if (res) {
+      target = res.target;
+      distance = res.distance;
+    }
+  }
+  if (side) {
+    target = add(target, scale(cam.right, side * stepDist));
+  }
   render();
   movementFrame = requestAnimationFrame(moveCamera);
 }
 
 canvas.addEventListener("blur", stopMovement);
 window.addEventListener("blur", stopMovement);
-window.addEventListener("pagehide", stopMovement);
+window.addEventListener("pagehide", () => {
+  stopMovement();
+  cancelFocusTransition(false);
+});
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) stopMovement();
 });
@@ -554,6 +768,7 @@ canvas.addEventListener("keydown", (event) => {
   if (movementCodes.has(event.code)) {
     if (!canMoveWithKeys()) return;
     event.preventDefault();
+    cancelFocusTransition(true);
     if (!event.repeat) {
       movementKeys.add(event.code);
       scheduleMovement();
@@ -586,6 +801,7 @@ window.addEventListener("message", async (event) => {
   const { signal } = controller;
   pause();
   stopMovement();
+  cancelFocusTransition(false);
   scene = null;
   const controls = [play, timeline, reset, follow];
   for (const control of controls) control.disabled = true;
