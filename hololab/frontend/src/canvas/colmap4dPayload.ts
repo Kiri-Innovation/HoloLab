@@ -165,10 +165,16 @@ async function request<T>(
 export function loadColmap4dMetadata(proxyUrl: string, signal: AbortSignal, cache?: RequestCache) {
   return request<ComponentSizes>(proxyUrl, 'metadata', signal, cache);
 }
+export const DEFAULT_MAX_TRACKS = 1000;
+export type Colmap4dTracksMode = 'sampled' | 'all';
+
 export interface Colmap4dTracksPayload {
   files: {name: string; blob: Blob}[];
+  mode: Colmap4dTracksMode;
+  maxTracks: number | null;
   totalTracks: number;
   shownTracks: number;
+  selectedTracks: number;
   segmentRunCount: number;
   totalVertices: number;
   shownVertices: number;
@@ -178,8 +184,11 @@ export interface Colmap4dTracksPayload {
 }
 interface WireTracksPreview {
   files: WireFile[];
+  mode?: Colmap4dTracksMode;
+  max_tracks?: number | null;
   total_tracks: number;
   shown_tracks: number;
+  selected_tracks?: number;
   segment_run_count: number;
   total_vertices: number;
   shown_vertices: number;
@@ -187,23 +196,127 @@ interface WireTracksPreview {
   broken_gap_count: number;
   sampled: boolean;
 }
+export interface LoadColmap4dTracksOptions {
+  mode?: Colmap4dTracksMode;
+  maxTracks?: number;
+  raw?: boolean;
+  budget?: number;
+}
+function parseTracksPreviewHeader(buf: ArrayBuffer) {
+  if (buf.byteLength < 56) {
+    throw new Error('轨迹二进制数据不完整（头部被截断）');
+  }
+  const view = new DataView(buf);
+  let magic = '';
+  for (let i = 0; i < 8; i++) magic += String.fromCharCode(view.getUint8(i));
+  if (magic !== 'C4TP0001') {
+    throw new Error(`轨迹二进制格式无效: ${magic}`);
+  }
+  const flags = view.getUint32(8, true);
+  const totalTracks = view.getUint32(12, true);
+  const shownTracks = view.getUint32(16, true);
+  const segmentRunCount = view.getUint32(20, true);
+  const totalVertices = Number(view.getBigUint64(24, true));
+  const shownVertices = Number(view.getBigUint64(32, true));
+  const gapThresholdNs = Number(view.getBigInt64(40, true));
+  const brokenGapCount = view.getUint32(48, true);
+  return {
+    sampled: Boolean(flags & 1),
+    totalTracks,
+    shownTracks,
+    segmentRunCount,
+    totalVertices,
+    shownVertices,
+    gapThresholdNs,
+    brokenGapCount,
+  };
+}
 export async function loadColmap4dTracks(
   proxyUrl: string,
   signal: AbortSignal,
   cache?: RequestCache,
-  budget = 200_000,
+  budgetOrOptions: number | LoadColmap4dTracksOptions = {
+    mode: 'sampled',
+    maxTracks: DEFAULT_MAX_TRACKS,
+    raw: true,
+  },
 ): Promise<Colmap4dTracksPayload> {
-  const p = await request<WireTracksPreview>(proxyUrl, 'tracks', signal, cache, {budget});
+  const isLegacyBudget = typeof budgetOrOptions === 'number';
+  const opts: LoadColmap4dTracksOptions = isLegacyBudget
+    ? {budget: budgetOrOptions, raw: false}
+    : budgetOrOptions;
+  const requestedMode: Colmap4dTracksMode = opts.mode === 'all' ? 'all' : 'sampled';
+  const params: Record<string, string | number | boolean | undefined> = {};
+  if (isLegacyBudget) {
+    params.budget = opts.budget;
+  } else if (requestedMode === 'all') {
+    params.tracks_mode = 'all';
+    if (opts.raw !== false) params.raw = true;
+  } else {
+    params.tracks_mode = 'sampled';
+    params.max_tracks = opts.maxTracks ?? DEFAULT_MAX_TRACKS;
+    if (opts.raw !== false) params.raw = true;
+  }
+
+  const r = await fetch(colmap4dRequestUrl(proxyUrl, 'tracks', params), {signal, cache});
+  if (!r.ok) {
+    const detail = await r.json().then(data => data.detail).catch(() => '');
+    throw new Error(`轨迹预览接口 HTTP ${r.status}: ${detail || '请确认计算节点已更新预览服务'}`);
+  }
+  const contentType = (r.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('application/octet-stream')) {
+    const buf = await r.arrayBuffer();
+    const hdr = parseTracksPreviewHeader(buf);
+    const headerMode = r.headers.get('x-hololab-tracks-mode');
+    const headerSampled = r.headers.get('x-hololab-tracks-sampled');
+    const sampled = hdr.sampled || headerSampled === 'true';
+    if (requestedMode === 'all' && (sampled || (headerMode && headerMode !== 'all'))) {
+      throw new Error('计算节点返回的是抽样轨迹而非全量数据，请重试或更新预览服务');
+    }
+    const resolvedMode: Colmap4dTracksMode =
+      headerMode === 'all' ? 'all' : headerMode === 'sampled' ? 'sampled' : requestedMode;
+    return {
+      files: [{name: 'tracks_preview.bin', blob: new Blob([buf], {type: 'application/octet-stream'})}],
+      mode: resolvedMode,
+      maxTracks: resolvedMode === 'sampled' ? (opts.maxTracks ?? DEFAULT_MAX_TRACKS) : null,
+      totalTracks: hdr.totalTracks,
+      shownTracks: hdr.shownTracks,
+      selectedTracks: hdr.shownTracks,
+      segmentRunCount: hdr.segmentRunCount,
+      totalVertices: hdr.totalVertices,
+      shownVertices: hdr.shownVertices,
+      gapThresholdNs: hdr.gapThresholdNs,
+      brokenGapCount: hdr.brokenGapCount,
+      sampled,
+    };
+  }
+
+  const data = await r.json();
+  if (data.format !== 'colmap4d' || data.part !== 'tracks' || !data.result) {
+    throw new Error('Invalid preview response');
+  }
+  const p = data.result as WireTracksPreview;
+  const sampled = Boolean(p.sampled);
+  if (!isLegacyBudget && requestedMode === 'all') {
+    const serverConfirmedAll = p.mode === 'all';
+    const legacyTruncated = !serverConfirmedAll && (sampled || (p.total_tracks ?? 0) > (p.shown_tracks ?? 0));
+    if (sampled || legacyTruncated) {
+      throw new Error('当前计算节点预览服务尚未支持全量轨迹加载（仅返回抽样结果），请重启或更新预览服务后重试');
+    }
+  }
   return {
     files: decodeWireFiles(p.files),
+    mode: p.mode ?? (sampled ? 'sampled' : 'all'),
+    maxTracks: p.max_tracks ?? null,
     totalTracks: p.total_tracks ?? 0,
     shownTracks: p.shown_tracks ?? 0,
+    selectedTracks: p.selected_tracks ?? p.shown_tracks ?? 0,
     segmentRunCount: p.segment_run_count ?? 0,
     totalVertices: p.total_vertices ?? 0,
     shownVertices: p.shown_vertices ?? 0,
     gapThresholdNs: p.gap_threshold_ns ?? 0,
     brokenGapCount: p.broken_gap_count ?? 0,
-    sampled: Boolean(p.sampled),
+    sampled,
   };
 }
 export async function loadColmap4dPayload(proxyUrl: string, part: 'cameras' | 'points', signal: AbortSignal, cache?: RequestCache) {

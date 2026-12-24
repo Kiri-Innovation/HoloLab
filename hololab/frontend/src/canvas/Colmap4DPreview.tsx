@@ -10,11 +10,13 @@ import {
   parseViewerCameraDefaultEvent,
 } from './colmap4dCameraView';
 import {
+  DEFAULT_MAX_TRACKS,
   loadColmap4dMetadata,
   loadColmap4dPayload,
   loadColmap4dTracks,
   parseColmap4dTimeMeta,
   streamColmap4dPoints,
+  type Colmap4dTracksMode,
 } from './colmap4dPayload';
 import {
   colmap4dThumbUrl,
@@ -30,6 +32,12 @@ interface PointsStatus {
   state: StageState;
   shown: number;
   total: number;
+  error?: string;
+}
+
+interface TracksStatus {
+  state: StageState;
+  mode: Colmap4dTracksMode;
   error?: string;
 }
 
@@ -67,6 +75,7 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
   const [fatalError, setFatalError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
   const [points, setPoints] = useState<PointsStatus>({state: 'idle', shown: 0, total: 0});
+  const [tracksStatus, setTracksStatus] = useState<TracksStatus>({state: 'idle', mode: 'sampled'});
   const [thumbs, setThumbs] = useState<ThumbsStatus>({
     state: 'idle', loaded: 0, windowTotal: 0, windowDone: 0, totalImages: 0,
   });
@@ -80,7 +89,7 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
   const handshakenRef = useRef(false);
   const onTimeWindowRef = useRef<(win: TimeWindowState) => void>(() => {});
   const onRequestImageRef = useRef<(name: string) => void>(() => {});
-  const onRequestTracksRef = useRef<() => void>(() => {});
+  const onRequestTracksRef = useRef<(req: {mode: Colmap4dTracksMode; maxTracks?: number}) => void>(() => {});
   const activateRef = useRef(activate);
   activateRef.current = activate;
   const retryPointsRef = useRef<() => void>(() => {});
@@ -125,7 +134,10 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
         return;
       }
       if (data.type === 'colmap-request-tracks') {
-        onRequestTracksRef.current();
+        const mode: Colmap4dTracksMode = data.mode === 'all' ? 'all' : 'sampled';
+        const rawMax = Number(data.maxTracks);
+        const maxTracks = Number.isSafeInteger(rawMax) && rawMax > 0 ? rawMax : DEFAULT_MAX_TRACKS;
+        onRequestTracksRef.current({mode, maxTracks});
         return;
       }
       if (data.type === 'colmap-view-mode') {
@@ -190,6 +202,7 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
     setLoadedCameras(null);
     setFatalError(null);
     setPoints({state: camsOnly ? 'loaded' : 'idle', shown: 0, total: 0});
+    setTracksStatus({state: 'idle', mode: 'sampled'});
     setThumbs({state: camsOnly ? 'loaded' : 'idle', loaded: 0, windowTotal: 0, windowDone: 0, totalImages: 0});
 
     // Thumbnail progressive scheduler state (scoped to this baseUrl/imagesUrl lifecycle).
@@ -205,8 +218,10 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
     let pendingThumbBatch: Array<{name: string; blob: Blob}> = [];
     let flushTimer: number | null = null;
     let pointsAbort: AbortController | null = null;
-    let tracksLoaded = false;
-    let tracksInFlight = false;
+    let tracksAbort: AbortController | null = null;
+    let tracksSampledLoaded = false;
+    let tracksAllLoaded = false;
+    let tracksInFlightMode: Colmap4dTracksMode | null = null;
     let modelTracksCount = 0;
 
     const flushThumbs = () => {
@@ -268,21 +283,46 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
 
     onRequestImageRef.current = fetchOnDemandThumb;
 
-    const fetchOnDemandTracks = () => {
-      if (!alive || abort.signal.aborted || tracksLoaded || tracksInFlight || modelTracksCount <= 0) {
+    const fetchOnDemandTracks = ({mode, maxTracks}: {mode: Colmap4dTracksMode; maxTracks?: number}) => {
+      if (!alive || abort.signal.aborted || modelTracksCount <= 0) {
         return;
       }
-      tracksInFlight = true;
-      void loadColmap4dTracks(baseUrl, abort.signal, cache)
+      if (mode === 'sampled' && tracksSampledLoaded) return;
+      if (mode === 'all' && tracksAllLoaded) return;
+      if (tracksInFlightMode === mode) return;
+
+      tracksAbort?.abort();
+      const ctl = new AbortController();
+      tracksAbort = ctl;
+      const onParentAbort = () => ctl.abort();
+      abort.signal.addEventListener('abort', onParentAbort, {once: true});
+      tracksInFlightMode = mode;
+      setTracksStatus({state: 'loading', mode});
+
+      void loadColmap4dTracks(baseUrl, ctl.signal, cache, {
+        mode,
+        maxTracks: mode === 'sampled' ? (maxTracks ?? DEFAULT_MAX_TRACKS) : undefined,
+        raw: true,
+      })
         .then((res) => {
-          if (!alive || abort.signal.aborted) return;
-          tracksLoaded = true;
+          if (!alive || ctl.signal.aborted) return;
+          if (mode === 'all') {
+            tracksAllLoaded = true;
+          } else {
+            tracksSampledLoaded = true;
+            if (!res.sampled) tracksAllLoaded = true;
+          }
+          setTracksStatus({state: 'loaded', mode});
           postToViewer({
             type: 'colmap-append-tracks',
+            mode,
             files: res.files,
             meta: {
+              mode: res.mode,
+              maxTracks: res.maxTracks,
               totalTracks: res.totalTracks,
               shownTracks: res.shownTracks,
+              selectedTracks: res.selectedTracks,
               segmentRunCount: res.segmentRunCount,
               totalVertices: res.totalVertices,
               shownVertices: res.shownVertices,
@@ -292,14 +332,18 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
             },
           });
         })
-        .catch(() => {
-          // Notify viewer that track load finished without data so loading indicator clears cleanly.
-          if (alive && !abort.signal.aborted) {
-            postToViewer({type: 'colmap-tracks-error'});
-          }
+        .catch((e) => {
+          if (!alive || ctl.signal.aborted) return;
+          const message = (e as Error)?.message || (mode === 'all' ? '全量轨迹加载失败' : '轨迹加载失败');
+          setTracksStatus({state: 'error', mode, error: message});
+          postToViewer({type: 'colmap-tracks-error', mode, error: message});
         })
         .finally(() => {
-          tracksInFlight = false;
+          abort.signal.removeEventListener('abort', onParentAbort);
+          if (tracksAbort === ctl) {
+            tracksAbort = null;
+            tracksInFlightMode = null;
+          }
         });
     };
 
@@ -502,6 +546,7 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
       alive = false;
       abort.abort();
       pointsAbort?.abort();
+      tracksAbort?.abort();
       onRequestImageRef.current = () => {};
       onRequestTracksRef.current = () => {};
       if (flushTimer !== null) window.clearTimeout(flushTimer);
@@ -510,7 +555,9 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
 
   const showBootOverlay = !fatalError && (!handshaken || !camerasReady);
   const hasStreamError = points.state === 'error' || thumbs.state === 'error';
-  const isStreaming = !camsOnly && camerasReady && !fatalError && (points.state === 'loading' || thumbs.state === 'loading');
+  const isStreaming = !camsOnly && camerasReady && !fatalError && (
+    points.state === 'loading' || thumbs.state === 'loading' || tracksStatus.state === 'loading'
+  );
 
   const progressParts: string[] = [];
   if (points.state === 'loading') {
@@ -519,6 +566,9 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
         ? `点云 ${points.shown.toLocaleString()}${points.total > 0 ? ` / ${Math.min(points.total, 200_000).toLocaleString()}` : ''}`
         : '点云加载中…',
     );
+  }
+  if (tracksStatus.state === 'loading') {
+    progressParts.push(tracksStatus.mode === 'all' ? '全量轨迹加载中…' : '抽样轨迹加载中…');
   }
   if (thumbs.state === 'loading' && thumbs.windowTotal > 0) {
     progressParts.push(`缩略图 ${thumbs.windowDone} / ${thumbs.windowTotal}`);

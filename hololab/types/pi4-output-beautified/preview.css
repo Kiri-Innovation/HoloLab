@@ -39,6 +39,19 @@ button[aria-pressed="true"] { border-color: #7cc8e0; }
 .point-size-label { display: flex; justify-content: space-between; gap: 4px; }
 #point-size { display: block; width: 100%; margin: 4px 0 0; height: 22px; cursor: pointer; touch-action: none; }
 #point-size-dismiss { position: fixed; inset: 0; z-index: 1; }
+#tracks-badge {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  padding: 2px 7px;
+  background: rgba(26, 35, 48, 0.86);
+  border: 1px solid #394858;
+  border-radius: 5px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: #cbd5e1;
+  pointer-events: none;
+}
 #viewer-status { position: absolute; inset: 0; margin: auto; width: fit-content; height: fit-content; max-width: 85%; padding: 6px 10px; background: #1a2330; border-radius: 6px; }
 .controls { display: flex; align-items: center; gap: 6px; padding: 5px 6px; }
 #timeline { flex: 1; min-width: 0; margin: 0; }
@@ -46,7 +59,11 @@ button[aria-pressed="true"] { border-color: #7cc8e0; }
 details { position: relative; }
 .layers { position: absolute; bottom: calc(100% + 5px); right: 0; width: max-content; display: grid; gap: 4px; padding: 7px; background: #1a2330; border: 1px solid #394858; border-radius: 5px; }
 .layers label { display: flex; align-items: center; gap: 4px; }
+.layer-count { margin-left: auto; padding-left: 8px; color: #9fb0c3; font-size: 11px; font-variant-numeric: tabular-nums; }
 .layer-subcontrol { padding-left: 14px; }
+.track-scope-row { display: flex; gap: 4px; }
+.track-scope-row button { flex: 1; font-size: 11px; padding: 2px 6px; white-space: nowrap; }
+.track-scope-row button[aria-pressed="true"] { background: #23384a; border-color: #7cc8e0; color: #e3f4fa; }
 .layer-threshold { padding: 2px 0 4px 14px; min-width: 144px; }
 .layer-threshold-label { display: flex; justify-content: space-between; gap: 8px; font-variant-numeric: tabular-nums; }
 #depth-jump-threshold,

@@ -10,10 +10,14 @@ import {
 } from "./orbit-control.js";
 import {
   DEFAULT_GRAZING_ANGLE_DEG,
+  DEFAULT_MAX_TRACKS,
+  DEFAULT_TRACK_SAMPLE_SEED,
   DEFAULT_Z_JUMP_THRESHOLD,
   computeTrackEdgeJumpScores,
   computeTrackPointGrazingScores,
   grazingAngleDegToTan,
+  resolveTrackScopeState,
+  selectSampledTrackIndices,
   shouldBreakTrackEdge,
   shouldFilterTrackEdgeByGrazing,
 } from "./track-filter.js";
@@ -30,6 +34,10 @@ const pointSizeToggle = byId("point-size-toggle");
 const pointSizePanel = byId("point-size-panel");
 const pointSizeDismiss = byId("point-size-dismiss");
 const layers = ["cloud", "frame", "tracks", "cameras"].map((name) => byId("show-" + name));
+const tracksCountLabel = byId("tracks-count");
+const tracksBadge = byId("tracks-badge");
+const tracksModeSampledBtn = byId("tracks-mode-sampled");
+const tracksModeAllBtn = byId("tracks-mode-all");
 const breakDepthJumps = byId("break-depth-jumps");
 const depthJumpThreshold = byId("depth-jump-threshold");
 const depthJumpValue = byId("depth-jump-value");
@@ -124,6 +132,11 @@ async function loadScene(base, signal) {
     trackGrazingSource = "query_uv";
   }
   const trackGrazingPrecomputeMs = performance.now() - grazingStart;
+  const sampledTrackIndices = selectSampledTrackIndices(
+    queries,
+    DEFAULT_MAX_TRACKS,
+    DEFAULT_TRACK_SAMPLE_SEED,
+  );
   return {
     manifest,
     offsets,
@@ -138,6 +151,7 @@ async function loadScene(base, signal) {
     tracks,
     valid,
     queryUv,
+    sampledTrackIndices,
     trackEdgeJumpScores,
     trackJumpPrecomputeMs,
     trackPointGrazingScores,
@@ -257,12 +271,13 @@ function makeRenderer() {
     },
     lines(vertices, rgb) {
       gl.uniform1i(uniform.points, 0);
+      const data = vertices instanceof Float32Array ? vertices : new Float32Array(vertices);
       gl.bindBuffer(gl.ARRAY_BUFFER, lineBuffer);
-      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vertices), gl.DYNAMIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
       attribute(position, lineBuffer, gl.FLOAT, false);
       gl.disableVertexAttribArray(color);
       gl.vertexAttrib3fv(color, rgb);
-      gl.drawArrays(gl.LINES, 0, vertices.length / 3);
+      gl.drawArrays(gl.LINES, 0, data.length / 3);
     },
     viewportMetrics() {
       return {
@@ -280,6 +295,9 @@ let renderer, scene, baseUrl, controller;
 let hostScale;
 let resizeFrame = null;
 let frame = 0;
+let trackScopeMode = "sampled";
+let trackLineScratch = new Float32Array(0);
+let lastTrackBuildMs = 0;
 let playing = false;
 let animation = 0;
 let target, distance, yaw, pitch, orbitBasis;
@@ -463,29 +481,66 @@ function grazingFilterEnabled() {
   return Boolean(filterGrazingEdges?.checked);
 }
 
+function currentTrackScope() {
+  const queries = scene?.manifest?.queries ?? 0;
+  return resolveTrackScopeState({
+    totalTracks: queries,
+    mode: trackScopeMode,
+    sampledIndices: scene?.sampledTrackIndices ?? null,
+    maxTracks: DEFAULT_MAX_TRACKS,
+  });
+}
+
 function trackLines() {
-  const vertices = [];
+  const t0 = performance.now();
   const queries = scene.manifest.queries ?? 0;
+  if (queries === 0 || frame <= 0) {
+    lastTrackBuildMs = performance.now() - t0;
+    return trackLineScratch.subarray(0, 0);
+  }
+  const scope = currentTrackScope();
+  const activeIndices = scope.activeIndices;
+  const activeCount = activeIndices ? activeIndices.length : queries;
   const jumpScores = scene.trackEdgeJumpScores;
   const filterEnabled = depthJumpFilterEnabled();
   const threshold = currentDepthJumpThreshold();
   const grazingScores = scene.trackPointGrazingScores;
   const grazingOn = grazingFilterEnabled();
   const grazingTan = grazingOn ? grazingAngleDegToTan(currentGrazingAngleDeg()) : Infinity;
-  for (let index = Math.max(1, frame - 11); index <= frame; index++) {
-    if (scene.segments[index] !== scene.segments[frame] || scene.segments[index - 1] !== scene.segments[frame]) continue;
-    for (let query = 0; query < queries; query++) {
-      const end = index * queries + query;
-      const start = end - queries;
-      if (scene.valid[start] && scene.valid[end]
+  const startFrame = Math.max(1, frame - 11);
+  const maxFloats = (frame - startFrame + 1) * activeCount * 6;
+  if (trackLineScratch.length < maxFloats) {
+    trackLineScratch = new Float32Array(maxFloats);
+  }
+  const tracks = scene.tracks;
+  const valid = scene.valid;
+  const segments = scene.segments;
+  const curSeg = segments[frame];
+  let out = 0;
+  for (let index = startFrame; index <= frame; index++) {
+    if (segments[index] !== curSeg || segments[index - 1] !== curSeg) continue;
+    const endRow = index * queries;
+    const startRow = endRow - queries;
+    for (let i = 0; i < activeCount; i++) {
+      const query = activeIndices ? activeIndices[i] : i;
+      const start = startRow + query;
+      const end = endRow + query;
+      if (valid[start] && valid[end]
           && !shouldBreakTrackEdge(jumpScores, start, filterEnabled, threshold)
           && !shouldFilterTrackEdgeByGrazing(grazingScores, start, end, grazingOn, grazingTan)) {
-        vertices.push(...scene.tracks.subarray(start * 3, start * 3 + 3),
-                      ...scene.tracks.subarray(end * 3, end * 3 + 3));
+        const s3 = start * 3;
+        const e3 = end * 3;
+        trackLineScratch[out++] = tracks[s3];
+        trackLineScratch[out++] = tracks[s3 + 1];
+        trackLineScratch[out++] = tracks[s3 + 2];
+        trackLineScratch[out++] = tracks[e3];
+        trackLineScratch[out++] = tracks[e3 + 1];
+        trackLineScratch[out++] = tracks[e3 + 2];
       }
     }
   }
-  return vertices;
+  lastTrackBuildMs = performance.now() - t0;
+  return trackLineScratch.subarray(0, out);
 }
 
 function cameraLines() {
@@ -535,6 +590,9 @@ canvas.__holoOrbitState = () => {
 canvas.__holoTrackFilterState = () => {
   if (!scene) return null;
   const queries = scene.manifest.queries ?? 0;
+  const scope = currentTrackScope();
+  const activeIndices = scope.activeIndices;
+  const activeCount = activeIndices ? activeIndices.length : queries;
   const jumpScores = scene.trackEdgeJumpScores;
   const enabled = depthJumpFilterEnabled();
   const threshold = currentDepthJumpThreshold();
@@ -548,7 +606,8 @@ canvas.__holoTrackFilterState = () => {
   let windowBroken = 0;
   for (let index = Math.max(1, frame - 11); index <= frame; index++) {
     if (scene.segments[index] !== scene.segments[frame] || scene.segments[index - 1] !== scene.segments[frame]) continue;
-    for (let query = 0; query < queries; query++) {
+    for (let i = 0; i < activeCount; i++) {
+      const query = activeIndices ? activeIndices[i] : i;
       const end = index * queries + query;
       const start = end - queries;
       if (scene.valid[start] && scene.valid[end]) {
@@ -581,8 +640,17 @@ canvas.__holoTrackFilterState = () => {
     grazingSource: scene.trackGrazingSource ?? "none",
     precomputeMs: scene.trackJumpPrecomputeMs ?? 0,
     grazingPrecomputeMs: scene.trackGrazingPrecomputeMs ?? 0,
+    trackBuildMs: lastTrackBuildMs,
     frames: scene.manifest.frames,
     queries,
+    defaultMaxTracks: DEFAULT_MAX_TRACKS,
+    trackScopeMode: scope.mode,
+    totalTracks: scope.totalTracks,
+    shownTracks: scope.shownTracks,
+    sampled: scope.isSampled,
+    sampledTrackPreviewIds: scene.sampledTrackIndices
+      ? Array.from(scene.sampledTrackIndices.subarray(0, 16))
+      : [],
     frame,
     windowEdges,
     windowBroken,
@@ -660,8 +728,44 @@ pointSize.addEventListener("input", () => {
   pointSize.setAttribute("aria-valuetext", value);
   render();
 });
+function syncTrackScopeUi() {
+  const tracksOn = Boolean(layers[2]?.checked);
+  const scope = currentTrackScope();
+  const hasScene = Boolean(scene);
+  const hasTracks = hasScene && scope.totalTracks > 0;
+  const countText = hasScene
+    ? `${scope.shownTracks.toLocaleString()} / ${scope.totalTracks.toLocaleString()}`
+    : "";
+  if (tracksCountLabel) {
+    tracksCountLabel.textContent = countText;
+  }
+  if (tracksModeSampledBtn && tracksModeAllBtn) {
+    tracksModeSampledBtn.textContent = `Sampled (${DEFAULT_MAX_TRACKS.toLocaleString()})`;
+    tracksModeAllBtn.textContent = hasTracks
+      ? `All (${scope.totalTracks.toLocaleString()})`
+      : "All";
+    tracksModeSampledBtn.disabled = !tracksOn || !hasTracks;
+    tracksModeAllBtn.disabled = !tracksOn || !hasTracks;
+    tracksModeSampledBtn.setAttribute("aria-pressed", String(scope.mode === "sampled"));
+    tracksModeAllBtn.setAttribute("aria-pressed", String(scope.mode === "all"));
+  }
+  if (tracksBadge) {
+    if (hasTracks && tracksOn) {
+      const modeTag = scope.isSampled ? "Sampled" : "All";
+      tracksBadge.textContent = `Tracks: ${countText} (${modeTag})`;
+      tracksBadge.hidden = false;
+    } else if (hasScene && scope.totalTracks === 0 && tracksOn) {
+      tracksBadge.textContent = "Tracks: 0 / 0";
+      tracksBadge.hidden = false;
+    } else {
+      tracksBadge.hidden = true;
+    }
+  }
+}
+
 function syncDepthJumpControls() {
   const tracksOn = Boolean(layers[2]?.checked);
+  syncTrackScopeUi();
   if (breakDepthJumps && depthJumpThreshold) {
     breakDepthJumps.disabled = !tracksOn;
     depthJumpThreshold.disabled = !tracksOn || !breakDepthJumps.checked;
@@ -682,6 +786,18 @@ function syncDepthJumpControls() {
   }
 }
 for (const layer of layers) layer.addEventListener("change", () => {
+  syncDepthJumpControls();
+  render();
+});
+tracksModeSampledBtn?.addEventListener("click", () => {
+  if (trackScopeMode === "sampled") return;
+  trackScopeMode = "sampled";
+  syncDepthJumpControls();
+  render();
+});
+tracksModeAllBtn?.addEventListener("click", () => {
+  if (trackScopeMode === "all") return;
+  trackScopeMode = "all";
   syncDepthJumpControls();
   render();
 });
@@ -978,6 +1094,8 @@ window.addEventListener("message", async (event) => {
   stopMovement();
   cancelFocusTransition(false);
   scene = null;
+  trackScopeMode = "sampled";
+  syncDepthJumpControls();
   const controls = [play, timeline, reset, follow];
   for (const control of controls) control.disabled = true;
   status.hidden = false;
@@ -991,12 +1109,14 @@ window.addEventListener("message", async (event) => {
     resizeRenderer();
     timeline.max = scene.manifest.frames;
     resetOrbit();
+    syncDepthJumpControls();
     setFrame(0);
     for (const control of controls) control.disabled = false;
     status.hidden = true;
   } catch (error) {
     if (!signal.aborted) {
       scene = null;
+      syncDepthJumpControls();
       status.textContent = error.message;
     }
   }

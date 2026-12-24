@@ -1,5 +1,6 @@
 import {afterEach, expect, test, vi} from 'vitest';
 import {
+  DEFAULT_MAX_TRACKS,
   colmap4dRequestUrl,
   loadColmap4dMetadata,
   loadColmap4dPayload,
@@ -208,4 +209,79 @@ test('loads authoritative colmap4d tracks payload via part=tracks', async () => 
   expect(tracks.brokenGapCount).toBe(205);
   expect(tracks.sampled).toBe(false);
   expect(await tracks.files[0].blob.text()).toBe('C4TP0001');
+});
+
+test('loads sampled (1000) and full raw binary tracks and rejects truncated/sampled full responses honestly', async () => {
+  expect(DEFAULT_MAX_TRACKS).toBe(1000);
+
+  function makeTracksHeader(flags: number, totalTracks: number, shownTracks: number) {
+    const buf = new ArrayBuffer(56);
+    const view = new DataView(buf);
+    const magic = 'C4TP0001';
+    for (let i = 0; i < 8; i++) view.setUint8(i, magic.charCodeAt(i));
+    view.setUint32(8, flags, true);
+    view.setUint32(12, totalTracks, true);
+    view.setUint32(16, shownTracks, true);
+    view.setUint32(20, 0, true);
+    return buf;
+  }
+
+  // Sampled raw binary request
+  const fetchSampled = vi.fn(async (url: string) => {
+    expect(url).toBe(
+      '/proxy/node/_format/colmap4d/w/workflow/j/job/colmap4d/sparse/0?part=tracks&tracks_mode=sampled&max_tracks=1000&raw=true',
+    );
+    return new Response(makeTracksHeader(1, 16430, 1000), {
+      headers: {
+        'content-type': 'application/octet-stream',
+        'x-hololab-tracks-mode': 'sampled',
+        'x-hololab-tracks-sampled': 'true',
+      },
+    });
+  });
+  vi.stubGlobal('fetch', fetchSampled);
+  const s = await loadColmap4dTracks(base, new AbortController().signal, undefined, {mode: 'sampled'});
+  expect(s.mode).toBe('sampled');
+  expect(s.sampled).toBe(true);
+  expect(s.shownTracks).toBe(1000);
+  expect(s.totalTracks).toBe(16430);
+
+  // Full raw binary request
+  const fetchAll = vi.fn(async (url: string) => {
+    expect(url).toBe(
+      '/proxy/node/_format/colmap4d/w/workflow/j/job/colmap4d/sparse/0?part=tracks&tracks_mode=all&raw=true',
+    );
+    return new Response(makeTracksHeader(0, 16430, 16428), {
+      headers: {
+        'content-type': 'application/octet-stream',
+        'x-hololab-tracks-mode': 'all',
+        'x-hololab-tracks-sampled': 'false',
+      },
+    });
+  });
+  vi.stubGlobal('fetch', fetchAll);
+  const f = await loadColmap4dTracks(base, new AbortController().signal, undefined, {mode: 'all'});
+  expect(f.mode).toBe('all');
+  expect(f.sampled).toBe(false);
+  expect(f.shownTracks).toBe(16428);
+  expect(f.totalTracks).toBe(16430);
+
+  // Older node returning sampled JSON when full was requested MUST reject (never claim full!)
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+    format: 'colmap4d',
+    part: 'tracks',
+    result: {
+      files: [{name: 'tracks_preview.bin', base64: btoa('C4TP0001')}],
+      total_tracks: 16430,
+      shown_tracks: 3440,
+      segment_run_count: 3440,
+      total_vertices: 474997,
+      shown_vertices: 199897,
+      gap_threshold_ns: 49968000,
+      broken_gap_count: 0,
+      sampled: true,
+    },
+  })));
+  await expect(loadColmap4dTracks(base, new AbortController().signal, undefined, {mode: 'all'}))
+    .rejects.toThrow('抽样');
 });

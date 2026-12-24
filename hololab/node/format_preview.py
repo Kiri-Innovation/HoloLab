@@ -35,6 +35,8 @@ _U64 = struct.Struct("<Q")
 _POINT = struct.Struct("<QdddBBBdQ")
 _POINT_TIME = struct.Struct("<Qq")
 _FIRST_CHUNK_CAP = 10_000
+DEFAULT_MAX_TRACKS = 1000
+_TRACK_PREVIEW_HEADER_PREFIX = struct.Struct("<8sIIII")
 
 
 def _encode_point_chunk(
@@ -341,6 +343,9 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
         limit: int | None = Query(default=None, ge=1, le=200_000),
         stream: bool = Query(default=False),
         chunk: int = Query(default=20_000, ge=1, le=100_000),
+        tracks_mode: Literal["sampled", "all"] | None = Query(default=None),
+        max_tracks: int | None = Query(default=None, ge=1, le=1_000_000),
+        raw: bool = Query(default=False),
     ):
         if not sub or Path(sub).is_absolute() or ".." in sub.split("/") or "\\" in sub:
             raise HTTPException(403, "path outside workspace")
@@ -367,6 +372,12 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
             raise HTTPException(422, "camera page limit exceeds 100000")
         if stream and part != "points":
             raise HTTPException(422, "stream is only supported for part=points")
+        if (tracks_mode is not None or max_tracks is not None or raw) and part != "tracks":
+            raise HTTPException(
+                422, "tracks_mode/max_tracks/raw are only supported for part=tracks"
+            )
+        if tracks_mode == "all" and max_tracks is not None:
+            raise HTTPException(422, "max_tracks cannot be combined with tracks_mode=all")
         try:
             library = import_module("colmap4d.preview")
         except ImportError as exc:
@@ -578,7 +589,19 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
                     result["dense_clock_domains"] = list(caps.dense_clock_domains)
                     result["dense_diagnostic"] = caps.dense_diagnostic
                 elif part == "tracks":
-                    trk = library.preview_tracks(path, budget=budget)
+                    if tracks_mode == "all":
+                        trk = library.preview_tracks(path, full=True)
+                    elif tracks_mode == "sampled" or max_tracks is not None:
+                        effective_cap = (
+                            max_tracks
+                            if max_tracks is not None
+                            else int(getattr(library, "DEFAULT_MAX_TRACKS", DEFAULT_MAX_TRACKS))
+                        )
+                        trk = library.preview_tracks(path, max_tracks=effective_cap, seed=0)
+                    else:
+                        trk = library.preview_tracks(path, budget=budget)
+                    if raw:
+                        return trk.files["tracks_preview.bin"]
                     result = asdict(trk)
                     result["files"] = [
                         {"name": name, "base64": base64.b64encode(data).decode("ascii")}
@@ -646,6 +669,13 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
                         implementation,
                         extra_paths=extra,
                     )
+                if part == "tracks":
+                    return scan_key(
+                        path,
+                        "tracks",
+                        (budget, offset, limit, tracks_mode, max_tracks, raw),
+                        implementation,
+                    )
                 return scan_key(path, part, (budget, offset, limit), implementation)
 
             return cache.render(fingerprint, compute)
@@ -661,4 +691,30 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
             raise HTTPException(503, str(exc)) from exc
         except (ValueError, OSError) as exc:
             raise HTTPException(422, str(exc)) from exc
+        if part == "tracks" and raw:
+            headers: dict[str, str] = {}
+            if len(body) >= _TRACK_PREVIEW_HEADER_PREFIX.size:
+                magic, flags, total_tracks, shown_tracks, _runs = (
+                    _TRACK_PREVIEW_HEADER_PREFIX.unpack_from(body, 0)
+                )
+                if magic == b"C4TP0001":
+                    sampled_flag = bool(flags & 0x01)
+                    resolved_mode = (
+                        tracks_mode
+                        if tracks_mode is not None
+                        else ("sampled" if (max_tracks is not None or sampled_flag) else "all")
+                    )
+                    headers = {
+                        "X-HoloLab-Tracks-Mode": resolved_mode,
+                        "X-HoloLab-Tracks-Sampled": "true" if sampled_flag else "false",
+                        "X-HoloLab-Tracks-Total": str(total_tracks),
+                        "X-HoloLab-Tracks-Shown": str(shown_tracks),
+                    }
+                    if max_tracks is not None:
+                        headers["X-HoloLab-Tracks-Max"] = str(max_tracks)
+                    elif tracks_mode == "sampled":
+                        headers["X-HoloLab-Tracks-Max"] = str(
+                            int(getattr(library, "DEFAULT_MAX_TRACKS", DEFAULT_MAX_TRACKS))
+                        )
+            return Response(body, media_type="application/octet-stream", headers=headers)
         return Response(body, media_type="application/json")

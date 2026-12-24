@@ -30,6 +30,7 @@
       </div>
     </div>
     <div id="point-size-dismiss" hidden></div>
+    <div id="tracks-badge" hidden aria-live="polite"></div>
     <p id="viewer-status" role="status">Waiting for a scene…</p>
   </div>
   <div class="controls">
@@ -41,7 +42,11 @@
       <div class="layers">
         <label><input id="show-cloud" type="checkbox" checked>Static cloud</label>
         <label><input id="show-frame" type="checkbox" checked>Current frame</label>
-        <label><input id="show-tracks" type="checkbox" checked>Tracks</label>
+        <label><input id="show-tracks" type="checkbox" checked>Tracks <span id="tracks-count" class="layer-count"></span></label>
+        <div class="layer-subcontrol track-scope-row" id="track-scope-row" role="group" aria-label="Track display scope" title="pi4_web_scene_v1 loads all scene arrays upfront; switching changes displayed tracks immediately without re-fetching">
+          <button id="tracks-mode-sampled" type="button" aria-pressed="true" data-track-mode="sampled" disabled>Sampled (1,000)</button>
+          <button id="tracks-mode-all" type="button" aria-pressed="false" data-track-mode="all" disabled>All</button>
+        </div>
         <label class="layer-subcontrol"><input id="break-depth-jumps" type="checkbox" checked>Break Z jumps</label>
         <div class="layer-threshold" id="depth-jump-row">
           <div class="layer-threshold-label">

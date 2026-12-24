@@ -42,7 +42,111 @@ export const DEFAULT_FRAME_TREND_MIN_EDGES = 32;
 export const DEFAULT_FRAME_TREND_MAX_RHO = 0.25;
 export const DEFAULT_FRAME_TREND_RATIO = 0.7;
 export const DEFAULT_GRAZING_ANGLE_DEG = 76;
+export const DEFAULT_MAX_TRACKS = 1000;
+export const DEFAULT_TRACK_SAMPLE_SEED = 0;
 const EPS = 1e-9;
+
+function mulberry32(seed) {
+  let state = (seed >>> 0);
+  return function nextUint32() {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0);
+  };
+}
+
+function nextUniformInt(nextUint32, range) {
+  // Rejection sampling eliminates modulo bias completely.
+  const limit = Math.floor(0x100000000 / range) * range;
+  let value = nextUint32();
+  while (value >= limit) value = nextUint32();
+  return value % range;
+}
+
+/**
+ * Unbiased, deterministic random selection of track indices without replacement.
+ *
+ * Uses seeded Mulberry32 + rejection-sampled partial Fisher-Yates shuffle over
+ * `[0, totalTracks)` and returns the selected track IDs sorted ascending for
+ * cache-friendly rendering. Never mutates track data or scrambles track identity.
+ *
+ * @param {number} totalTracks
+ * @param {number} [maxTracks=DEFAULT_MAX_TRACKS]
+ * @param {number} [seed=DEFAULT_TRACK_SAMPLE_SEED]
+ * @returns {Uint32Array}
+ */
+export function selectSampledTrackIndices(
+  totalTracks,
+  maxTracks = DEFAULT_MAX_TRACKS,
+  seed = DEFAULT_TRACK_SAMPLE_SEED,
+) {
+  const n = Number.isSafeInteger(totalTracks) && totalTracks > 0 ? totalTracks : 0;
+  const cap = Number.isSafeInteger(maxTracks) && maxTracks > 0 ? maxTracks : DEFAULT_MAX_TRACKS;
+  if (n === 0) return new Uint32Array(0);
+  if (n <= cap) {
+    const all = new Uint32Array(n);
+    for (let i = 0; i < n; i++) all[i] = i;
+    return all;
+  }
+  const pool = new Uint32Array(n);
+  for (let i = 0; i < n; i++) pool[i] = i;
+  const nextUint32 = mulberry32(seed);
+  for (let i = 0; i < cap; i++) {
+    const j = i + nextUniformInt(nextUint32, n - i);
+    const tmp = pool[i];
+    pool[i] = pool[j];
+    pool[j] = tmp;
+  }
+  const selected = pool.slice(0, cap);
+  selected.sort();
+  return selected;
+}
+
+/**
+ * Resolve active track display state for Beautify Viewer without mutating scene arrays.
+ */
+export function resolveTrackScopeState({
+  totalTracks,
+  mode = "sampled",
+  sampledIndices = null,
+  maxTracks = DEFAULT_MAX_TRACKS,
+}) {
+  const total = Number.isSafeInteger(totalTracks) && totalTracks > 0 ? totalTracks : 0;
+  const normalizedMode = mode === "all" ? "all" : "sampled";
+  if (total === 0) {
+    return {
+      mode: normalizedMode,
+      activeIndices: null,
+      shownTracks: 0,
+      totalTracks: 0,
+      isSampled: false,
+      exceedsCap: false,
+    };
+  }
+  const exceedsCap = total > maxTracks;
+  if (normalizedMode === "all" || !exceedsCap) {
+    return {
+      mode: normalizedMode,
+      activeIndices: null,
+      shownTracks: total,
+      totalTracks: total,
+      isSampled: false,
+      exceedsCap,
+    };
+  }
+  const indices = sampledIndices instanceof Uint32Array
+    ? sampledIndices
+    : selectSampledTrackIndices(total, maxTracks, DEFAULT_TRACK_SAMPLE_SEED);
+  return {
+    mode: "sampled",
+    activeIndices: indices,
+    shownTracks: indices.length,
+    totalTracks: total,
+    isSampled: indices.length < total,
+    exceedsCap,
+  };
+}
 
 function quickselectMedian(values, length) {
   if (length <= 0) return 0;

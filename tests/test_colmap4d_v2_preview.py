@@ -678,3 +678,101 @@ def test_v2_preview_avoids_full_images_table_decode_for_points_and_metadata(
     assert chunks[-1]["done"] is True
     assert chunks[-1]["shown"] == 1
     assert chunks[-1]["total"] == 1
+
+
+def test_v2_tracks_sampled_and_full_modes_json_and_raw(tmp_path: Path):
+    """Verify part=tracks tracks_mode=sampled/max_tracks and tracks_mode=all in JSON & raw binary,
+    ensuring separate cache keys, zero truncation in full mode, and validation errors."""
+    model_dir = tmp_path / "tracked_modes"
+    m = ModelV2(manifest=ManifestV2(clock_domain="cam_clock", time_convention="mid_exposure"))
+    m.add_camera(
+        CameraV2(
+            camera_id=1,
+            width=640,
+            height=480,
+            intrinsics_kind="parametric",
+            model="PINHOLE",
+            params=(500.0, 500.0, 320.0, 240.0),
+        )
+    )
+    m.add_image(
+        ImageV2(
+            image_id=1,
+            camera_id=1,
+            name="f0.jpg",
+            registered=True,
+            qvec=(1.0, 0.0, 0.0, 0.0),
+            tvec=(0.0, 0.0, 0.0),
+            time_ns=1_000_000_000,
+        )
+    )
+    for tid in range(1, 21):
+        for step in range(10):
+            m.add_point3d(
+                Point3DV2(
+                    point3d_id=tid * 100 + step,
+                    xyz=(float(tid), float(step), 2.0),
+                    rgb=(90, 130, 210),
+                    error=0.1,
+                    time_ns=1_000_000_000 + step * 10_000_000,
+                    track_id=tid,
+                )
+            )
+    write_v2_model(model_dir, m)
+
+    client = _make_app(tmp_path)
+
+    # Sampled JSON with max_tracks=6 (even with tiny budget=5, keeps all 6*10=60 vertices!)
+    r_samp = client.get(
+        "/_format/colmap4d/tracked_modes?part=tracks&tracks_mode=sampled&max_tracks=6&budget=5"
+    )
+    assert r_samp.status_code == 200
+    s_res = r_samp.json()["result"]
+    assert s_res["mode"] == "sampled"
+    assert s_res["sampled"] is True
+    assert s_res["max_tracks"] == 6
+    assert s_res["total_tracks"] == 20
+    assert s_res["shown_tracks"] == 6
+    assert s_res["shown_vertices"] == 60
+
+    # Full JSON must not collide with cached sampled response and must return all 20 tracks untruncated
+    r_all = client.get("/_format/colmap4d/tracked_modes?part=tracks&tracks_mode=all&budget=5")
+    assert r_all.status_code == 200
+    a_res = r_all.json()["result"]
+    assert a_res["mode"] == "all"
+    assert a_res["sampled"] is False
+    assert a_res["total_tracks"] == 20
+    assert a_res["shown_tracks"] == 20
+    assert a_res["shown_vertices"] == 200
+
+    # Raw binary endpoints (sampled & all) return exact C4TP0001 bytes + honest headers
+    r_raw_s = client.get(
+        "/_format/colmap4d/tracked_modes?part=tracks&tracks_mode=sampled&max_tracks=6&raw=true"
+    )
+    assert r_raw_s.status_code == 200
+    assert r_raw_s.headers["content-type"].startswith("application/octet-stream")
+    assert r_raw_s.headers["x-hololab-tracks-mode"] == "sampled"
+    assert r_raw_s.headers["x-hololab-tracks-sampled"] == "true"
+    assert r_raw_s.headers["x-hololab-tracks-total"] == "20"
+    assert r_raw_s.headers["x-hololab-tracks-shown"] == "6"
+    assert r_raw_s.content == _decode_wire_file(s_res["files"], "tracks_preview.bin")
+
+    r_raw_a = client.get("/_format/colmap4d/tracked_modes?part=tracks&tracks_mode=all&raw=true")
+    assert r_raw_a.status_code == 200
+    assert r_raw_a.headers["x-hololab-tracks-mode"] == "all"
+    assert r_raw_a.headers["x-hololab-tracks-sampled"] == "false"
+    assert r_raw_a.headers["x-hololab-tracks-total"] == "20"
+    assert r_raw_a.headers["x-hololab-tracks-shown"] == "20"
+    assert r_raw_a.content == _decode_wire_file(a_res["files"], "tracks_preview.bin")
+
+    # Validation guards
+    assert (
+        client.get(
+            "/_format/colmap4d/tracked_modes?part=tracks&tracks_mode=all&max_tracks=10"
+        ).status_code
+        == 422
+    )
+    assert (
+        client.get("/_format/colmap4d/tracked_modes?part=points&tracks_mode=all").status_code == 422
+    )
+    assert client.get("/_format/colmap4d/tracked_modes?part=points&raw=true").status_code == 422
