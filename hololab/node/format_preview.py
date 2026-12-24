@@ -47,6 +47,7 @@ def _encode_point_chunk(
     chunk_records: list[bytes],
     chunk_times: dict[int, int],
     done: bool,
+    extra: dict | None = None,
 ) -> bytes:
     points_bytes = _U64.pack(len(chunk_records)) + b"".join(chunk_records)
     times_bytes = _U64.pack(len(chunk_times)) + b"".join(
@@ -65,6 +66,8 @@ def _encode_point_chunk(
             {"name": "points_t.bin", "base64": base64.b64encode(times_bytes).decode("ascii")},
         ],
     }
+    if extra:
+        payload.update(extra)
     return (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
 
 
@@ -97,18 +100,58 @@ def _iter_streamed_v2_point_chunks(
     limit: int | None,
     chunk_size: int,
     cancel_event: threading.Event,
+    tracks_mode: Literal["sampled", "all"] | None = None,
+    max_tracks: int | None = None,
 ) -> Iterator[bytes]:
+    full_flag = tracks_mode == "all"
+    eff_max_tracks = (
+        max_tracks
+        if max_tracks is not None
+        else (
+            int(getattr(library, "DEFAULT_MAX_TRACKS", DEFAULT_MAX_TRACKS))
+            if tracks_mode == "sampled"
+            else None
+        )
+    )
     plan = None
     if limit is None and offset == 0:
         plan_fn = getattr(library, "plan_v2_track_first_preview", None)
         if callable(plan_fn):
-            plan = plan_fn(path, budget=budget, seed=0)
+            if full_flag or eff_max_tracks is not None:
+                plan = plan_fn(
+                    path, budget=budget, max_tracks=eff_max_tracks, full=full_flag, seed=0
+                )
+            else:
+                plan = plan_fn(path, budget=budget, seed=0)
+    extra_meta: dict | None = None
     if plan is not None:
         total = plan.total_points
         indices = plan.selected_point_indices
+        if tracks_mode is not None or max_tracks is not None:
+            extra_meta = {
+                "tracks_mode": "all" if full_flag else "sampled",
+                "total_tracks": plan.total_tracks,
+                "selected_tracks": len(plan.selected_tids),
+                "sampled_tracks": plan.sampled_tracks,
+                "untracked_total": plan.untracked_total,
+                "untracked_shown": plan.untracked_shown,
+                "target_shown": len(indices),
+            }
     else:
         total = int(library.v2_point_count(path))
-        indices = _select_point_indices(total, budget=budget, offset=offset, limit=limit)
+        indices = (
+            list(range(total))
+            if (full_flag and limit is None and offset == 0)
+            else _select_point_indices(total, budget=budget, offset=offset, limit=limit)
+        )
+        if tracks_mode is not None or max_tracks is not None:
+            extra_meta = {
+                "tracks_mode": "all" if full_flag else "sampled",
+                "total_tracks": 0,
+                "selected_tracks": 0,
+                "sampled_tracks": False,
+                "target_shown": len(indices),
+            }
     if not indices:
         yield _encode_point_chunk(
             chunk_index=0,
@@ -117,6 +160,7 @@ def _iter_streamed_v2_point_chunks(
             chunk_records=[],
             chunk_times={},
             done=True,
+            extra=extra_meta,
         )
         return
 
@@ -148,6 +192,7 @@ def _iter_streamed_v2_point_chunks(
                 chunk_records=records,
                 chunk_times=chunk_times,
                 done=is_last,
+                extra=extra_meta,
             )
             chunk_index += 1
             cap = next_chunk_cap(chunk_index)
@@ -166,6 +211,8 @@ def _iter_streamed_point_chunks(
     limit: int | None,
     chunk_size: int,
     cancel_event: threading.Event,
+    tracks_mode: Literal["sampled", "all"] | None = None,
+    max_tracks: int | None = None,
 ) -> Iterator[bytes]:
     is_v2_fn = getattr(library, "is_v2_preview_dir", None)
     if callable(is_v2_fn) and is_v2_fn(path):
@@ -177,6 +224,8 @@ def _iter_streamed_point_chunks(
             limit=limit,
             chunk_size=chunk_size,
             cancel_event=cancel_event,
+            tracks_mode=tracks_mode,
+            max_tracks=max_tracks,
         )
         return
     root = library._directory(path)
@@ -372,9 +421,11 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
             raise HTTPException(422, "camera page limit exceeds 100000")
         if stream and part != "points":
             raise HTTPException(422, "stream is only supported for part=points")
-        if (tracks_mode is not None or max_tracks is not None or raw) and part != "tracks":
+        if raw and part != "tracks":
+            raise HTTPException(422, "raw is only supported for part=tracks")
+        if (tracks_mode is not None or max_tracks is not None) and part not in ("tracks", "points"):
             raise HTTPException(
-                422, "tracks_mode/max_tracks/raw are only supported for part=tracks"
+                422, "tracks_mode/max_tracks are only supported for part=tracks or part=points"
             )
         if tracks_mode == "all" and max_tracks is not None:
             raise HTTPException(422, "max_tracks cannot be combined with tracks_mode=all")
@@ -441,6 +492,8 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
                         offset,
                         limit,
                         chunk,
+                        tracks_mode,
+                        max_tracks,
                     ),
                     implementation,
                     extra_paths=extra,
@@ -500,6 +553,8 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
                                 limit=limit,
                                 chunk_size=chunk,
                                 cancel_event=cancel_event,
+                                tracks_mode=tracks_mode,
+                                max_tracks=max_tracks,
                             )
                         )
                         for line in chunk_iter:
@@ -623,15 +678,22 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
                         and caps_for_points.dense_diagnostic
                     ):
                         raise ValueError(caps_for_points.dense_diagnostic)
-                    result = asdict(
-                        library.preview_files(
-                            path,
-                            part=part,
-                            budget=budget,
-                            offset=offset,
-                            limit=limit,
-                        )
-                    )
+                    pf_kwargs: dict = {
+                        "part": part,
+                        "budget": budget,
+                        "offset": offset,
+                        "limit": limit,
+                    }
+                    if part == "points" and (tracks_mode is not None or max_tracks is not None):
+                        if tracks_mode == "all":
+                            pf_kwargs["full"] = True
+                        else:
+                            pf_kwargs["max_tracks"] = (
+                                max_tracks
+                                if max_tracks is not None
+                                else int(getattr(library, "DEFAULT_MAX_TRACKS", DEFAULT_MAX_TRACKS))
+                            )
+                    result = asdict(library.preview_files(path, **pf_kwargs))
                     result["files"] = [
                         {"name": name, "base64": base64.b64encode(data).decode("ascii")}
                         for name, data in result["files"].items()
@@ -674,6 +736,13 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
                         path,
                         "tracks",
                         (budget, offset, limit, tracks_mode, max_tracks, raw),
+                        implementation,
+                    )
+                if part == "points":
+                    return scan_key(
+                        path,
+                        "points",
+                        (budget, offset, limit, tracks_mode, max_tracks),
                         implementation,
                     )
                 return scan_key(path, part, (budget, offset, limit), implementation)

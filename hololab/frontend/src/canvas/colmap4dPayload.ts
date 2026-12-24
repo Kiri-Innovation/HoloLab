@@ -115,6 +115,13 @@ interface WirePointChunk {
   done?: boolean;
   error?: string;
   files?: WireFile[];
+  tracks_mode?: Colmap4dTracksMode;
+  total_tracks?: number;
+  selected_tracks?: number;
+  sampled_tracks?: boolean;
+  untracked_total?: number;
+  untracked_shown?: number;
+  target_shown?: number;
 }
 export interface Colmap4dPointChunk {
   chunkIndex: number;
@@ -123,6 +130,13 @@ export interface Colmap4dPointChunk {
   chunkShown: number;
   done: boolean;
   files: {name: string; blob: Blob}[];
+  tracksMode?: Colmap4dTracksMode;
+  totalTracks?: number;
+  selectedTracks?: number;
+  sampledTracks?: boolean;
+  untrackedTotal?: number;
+  untrackedShown?: number;
+  targetShown?: number;
 }
 function decodeWireFiles(files: WireFile[]) {
   return files.map(file => ({
@@ -334,11 +348,27 @@ export async function streamColmap4dPoints(
     cache?: RequestCache;
     budget?: number;
     chunk?: number;
+    tracksMode?: Colmap4dTracksMode;
+    maxTracks?: number;
     onChunk: (chunk: Colmap4dPointChunk) => void;
   },
-): Promise<{total: number; shown: number}> {
-  const {signal, cache, budget = 200_000, chunk = 20_000, onChunk} = options;
-  const url = colmap4dRequestUrl(proxyUrl, 'points', {stream: true, budget, chunk});
+): Promise<{
+  total: number;
+  shown: number;
+  tracksMode?: Colmap4dTracksMode;
+  sampledTracks?: boolean;
+  selectedTracks?: number;
+  totalTracks?: number;
+}> {
+  const {signal, cache, budget = 200_000, chunk = 20_000, tracksMode, maxTracks, onChunk} = options;
+  const params: Record<string, string | number | boolean | undefined> = {stream: true, budget, chunk};
+  if (tracksMode === 'all') {
+    params.tracks_mode = 'all';
+  } else if (tracksMode === 'sampled' || maxTracks !== undefined) {
+    params.tracks_mode = 'sampled';
+    params.max_tracks = maxTracks ?? DEFAULT_MAX_TRACKS;
+  }
+  const url = colmap4dRequestUrl(proxyUrl, 'points', params);
   const r = await fetch(url, {signal, cache});
   if (!r.ok) {
     const detail = await r.json().then(data => data.detail).catch(() => '');
@@ -352,6 +382,9 @@ export async function streamColmap4dPoints(
       throw new Error('Invalid preview response');
     }
     const result = data.result as WirePreview;
+    if (tracksMode === 'all' && result.shown < result.total) {
+      throw new Error('当前计算节点预览服务尚未支持全量点云加载，请重启或更新预览服务后重试');
+    }
     onChunk({
       chunkIndex: 0,
       total: result.total,
@@ -369,6 +402,10 @@ export async function streamColmap4dPoints(
   let finished = false;
   let total = 0;
   let shown = 0;
+  let resolvedTracksMode: Colmap4dTracksMode | undefined;
+  let sampledTracks: boolean | undefined;
+  let selectedTracks: number | undefined;
+  let totalTracks: number | undefined;
 
   const consumeLine = (rawLine: string) => {
     const line = rawLine.trim();
@@ -385,8 +422,17 @@ export async function streamColmap4dPoints(
     }
     total = msg.total ?? total;
     shown = msg.shown ?? shown;
+    if (msg.tracks_mode !== undefined) resolvedTracksMode = msg.tracks_mode;
+    if (msg.sampled_tracks !== undefined) sampledTracks = msg.sampled_tracks;
+    if (msg.selected_tracks !== undefined) selectedTracks = msg.selected_tracks;
+    if (msg.total_tracks !== undefined) totalTracks = msg.total_tracks;
     const done = Boolean(msg.done);
-    if (done) finished = true;
+    if (done) {
+      if (tracksMode === 'all' && resolvedTracksMode !== 'all' && shown < total) {
+        throw new Error('当前计算节点预览服务尚未支持全量点云加载（仅返回抽样结果），请重启或更新预览服务后重试');
+      }
+      finished = true;
+    }
     onChunk({
       chunkIndex: msg.chunk_index ?? 0,
       total,
@@ -394,6 +440,13 @@ export async function streamColmap4dPoints(
       chunkShown: msg.chunk_shown ?? 0,
       done,
       files: decodeWireFiles(msg.files),
+      tracksMode: msg.tracks_mode,
+      totalTracks: msg.total_tracks,
+      selectedTracks: msg.selected_tracks,
+      sampledTracks: msg.sampled_tracks,
+      untrackedTotal: msg.untracked_total,
+      untrackedShown: msg.untracked_shown,
+      targetShown: msg.target_shown,
     });
   };
 
@@ -417,5 +470,12 @@ export async function streamColmap4dPoints(
   if (!finished) {
     throw new Error('点云流提前中断，请重试');
   }
-  return {total, shown};
+  return {
+    total,
+    shown,
+    tracksMode: resolvedTracksMode,
+    sampledTracks,
+    selectedTracks,
+    totalTracks,
+  };
 }

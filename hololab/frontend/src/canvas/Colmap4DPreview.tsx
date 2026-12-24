@@ -32,6 +32,8 @@ interface PointsStatus {
   state: StageState;
   shown: number;
   total: number;
+  targetShown?: number;
+  mode?: Colmap4dTracksMode;
   error?: string;
 }
 
@@ -221,6 +223,7 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
     let tracksAbort: AbortController | null = null;
     let tracksSampledLoaded = false;
     let tracksAllLoaded = false;
+    let pointsAllLoaded = false;
     let tracksInFlightMode: Colmap4dTracksMode | null = null;
     let modelTracksCount = 0;
 
@@ -288,7 +291,7 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
         return;
       }
       if (mode === 'sampled' && tracksSampledLoaded) return;
-      if (mode === 'all' && tracksAllLoaded) return;
+      if (mode === 'all' && tracksAllLoaded && pointsAllLoaded) return;
       if (tracksInFlightMode === mode) return;
 
       tracksAbort?.abort();
@@ -299,43 +302,91 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
       tracksInFlightMode = mode;
       setTracksStatus({state: 'loading', mode});
 
-      void loadColmap4dTracks(baseUrl, ctl.signal, cache, {
-        mode,
-        maxTracks: mode === 'sampled' ? (maxTracks ?? DEFAULT_MAX_TRACKS) : undefined,
-        raw: true,
-      })
-        .then((res) => {
+      const tracksReq =
+        mode === 'all' && tracksAllLoaded
+          ? Promise.resolve(null)
+          : loadColmap4dTracks(baseUrl, ctl.signal, cache, {
+              mode,
+              maxTracks: mode === 'sampled' ? (maxTracks ?? DEFAULT_MAX_TRACKS) : undefined,
+              raw: true,
+            });
+
+      // In 'all' mode, also stream ALL points matching ALL tracks so displayed points and tracks
+      // remain 1-to-1 consistent (never leaving full tracks with only 1,000 tracks' points).
+      const pointsAllReq =
+        mode === 'all' && !camsOnly && !pointsAllLoaded
+          ? (() => {
+              setPoints(prev => ({...prev, state: 'loading', mode: 'all', shown: 0}));
+              return streamColmap4dPoints(baseUrl, {
+                signal: ctl.signal,
+                cache,
+                tracksMode: 'all',
+                chunk: 100_000,
+                onChunk: (chunk) => {
+                  if (!alive || ctl.signal.aborted) return;
+                  if (chunk.chunkShown > 0 || chunk.chunkIndex === 0 || chunk.done) {
+                    postToViewer({
+                      type: 'colmap-append-points',
+                      files: chunk.files,
+                      reset: chunk.chunkIndex === 0,
+                      target: 'all',
+                      done: chunk.done,
+                      totalPoints: chunk.total,
+                      shownPoints: chunk.shown,
+                    });
+                  }
+                  setPoints({
+                    state: chunk.done ? 'loaded' : 'loading',
+                    shown: chunk.shown,
+                    total: chunk.total,
+                    targetShown: chunk.targetShown,
+                    mode: 'all',
+                  });
+                },
+              });
+            })()
+          : Promise.resolve(null);
+
+      void Promise.all([tracksReq, pointsAllReq])
+        .then(([res, ptsRes]) => {
           if (!alive || ctl.signal.aborted) return;
           if (mode === 'all') {
             tracksAllLoaded = true;
+            if (ptsRes !== null || camsOnly) pointsAllLoaded = true;
           } else {
             tracksSampledLoaded = true;
-            if (!res.sampled) tracksAllLoaded = true;
+            if (res && !res.sampled) tracksAllLoaded = true;
           }
           setTracksStatus({state: 'loaded', mode});
-          postToViewer({
-            type: 'colmap-append-tracks',
-            mode,
-            files: res.files,
-            meta: {
-              mode: res.mode,
-              maxTracks: res.maxTracks,
-              totalTracks: res.totalTracks,
-              shownTracks: res.shownTracks,
-              selectedTracks: res.selectedTracks,
-              segmentRunCount: res.segmentRunCount,
-              totalVertices: res.totalVertices,
-              shownVertices: res.shownVertices,
-              gapThresholdNs: res.gapThresholdNs,
-              brokenGapCount: res.brokenGapCount,
-              sampled: res.sampled,
-            },
-          });
+          if (res) {
+            postToViewer({
+              type: 'colmap-append-tracks',
+              mode,
+              files: res.files,
+              meta: {
+                mode: res.mode,
+                maxTracks: res.maxTracks,
+                totalTracks: res.totalTracks,
+                shownTracks: res.shownTracks,
+                selectedTracks: res.selectedTracks,
+                segmentRunCount: res.segmentRunCount,
+                totalVertices: res.totalVertices,
+                shownVertices: res.shownVertices,
+                gapThresholdNs: res.gapThresholdNs,
+                brokenGapCount: res.brokenGapCount,
+                sampled: res.sampled,
+              },
+            });
+          }
         })
         .catch((e) => {
-          if (!alive || ctl.signal.aborted) return;
-          const message = (e as Error)?.message || (mode === 'all' ? '全量轨迹加载失败' : '轨迹加载失败');
+          ctl.abort();
+          if (!alive || abort.signal.aborted) return;
+          const message = (e as Error)?.message || (mode === 'all' ? '全量轨迹/点云加载失败' : '轨迹加载失败');
           setTracksStatus({state: 'error', mode, error: message});
+          if (mode === 'all') {
+            setPoints(prev => (prev.mode === 'all' ? {...prev, state: 'loaded', mode: 'sampled'} : prev));
+          }
           postToViewer({type: 'colmap-tracks-error', mode, error: message});
         })
         .finally(() => {
@@ -432,26 +483,37 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
       pointsAbort = ctl;
       const onParentAbort = () => ctl.abort();
       abort.signal.addEventListener('abort', onParentAbort, {once: true});
-      setPoints({state: 'loading', shown: 0, total: 0});
+      const useTrackFirstCap = modelTracksCount > 0;
+      setPoints({state: 'loading', shown: 0, total: 0, mode: useTrackFirstCap ? 'sampled' : undefined});
 
       void streamColmap4dPoints(baseUrl, {
         signal: ctl.signal,
         cache,
+        tracksMode: useTrackFirstCap ? 'sampled' : undefined,
+        maxTracks: useTrackFirstCap ? DEFAULT_MAX_TRACKS : undefined,
         onChunk: (chunk) => {
           if (!alive || ctl.signal.aborted) return;
-          if (chunk.chunkShown > 0 || chunk.chunkIndex === 0) {
+          if (chunk.chunkShown > 0 || chunk.chunkIndex === 0 || chunk.done) {
             postToViewer({
               type: 'colmap-append-points',
               files: chunk.files,
               reset: chunk.chunkIndex === 0,
+              target: 'sampled',
+              done: chunk.done,
+              alreadyComplete: useTrackFirstCap && chunk.sampledTracks === false,
               totalPoints: chunk.total,
               shownPoints: chunk.shown,
             });
+          }
+          if (chunk.done && useTrackFirstCap && chunk.sampledTracks === false) {
+            pointsAllLoaded = true;
           }
           setPoints({
             state: chunk.done ? 'loaded' : 'loading',
             shown: chunk.shown,
             total: chunk.total,
+            targetShown: chunk.targetShown,
+            mode: useTrackFirstCap ? 'sampled' : undefined,
           });
         },
       }).catch((e) => {
@@ -561,10 +623,12 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
 
   const progressParts: string[] = [];
   if (points.state === 'loading') {
+    const denom = points.targetShown ?? (points.mode === 'all' ? points.total : Math.min(points.total, 200_000));
+    const label = points.mode === 'all' ? '全量点云' : '点云';
     progressParts.push(
       points.shown > 0
-        ? `点云 ${points.shown.toLocaleString()}${points.total > 0 ? ` / ${Math.min(points.total, 200_000).toLocaleString()}` : ''}`
-        : '点云加载中…',
+        ? `${label} ${points.shown.toLocaleString()}${denom > 0 ? ` / ${denom.toLocaleString()}` : ''}`
+        : `${label}加载中…`,
     );
   }
   if (tracksStatus.state === 'loading') {

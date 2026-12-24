@@ -773,6 +773,75 @@ def test_v2_tracks_sampled_and_full_modes_json_and_raw(tmp_path: Path):
         == 422
     )
     assert (
-        client.get("/_format/colmap4d/tracked_modes?part=points&tracks_mode=all").status_code == 422
+        client.get(
+            "/_format/colmap4d/tracked_modes?part=points&tracks_mode=all&max_tracks=10"
+        ).status_code
+        == 422
+    )
+    assert (
+        client.get("/_format/colmap4d/tracked_modes?part=cameras&tracks_mode=all").status_code
+        == 422
     )
     assert client.get("/_format/colmap4d/tracked_modes?part=points&raw=true").status_code == 422
+
+    # Streamed part=points with tracks_mode=sampled&max_tracks=6 MUST match part=tracks 1-to-1
+    r_pts_s = client.get(
+        "/_format/colmap4d/tracked_modes?part=points&stream=true&tracks_mode=sampled&max_tracks=6&budget=5&chunk=25"
+    )
+    assert r_pts_s.status_code == 200
+    pts_s_chunks = [json.loads(line) for line in r_pts_s.text.splitlines() if line.strip()]
+    assert pts_s_chunks[-1]["done"] is True
+    assert pts_s_chunks[-1]["tracks_mode"] == "sampled"
+    assert pts_s_chunks[-1]["sampled_tracks"] is True
+    assert pts_s_chunks[-1]["total_tracks"] == 20
+    assert pts_s_chunks[-1]["selected_tracks"] == 6
+    assert pts_s_chunks[-1]["shown"] == 60
+    assert pts_s_chunks[-1]["total"] == 200
+
+    # Parse actual Point3D IDs from streamed sampled points and verify 1-to-1 match with sampled tracks
+    import struct
+
+    def _extract_point3d_ids(chunks):
+        ids = set()
+        for ch in chunks:
+            raw = _decode_wire_file(ch["files"], "points3D.bin")
+            count = struct.unpack_from("<Q", raw, 0)[0]
+            off = 8
+            for _ in range(count):
+                pid = struct.unpack_from("<Q", raw, off)[0]
+                off += 8 + 24 + 3 + 8
+                tlen = struct.unpack_from("<Q", raw, off)[0]
+                off += 8 + tlen * 8
+                ids.add(pid)
+        return ids
+
+    def _extract_track_ids(tracks_bin: bytes):
+        run_count = struct.unpack_from("<I", tracks_bin, 20)[0]
+        off = 56
+        tids = set()
+        for _ in range(run_count):
+            tid, nverts = struct.unpack_from("<QI", tracks_bin, off)
+            off += 16 + nverts * 20
+            tids.add(tid)
+        return tids
+
+    sampled_track_ids = _extract_track_ids(r_raw_s.content)
+    assert len(sampled_track_ids) == 6
+    sampled_pids = _extract_point3d_ids(pts_s_chunks)
+    expected_sampled_pids = {tid * 100 + step for tid in sampled_track_ids for step in range(10)}
+    assert sampled_pids == expected_sampled_pids  # ZERO unselected track points!
+
+    # Streamed part=points with tracks_mode=all MUST return all 200 points (no 200k/budget truncation)
+    r_pts_a = client.get(
+        "/_format/colmap4d/tracked_modes?part=points&stream=true&tracks_mode=all&budget=5&chunk=70"
+    )
+    assert r_pts_a.status_code == 200
+    pts_a_chunks = [json.loads(line) for line in r_pts_a.text.splitlines() if line.strip()]
+    assert pts_a_chunks[-1]["done"] is True
+    assert pts_a_chunks[-1]["tracks_mode"] == "all"
+    assert pts_a_chunks[-1]["sampled_tracks"] is False
+    assert pts_a_chunks[-1]["selected_tracks"] == 20
+    assert pts_a_chunks[-1]["shown"] == 200
+    assert pts_a_chunks[-1]["total"] == 200
+    all_pids = _extract_point3d_ids(pts_a_chunks)
+    assert all_pids == {tid * 100 + step for tid in range(1, 21) for step in range(10)}

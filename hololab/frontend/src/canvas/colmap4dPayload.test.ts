@@ -285,3 +285,107 @@ test('loads sampled (1000) and full raw binary tracks and rejects truncated/samp
   await expect(loadColmap4dTracks(base, new AbortController().signal, undefined, {mode: 'all'}))
     .rejects.toThrow('抽样');
 });
+
+test('streams track-first sampled and full points and rejects legacy truncated full point responses', async () => {
+  expect(
+    colmap4dRequestUrl(base, 'points', {
+      stream: true,
+      chunk: 20000,
+      tracks_mode: 'sampled',
+      max_tracks: 1000,
+    }),
+  ).toBe(
+    '/proxy/node/_format/colmap4d/w/workflow/j/job/colmap4d/sparse/0?part=points&stream=true&chunk=20000&tracks_mode=sampled&max_tracks=1000',
+  );
+  expect(
+    colmap4dRequestUrl(base, 'points', {
+      stream: true,
+      chunk: 100000,
+      tracks_mode: 'all',
+    }),
+  ).toBe(
+    '/proxy/node/_format/colmap4d/w/workflow/j/job/colmap4d/sparse/0?part=points&stream=true&chunk=100000&tracks_mode=all',
+  );
+
+  // Sampled track-first point stream passes through sampled_tracks metadata and query params
+  const sampledLines = [
+    JSON.stringify({
+      format: 'colmap4d',
+      part: 'points',
+      chunk_index: 0,
+      total: 474997,
+      shown: 20000,
+      chunk_shown: 20000,
+      target_shown: 28893,
+      tracks_mode: 'sampled',
+      sampled_tracks: true,
+      total_tracks: 16430,
+      selected_tracks: 1000,
+      done: false,
+      files: [{name: 'points3D.bin', base64: btoa('p0')}],
+    }),
+    JSON.stringify({
+      format: 'colmap4d',
+      part: 'points',
+      chunk_index: 1,
+      total: 474997,
+      shown: 28893,
+      chunk_shown: 8893,
+      target_shown: 28893,
+      tracks_mode: 'sampled',
+      sampled_tracks: true,
+      total_tracks: 16430,
+      selected_tracks: 1000,
+      done: true,
+      files: [{name: 'points3D.bin', base64: btoa('p1')}],
+    }),
+  ].join('\n') + '\n';
+  const fetchSampledPts = vi.fn(async (url: string) => {
+    expect(url).toBe(
+      '/proxy/node/_format/colmap4d/w/workflow/j/job/colmap4d/sparse/0?part=points&stream=true&budget=200000&chunk=20000&tracks_mode=sampled&max_tracks=1000',
+    );
+    return new Response(sampledLines, {
+      headers: {'content-type': 'application/x-ndjson'},
+    });
+  });
+  vi.stubGlobal('fetch', fetchSampledPts);
+  const sampledRes = await streamColmap4dPoints(base, {
+    signal: new AbortController().signal,
+    tracksMode: 'sampled',
+    maxTracks: 1000,
+    onChunk: () => {},
+  });
+  expect(sampledRes.shown).toBe(28893);
+  expect(sampledRes.total).toBe(474997);
+  expect(sampledRes.sampledTracks).toBe(true);
+  expect(sampledRes.tracksMode).toBe('sampled');
+
+  // Legacy backend ignoring tracks_mode=all and capping at 200,000/474,997 MUST reject!
+  const legacyTruncated = JSON.stringify({
+    format: 'colmap4d',
+    part: 'points',
+    chunk_index: 0,
+    total: 474997,
+    shown: 200000,
+    chunk_shown: 200000,
+    done: true,
+    files: [{name: 'points3D.bin', base64: btoa('truncated')}],
+  }) + '\n';
+  const fetchAllLegacy = vi.fn(async (url: string) => {
+    expect(url).toBe(
+      '/proxy/node/_format/colmap4d/w/workflow/j/job/colmap4d/sparse/0?part=points&stream=true&budget=200000&chunk=100000&tracks_mode=all',
+    );
+    return new Response(legacyTruncated, {
+      headers: {'content-type': 'application/x-ndjson'},
+    });
+  });
+  vi.stubGlobal('fetch', fetchAllLegacy);
+  await expect(
+    streamColmap4dPoints(base, {
+      signal: new AbortController().signal,
+      tracksMode: 'all',
+      chunk: 100000,
+      onChunk: () => {},
+    }),
+  ).rejects.toThrow('全量点云');
+});
