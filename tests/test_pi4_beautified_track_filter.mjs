@@ -502,8 +502,8 @@ test("real cam9 beautified scene (5dce68c6): spatial grazing filter removes red-
   console.log(`[bench] cam9 5dce68c6 grazing: precompute=${elapsedMs.toFixed(1)}ms, cutEdges@76deg=${cutEdges}/${validEdges} (${cutPct.toFixed(2)}%)`);
 });
 
-test("track-ID sampling: shared default cap 1000, unbiased, deterministic, handles <cap and 0", () => {
-  assert.equal(DEFAULT_MAX_TRACKS, 1000);
+test("track-ID sampling: shared default cap 4096, unbiased, deterministic, handles <cap and 0", () => {
+  assert.equal(DEFAULT_MAX_TRACKS, 4096);
   assert.equal(DEFAULT_TRACK_SAMPLE_SEED, 0);
 
   // Zero tracks
@@ -515,39 +515,42 @@ test("track-ID sampling: shared default cap 1000, unbiased, deterministic, handl
     { shown: 0, total: 0, isSampled: false },
   );
 
-  // Legacy sparse (< 1000, e.g., 64) retains every track without sampling
-  const sparse = selectSampledTrackIndices(64);
-  assert.equal(sparse.length, 64);
-  assert.deepEqual(Array.from(sparse), Array.from({ length: 64 }, (_, i) => i));
-  const sparseScope = resolveTrackScopeState({ totalTracks: 64, mode: "sampled", sampledIndices: sparse });
-  assert.equal(sparseScope.shownTracks, 64);
-  assert.equal(sparseScope.totalTracks, 64);
-  assert.equal(sparseScope.isSampled, false);
-  assert.equal(sparseScope.activeIndices, null);
+  // Legacy sparse & mid-size (< 4096, e.g., 64 and 2,366) retain every track without sampling
+  for (const underCount of [64, 2366]) {
+    const under = selectSampledTrackIndices(underCount);
+    assert.equal(under.length, underCount);
+    assert.equal(under[0], 0);
+    assert.equal(under[underCount - 1], underCount - 1);
+    const underScope = resolveTrackScopeState({ totalTracks: underCount, mode: "sampled", sampledIndices: under });
+    assert.equal(underScope.shownTracks, underCount);
+    assert.equal(underScope.totalTracks, underCount);
+    assert.equal(underScope.isSampled, false);
+    assert.equal(underScope.activeIndices, null);
+  }
 
-  // Dense scene (53,720 queries): exact 1000 distinct sorted track IDs, deterministic, unbiased across quartiles
+  // Dense scene (53,720 queries): exact 4096 distinct sorted track IDs, deterministic, unbiased across quartiles
   const dense1 = selectSampledTrackIndices(53720);
   const dense2 = selectSampledTrackIndices(53720);
-  assert.equal(dense1.length, 1000);
+  assert.equal(dense1.length, 4096);
   assert.deepEqual(Array.from(dense1), Array.from(dense2));
   const uniq = new Set(dense1);
-  assert.equal(uniq.size, 1000);
+  assert.equal(uniq.size, 4096);
   for (let i = 1; i < dense1.length; i++) {
     assert.ok(dense1[i] > dense1[i - 1], "selected track IDs must be strictly ascending");
   }
-  // Check quartile balance (expected ~250 each; unbiased random sample should sit well within [190, 310])
+  // Check quartile balance (expected ~1024 each; unbiased random sample should sit well within [900, 1150])
   const quartiles = [0, 0, 0, 0];
   for (const id of dense1) {
     const q = Math.min(3, Math.floor((id * 4) / 53720));
     quartiles[q]++;
   }
   for (const count of quartiles) {
-    assert.ok(count >= 190 && count <= 310, `Unexpected quartile skew: ${quartiles.join(",")}`);
+    assert.ok(count >= 900 && count <= 1150, `Unexpected quartile skew: ${quartiles.join(",")}`);
   }
 
   // Scope switching between sampled and all is reversible and lossless
   const sScope = resolveTrackScopeState({ totalTracks: 53720, mode: "sampled", sampledIndices: dense1 });
-  assert.equal(sScope.shownTracks, 1000);
+  assert.equal(sScope.shownTracks, 4096);
   assert.equal(sScope.totalTracks, 53720);
   assert.equal(sScope.isSampled, true);
   assert.equal(sScope.activeIndices, dense1);

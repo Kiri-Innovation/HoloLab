@@ -312,7 +312,7 @@ export function Colmap4DPreview({baseUrl, imagesUrl, camsOnly = false, refreshTo
             });
 
       // In 'all' mode, also stream ALL points matching ALL tracks so displayed points and tracks
-      // remain 1-to-1 consistent (never leaving full tracks with only 1,000 tracks' points).
+      // remain 1-to-1 consistent (never leaving full tracks with only 4,096 tracks' points).
       const pointsAllReq =
         mode === 'all' && !camsOnly && !pointsAllLoaded
           ? (() => {

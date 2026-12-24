@@ -179,7 +179,7 @@ async function request<T>(
 export function loadColmap4dMetadata(proxyUrl: string, signal: AbortSignal, cache?: RequestCache) {
   return request<ComponentSizes>(proxyUrl, 'metadata', signal, cache);
 }
-export const DEFAULT_MAX_TRACKS = 1000;
+export const DEFAULT_MAX_TRACKS = 4096;
 export type Colmap4dTracksMode = 'sampled' | 'all';
 
 export interface Colmap4dTracksPayload {

@@ -35,7 +35,7 @@ _U64 = struct.Struct("<Q")
 _POINT = struct.Struct("<QdddBBBdQ")
 _POINT_TIME = struct.Struct("<Qq")
 _FIRST_CHUNK_CAP = 10_000
-DEFAULT_MAX_TRACKS = 1000
+DEFAULT_MAX_TRACKS = 4096
 _TRACK_PREVIEW_HEADER_PREFIX = struct.Struct("<8sIIII")
 
 
@@ -474,6 +474,16 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
             except OSError:
                 implementation = None
 
+            eff_max_tracks = (
+                max_tracks
+                if max_tracks is not None
+                else (
+                    int(getattr(library, "DEFAULT_MAX_TRACKS", DEFAULT_MAX_TRACKS))
+                    if tracks_mode == "sampled"
+                    else None
+                )
+            )
+
             def fingerprint() -> str | None:
                 if implementation is None:
                     return None
@@ -493,7 +503,7 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
                         limit,
                         chunk,
                         tracks_mode,
-                        max_tracks,
+                        eff_max_tracks,
                     ),
                     implementation,
                     extra_paths=extra,
@@ -731,18 +741,27 @@ def mount_format_previews(app: FastAPI, resolve_path: Callable[[str], Path | Non
                         implementation,
                         extra_paths=extra,
                     )
+                eff_max_tracks = (
+                    max_tracks
+                    if max_tracks is not None
+                    else (
+                        int(getattr(library, "DEFAULT_MAX_TRACKS", DEFAULT_MAX_TRACKS))
+                        if tracks_mode == "sampled"
+                        else None
+                    )
+                )
                 if part == "tracks":
                     return scan_key(
                         path,
                         "tracks",
-                        (budget, offset, limit, tracks_mode, max_tracks, raw),
+                        (budget, offset, limit, tracks_mode, eff_max_tracks, raw),
                         implementation,
                     )
                 if part == "points":
                     return scan_key(
                         path,
                         "points",
-                        (budget, offset, limit, tracks_mode, max_tracks),
+                        (budget, offset, limit, tracks_mode, eff_max_tracks),
                         implementation,
                     )
                 return scan_key(path, part, (budget, offset, limit), implementation)

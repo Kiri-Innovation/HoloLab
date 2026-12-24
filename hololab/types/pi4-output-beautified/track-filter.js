@@ -42,7 +42,7 @@ export const DEFAULT_FRAME_TREND_MIN_EDGES = 32;
 export const DEFAULT_FRAME_TREND_MAX_RHO = 0.25;
 export const DEFAULT_FRAME_TREND_RATIO = 0.7;
 export const DEFAULT_GRAZING_ANGLE_DEG = 76;
-export const DEFAULT_MAX_TRACKS = 1000;
+export const DEFAULT_MAX_TRACKS = 4096;
 export const DEFAULT_TRACK_SAMPLE_SEED = 0;
 const EPS = 1e-9;
 

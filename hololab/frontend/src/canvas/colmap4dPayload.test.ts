@@ -211,8 +211,8 @@ test('loads authoritative colmap4d tracks payload via part=tracks', async () => 
   expect(await tracks.files[0].blob.text()).toBe('C4TP0001');
 });
 
-test('loads sampled (1000) and full raw binary tracks and rejects truncated/sampled full responses honestly', async () => {
-  expect(DEFAULT_MAX_TRACKS).toBe(1000);
+test('loads sampled (4096) and full raw binary tracks and rejects truncated/sampled full responses honestly', async () => {
+  expect(DEFAULT_MAX_TRACKS).toBe(4096);
 
   function makeTracksHeader(flags: number, totalTracks: number, shownTracks: number) {
     const buf = new ArrayBuffer(56);
@@ -229,9 +229,9 @@ test('loads sampled (1000) and full raw binary tracks and rejects truncated/samp
   // Sampled raw binary request
   const fetchSampled = vi.fn(async (url: string) => {
     expect(url).toBe(
-      '/proxy/node/_format/colmap4d/w/workflow/j/job/colmap4d/sparse/0?part=tracks&tracks_mode=sampled&max_tracks=1000&raw=true',
+      '/proxy/node/_format/colmap4d/w/workflow/j/job/colmap4d/sparse/0?part=tracks&tracks_mode=sampled&max_tracks=4096&raw=true',
     );
-    return new Response(makeTracksHeader(1, 16430, 1000), {
+    return new Response(makeTracksHeader(1, 16430, 4096), {
       headers: {
         'content-type': 'application/octet-stream',
         'x-hololab-tracks-mode': 'sampled',
@@ -243,7 +243,7 @@ test('loads sampled (1000) and full raw binary tracks and rejects truncated/samp
   const s = await loadColmap4dTracks(base, new AbortController().signal, undefined, {mode: 'sampled'});
   expect(s.mode).toBe('sampled');
   expect(s.sampled).toBe(true);
-  expect(s.shownTracks).toBe(1000);
+  expect(s.shownTracks).toBe(4096);
   expect(s.totalTracks).toBe(16430);
 
   // Full raw binary request
@@ -292,10 +292,10 @@ test('streams track-first sampled and full points and rejects legacy truncated f
       stream: true,
       chunk: 20000,
       tracks_mode: 'sampled',
-      max_tracks: 1000,
+      max_tracks: 4096,
     }),
   ).toBe(
-    '/proxy/node/_format/colmap4d/w/workflow/j/job/colmap4d/sparse/0?part=points&stream=true&chunk=20000&tracks_mode=sampled&max_tracks=1000',
+    '/proxy/node/_format/colmap4d/w/workflow/j/job/colmap4d/sparse/0?part=points&stream=true&chunk=20000&tracks_mode=sampled&max_tracks=4096',
   );
   expect(
     colmap4dRequestUrl(base, 'points', {
@@ -320,7 +320,7 @@ test('streams track-first sampled and full points and rejects legacy truncated f
       tracks_mode: 'sampled',
       sampled_tracks: true,
       total_tracks: 16430,
-      selected_tracks: 1000,
+      selected_tracks: 4096,
       done: false,
       files: [{name: 'points3D.bin', base64: btoa('p0')}],
     }),
@@ -335,14 +335,14 @@ test('streams track-first sampled and full points and rejects legacy truncated f
       tracks_mode: 'sampled',
       sampled_tracks: true,
       total_tracks: 16430,
-      selected_tracks: 1000,
+      selected_tracks: 4096,
       done: true,
       files: [{name: 'points3D.bin', base64: btoa('p1')}],
     }),
   ].join('\n') + '\n';
   const fetchSampledPts = vi.fn(async (url: string) => {
     expect(url).toBe(
-      '/proxy/node/_format/colmap4d/w/workflow/j/job/colmap4d/sparse/0?part=points&stream=true&budget=200000&chunk=20000&tracks_mode=sampled&max_tracks=1000',
+      '/proxy/node/_format/colmap4d/w/workflow/j/job/colmap4d/sparse/0?part=points&stream=true&budget=200000&chunk=20000&tracks_mode=sampled&max_tracks=4096',
     );
     return new Response(sampledLines, {
       headers: {'content-type': 'application/x-ndjson'},
@@ -352,7 +352,7 @@ test('streams track-first sampled and full points and rejects legacy truncated f
   const sampledRes = await streamColmap4dPoints(base, {
     signal: new AbortController().signal,
     tracksMode: 'sampled',
-    maxTracks: 1000,
+    maxTracks: 4096,
     onChunk: () => {},
   });
   expect(sampledRes.shown).toBe(28893);

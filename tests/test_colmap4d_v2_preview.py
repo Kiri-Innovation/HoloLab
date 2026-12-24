@@ -757,6 +757,19 @@ def test_v2_tracks_sampled_and_full_modes_json_and_raw(tmp_path: Path):
     assert r_raw_s.headers["x-hololab-tracks-shown"] == "6"
     assert r_raw_s.content == _decode_wire_file(s_res["files"], "tracks_preview.bin")
 
+    # Default tracks_mode=sampled (omitted max_tracks) must advertise default cap 4096
+    # and return all 20 tracks unsampled since 20 < 4096
+    from hololab.node import format_preview as fp_mod
+
+    assert fp_mod.DEFAULT_MAX_TRACKS == 4096
+    r_raw_default = client.get(
+        "/_format/colmap4d/tracked_modes?part=tracks&tracks_mode=sampled&raw=true"
+    )
+    assert r_raw_default.status_code == 200
+    assert r_raw_default.headers["x-hololab-tracks-max"] == "4096"
+    assert r_raw_default.headers["x-hololab-tracks-sampled"] == "false"
+    assert r_raw_default.headers["x-hololab-tracks-shown"] == "20"
+
     r_raw_a = client.get("/_format/colmap4d/tracked_modes?part=tracks&tracks_mode=all&raw=true")
     assert r_raw_a.status_code == 200
     assert r_raw_a.headers["x-hololab-tracks-mode"] == "all"
