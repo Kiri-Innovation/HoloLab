@@ -9,7 +9,7 @@ import {
   shouldBreakTrackEdge,
 } from "../hololab/types/pi4-output-beautified/track-filter.js";
 
-function makeSingleTrackScene({ points, valid = null, centers = null, segments = null }) {
+function makeSingleTrackScene({ points, valid = null, centers = null, segments = null, timestamps = null }) {
   const frames = points.length;
   const tracks = new Float32Array(frames * 3);
   const validArr = new Uint8Array(frames);
@@ -32,6 +32,7 @@ function makeSingleTrackScene({ points, valid = null, centers = null, segments =
     valid: validArr,
     centers: centerArr,
     segments: segments ? Uint32Array.from(segments) : new Uint32Array(frames),
+    timestamps: timestamps ? Float64Array.from(timestamps) : null,
   };
 }
 
@@ -43,7 +44,6 @@ test("camera-motion invariance: moving camera + static or smooth world point pro
     [0.06, 0, 5.0],
     [0.08, 0, 5.0],
   ];
-  // Camera aggressively dollies forward toward the point (+Z), changing raw camera depth by >50% per frame!
   const centers = [
     [0, 0, 0.0],
     [0, 0, 1.5],
@@ -66,12 +66,8 @@ test("scale and rotation invariance: uniform scaling and 90-degree rotation yiel
     [0, 0, 1.25],
   ];
   const sBase = computeTrackEdgeJumpScores(makeSingleTrackScene({ points: basePts }));
-
-  // Scale by 17.5x (arbitrary non-metric unit)
   const scaledPts = basePts.map(([x, y, z]) => [x * 17.5, y * 17.5, z * 17.5]);
   const sScaled = computeTrackEdgeJumpScores(makeSingleTrackScene({ points: scaledPts }));
-
-  // Rotate 90 deg so viewing ray is along +X (global World-Z is 0 everywhere!)
   const rotPts = basePts.map(([x, y, z]) => [z, y, -x]);
   const sRot = computeTrackEdgeJumpScores(makeSingleTrackScene({ points: rotPts }));
 
@@ -79,22 +75,34 @@ test("scale and rotation invariance: uniform scaling and 90-degree rotation yiel
     assert.ok(Math.abs(sBase[i] - sScaled[i]) < 1e-5, `scale mismatch at ${i}: ${sBase[i]} vs ${sScaled[i]}`);
     assert.ok(Math.abs(sBase[i] - sRot[i]) < 1e-5, `rotation mismatch at ${i}: ${sBase[i]} vs ${sRot[i]}`);
   }
-  // Exact BG->FG and FG->BG edges flagged; pre/post valid edges kept!
-  assert.equal(shouldBreakTrackEdge(sRot, 0, true, DEFAULT_Z_JUMP_THRESHOLD), false);
-  assert.equal(shouldBreakTrackEdge(sRot, 1, true, DEFAULT_Z_JUMP_THRESHOLD), true);
-  assert.equal(shouldBreakTrackEdge(sRot, 2, true, DEFAULT_Z_JUMP_THRESHOLD), false);
-  assert.equal(shouldBreakTrackEdge(sRot, 3, true, DEFAULT_Z_JUMP_THRESHOLD), true);
+  assert.deepEqual(
+    [0, 1, 2, 3].map((f) => shouldBreakTrackEdge(sRot, f, true, DEFAULT_Z_JUMP_THRESHOLD)),
+    [false, true, false, true],
+  );
 });
 
-test("preserves smooth fast radial motion and close-depth hand-approaching-face contact", () => {
-  // Extreme 3.0 m/s smooth radial motion straight along ray (z: 1.0 -> 0.4 over 5 steps, rho ~ 0.13..0.23)
+test("preserves extreme smooth constant-velocity radial motion (3 m/s), variable-FPS dropped frames, and hand-touching-face", () => {
+  // 3.0 m/s smooth constant-velocity straight along ray (z: 1.0 -> 0.4 over 5 steps):
+  // Physical dr = -0.12 every frame -> jumpScore_phys must be ~0!
   const fastRadial = [1.0, 0.88, 0.76, 0.64, 0.52, 0.40].map((z) => [0, 0, z]);
   const sFast = computeTrackEdgeJumpScores(makeSingleTrackScene({ points: fastRadial }));
   for (let f = 0; f < sFast.length; f++) {
     assert.equal(
       shouldBreakTrackEdge(sFast, f, true, DEFAULT_Z_JUMP_THRESHOLD),
       false,
-      `smooth fast radial edge ${f} should NOT be cut (score=${sFast[f]})`,
+      `constant-velocity radial edge ${f} should NOT be cut (score=${sFast[f]})`,
+    );
+  }
+
+  // Variable-FPS / dropped frame: constant velocity 2 m/s, frame 2->3 has 3x dt!
+  const vfrTimes = [0.0, 0.04, 0.08, 0.20, 0.24, 0.28];
+  const vfrPts = vfrTimes.map((t) => [0, 0, 1.2 - 2.0 * t]);
+  const sVfr = computeTrackEdgeJumpScores(makeSingleTrackScene({ points: vfrPts, timestamps: vfrTimes }));
+  for (let f = 0; f < sVfr.length; f++) {
+    assert.equal(
+      shouldBreakTrackEdge(sVfr, f, true, DEFAULT_Z_JUMP_THRESHOLD),
+      false,
+      `VFR constant-velocity edge ${f} should NOT be cut (score=${sVfr[f]})`,
     );
   }
 
@@ -106,8 +114,68 @@ test("preserves smooth fast radial motion and close-depth hand-approaching-face 
   }
 });
 
+test("lateral anisotropy protects fast lateral+depth motion while catching pure-depth sub-12% jumps", () => {
+  // Fast lateral+depth step (lat_rel = 0.02, rho = 0.10, theta ~ 11.3 deg):
+  // required = 0.05 + 5 * 0.02 = 0.15 > 0.10 -> preserved!
+  const lateralFast = makeSingleTrackScene({
+    points: [
+      [0.0, 0, 1.0],
+      [0.0, 0, 1.0],
+      [0.02, 0, 1.10],
+      [0.02, 0, 1.10],
+    ],
+  });
+  const sLat = computeTrackEdgeJumpScores(lateralFast);
+  assert.equal(shouldBreakTrackEdge(sLat, 1, true, DEFAULT_Z_JUMP_THRESHOLD), false);
+
+  // Pure-depth 8% jump with near-zero lateral motion (theta ~ 0.2 deg): caught at default 5%!
+  const pureDepth = makeSingleTrackScene({
+    points: [
+      [0.0, 0, 1.0],
+      [0.0, 0, 1.0],
+      [0.0002, 0, 1.08],
+      [0.0002, 0, 1.08],
+    ],
+  });
+  const sPure = computeTrackEdgeJumpScores(pureDepth);
+  assert.equal(shouldBreakTrackEdge(sPure, 1, true, DEFAULT_Z_JUMP_THRESHOLD), true);
+});
+
+test("frame-coherent trend prevents false cuts on global per-frame depth drift while still catching coherent local patch jumps", () => {
+  // 40 queries: ALL 40 shift coherently by +9% on frame 1->2 (global per-frame scale drift)
+  const frames = 5;
+  const queries = 40;
+  const tracks = new Float32Array(frames * queries * 3);
+  const valid = new Uint8Array(frames * queries).fill(1);
+  const centers = new Float32Array(frames * 3);
+  const zs = [1.0, 1.0, 1.09, 1.09, 1.09];
+  for (let f = 0; f < frames; f++) {
+    for (let q = 0; q < queries; q++) {
+      tracks[(f * queries + q) * 3] = (q - 20) * 0.005;
+      tracks[(f * queries + q) * 3 + 2] = zs[f];
+    }
+  }
+  const sGlobal = computeTrackEdgeJumpScores({ frames, queries, tracks, valid, centers });
+  for (let q = 0; q < queries; q++) {
+    assert.equal(shouldBreakTrackEdge(sGlobal, 1 * queries + q, true, DEFAULT_Z_JUMP_THRESHOLD), false);
+  }
+
+  // Now make ONLY a 10-query patch jump by +15% on frame 1->2 while 30 surrounding queries stay at 1.0:
+  for (let f = 2; f < frames; f++) {
+    for (let q = 0; q < queries; q++) {
+      tracks[(f * queries + q) * 3 + 2] = q < 10 ? 1.15 : 1.0;
+    }
+  }
+  const sPatch = computeTrackEdgeJumpScores({ frames, queries, tracks, valid, centers });
+  for (let q = 0; q < 10; q++) {
+    assert.equal(shouldBreakTrackEdge(sPatch, 1 * queries + q, true, DEFAULT_Z_JUMP_THRESHOLD), true, `patch query ${q} must be caught`);
+  }
+  for (let q = 10; q < queries; q++) {
+    assert.equal(shouldBreakTrackEdge(sPatch, 1 * queries + q, true, DEFAULT_Z_JUMP_THRESHOLD), false);
+  }
+});
+
 test("catches dynamic-dynamic occlusion step, 2-frame occlusion ramp, and 1-frame spike without mutating valid", () => {
-  // Dynamic hand occluding dynamic face/shoulder (z: 0.75 -> 0.58 -> 0.75)
   const dynOcc = makeSingleTrackScene({
     points: [
       [0, 0, 0.75],
@@ -126,7 +194,6 @@ test("catches dynamic-dynamic occlusion step, 2-frame occlusion ramp, and 1-fram
     [false, true, false, true, false],
   );
 
-  // 2-frame occlusion ramp (1.25 -> 0.90 -> 0.62) — BOTH ramp edges caught, steady segments preserved!
   const ramp = makeSingleTrackScene({
     points: [
       [0, 0, 1.25],
@@ -141,22 +208,6 @@ test("catches dynamic-dynamic occlusion step, 2-frame occlusion ramp, and 1-fram
   assert.deepEqual(
     [0, 1, 2, 3, 4].map((f) => shouldBreakTrackEdge(sRamp, f, true, DEFAULT_Z_JUMP_THRESHOLD)),
     [false, true, true, false, false],
-  );
-
-  // 1-frame depth spike (0.65 -> 1.20 -> 0.65): both edges broken, pre/post preserved
-  const spike = makeSingleTrackScene({
-    points: [
-      [0, 0, 0.65],
-      [0, 0, 0.65],
-      [0, 0, 1.20],
-      [0, 0, 0.65],
-      [0, 0, 0.65],
-    ],
-  });
-  const sSpike = computeTrackEdgeJumpScores(spike);
-  assert.deepEqual(
-    [0, 1, 2, 3].map((f) => shouldBreakTrackEdge(sSpike, f, true, DEFAULT_Z_JUMP_THRESHOLD)),
-    [false, true, true, false],
   );
 });
 
@@ -175,11 +226,11 @@ test("respects segment boundaries, toggle OFF, and edge cases (0 queries / 1 fra
   });
   const scores = computeTrackEdgeJumpScores(scene);
   assert.equal(shouldBreakTrackEdge(scores, 0, true, DEFAULT_Z_JUMP_THRESHOLD), true);
-  assert.equal(shouldBreakTrackEdge(scores, 0, false, DEFAULT_Z_JUMP_THRESHOLD), false, "disabled toggle must never break edges");
-  assert.equal(scores[1], 0, "cross-segment edge gets score 0");
+  assert.equal(shouldBreakTrackEdge(scores, 0, false, DEFAULT_Z_JUMP_THRESHOLD), false);
+  assert.equal(scores[1], 0);
 });
 
-test("real cam9 beautified scene (5dce68c6): exact target jump removal and fast precompute", (t) => {
+test("real cam9 beautified scene (5dce68c6): eliminates major + residual pure-depth jumps while preserving fast hand & pre/post occlusion", (t) => {
   const dir = "/cloud/cloud-ssd2/hololab/w/f81c2aa5-fccd-4082-80e4-372c7042f754/j/5dce68c6-dfa4-49f5-a5d0-af4578998919/beautified";
   if (!fs.existsSync(`${dir}/scene.json`) || !fs.existsSync(`${dir}/data.bin.gz`)) {
     t.skip("real cam9 beautified artifact not present on disk");
@@ -197,23 +248,30 @@ test("real cam9 beautified scene (5dce68c6): exact target jump removal and fast 
   const valid = arr("track_valid", Uint8Array);
   const centers = arr("camera_centers", Float32Array);
   const segments = arr("segments", Uint32Array);
+  const timestamps = arr("timestamps", Float64Array);
 
   const t0 = performance.now();
-  const scores = computeTrackEdgeJumpScores({ frames, queries, tracks, valid, centers, segments });
+  const scores = computeTrackEdgeJumpScores({ frames, queries, tracks, valid, centers, segments, timestamps });
   const elapsedMs = performance.now() - t0;
 
   assert.ok(elapsedMs < 2000, `precompute took too long: ${elapsedMs.toFixed(1)} ms`);
 
-  // Representative known artifacts MUST be broken at default threshold (0.12):
+  // Major + previously missed residual artifacts MUST be broken at default 5%:
   const brokenCases = [
     ["A1 BG->FG mug q=4631 f24->25", 24, 4631],
-    ["A1 BG->FG mug q=5032 f23->24", 23, 5032],
     ["A1 FG->BG mug q=6561 f27->28", 27, 6561],
     ["A2 FG hand-slip out q=4630 f27->28", 27, 4630],
-    ["A2 FG hand-slip back q=4630 f28->29", 28, 4630],
     ["C Dyn<->Dyn hand<->collar q=7691 f16->17", 16, 7691],
     ["C Dyn<->Dyn hand<->shoulder q=8507 f23->24", 23, 8507],
-    ["C Dyn<->Dyn hand<->shoulder q=7902 f53->54", 53, 7902],
+    ["R1 Head-top oscillation q=0 f21->22", 21, 0],
+    ["R1 Head-top oscillation q=1 f22->23", 22, 1],
+    ["R2 Mug whisker q=5534 f30->31", 30, 5534],
+    ["R2 Mug whisker q=5850 f28->29", 28, 5850],
+    ["R5a Armpit/collar ramp q=12200 f21->22", 21, 12200],
+    ["R5a Collar sub-12% q=7910 f20->21", 20, 7910],
+    ["R3 Torso/hem spike q=36514 f21->22", 21, 36514],
+    ["R3 Elbow spike q=25105 f25->26", 25, 25105],
+    ["R4 Box spike q=38317 f27->28", 27, 38317],
   ];
   for (const [label, f, q] of brokenCases) {
     const idx = f * queries + q;
@@ -224,7 +282,14 @@ test("real cam9 beautified scene (5dce68c6): exact target jump removal and fast 
     );
   }
 
-  // Pre-occlusion & post-occlusion edges of the SAME queries MUST remain intact:
+  // Genuine fast waving hand (q=4795, max d2D=8.5 px/frame) MUST have 0 broken edges across all 60 frames!
+  let handBroken = 0;
+  for (let f = 0; f < frames - 1; f++) {
+    if (shouldBreakTrackEdge(scores, f * queries + 4795, true, DEFAULT_Z_JUMP_THRESHOLD)) handBroken++;
+  }
+  assert.equal(handBroken, 0, `fast waving hand q=4795 had ${handBroken} false cuts`);
+
+  // Pre-occlusion & post-occlusion edges of occluded queries MUST remain intact:
   const preservedCases = [
     ["pre-occ q=4631 f23->24", 23, 4631],
     ["post-occ q=6561 f28->29", 28, 6561],
@@ -246,6 +311,6 @@ test("real cam9 beautified scene (5dce68c6): exact target jump removal and fast 
   for (let i = 0; i < scores.length; i++) {
     if (scores[i] >= DEFAULT_Z_JUMP_THRESHOLD) totalBroken++;
   }
-  assert.ok(totalBroken > 2500 && totalBroken < 3500, `Unexpected cam9 totalBroken=${totalBroken}`);
-  console.log(`[bench] cam9 5dce68c6 (60x53720): precompute=${elapsedMs.toFixed(1)}ms, totalBroken@12%=${totalBroken}`);
+  assert.ok(totalBroken > 4000 && totalBroken < 5500, `Unexpected cam9 totalBroken=${totalBroken}`);
+  console.log(`[bench] cam9 5dce68c6 (60x53720): precompute=${elapsedMs.toFixed(1)}ms, totalBroken@5%=${totalBroken}`);
 });

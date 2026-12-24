@@ -98,7 +98,7 @@ async function loadScene(base, signal) {
   const valid = queries ? array("track_valid", "|u1", Uint8Array, [frames, queries]) : [];
   const filterStart = performance.now();
   const trackEdgeJumpScores = queries && frames > 1
-    ? computeTrackEdgeJumpScores({ frames, queries, tracks, valid, centers, segments })
+    ? computeTrackEdgeJumpScores({ frames, queries, tracks, valid, centers, segments, timestamps })
     : null;
   const trackJumpPrecomputeMs = performance.now() - filterStart;
   return {

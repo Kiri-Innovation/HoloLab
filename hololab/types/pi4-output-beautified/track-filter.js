@@ -4,31 +4,84 @@
  * Semantics:
  * - Never mutates `track_xyz` or `track_valid` (all valid 3D points stay intact).
  * - Never bridges or interpolates across broken edges.
+ * - Does not use `dynamic_mask` inside/outside heuristics (handles both BG<->FG
+ *   and dynamic<->dynamic self-occlusion identically).
  * - Evaluates each consecutive valid edge `(f -> f + 1, q)` strictly in per-frame
- *   camera-sightline coordinates so the score is:
- *     1. Invariant to uniform scene scale (`worldScale` / `metric_scale`),
- *     2. Invariant to global world-axis orientation (never uses global World-Z),
- *     3. Invariant to camera translation/rotation (projects world displacement `dP`
- *        onto the midpoint camera-to-point viewing ray rather than subtracting raw
- *        per-frame camera depths across moving camera centers),
- *     4. Resistant to smooth fast radial motion via local temporal velocity continuity
- *        (median absolute velocity discontinuity over surrounding valid edges).
+ *   camera-sightline coordinates:
+ *     1. Scale-invariant (`worldScale` / `metric_scale` cancels identically).
+ *     2. World-axis-invariant (never uses global World-Z).
+ *     3. Camera-motion-invariant (projects world displacement `dP` onto the midpoint
+ *        camera-to-point viewing ray rather than subtracting raw depths across moving
+ *        camera centers).
+ *     4. Frame-time-aware (normalizes neighbor radial velocities by `dt` when
+ *        non-uniform `timestamps` are present, so variable-FPS / dropped-frame
+ *        steady motion is not falsely cut).
+ *     5. Pure-depth anisotropy (`score = jumpScore_phys - alpha * lat_rel`,
+ *        requiring `theta <= maxRayAngleDeg`): pure depth-axis jumps with near-zero
+ *        lateral motion trigger at `threshold` (default `5%`), whereas fast lateral+depth
+ *        motion (waving hands, spinning limbs) automatically requires a proportionally
+ *        larger radial discontinuity (`threshold + 5 * lat_rel`).
+ *     6. Surrounding-trend outlier check:
+ *        - Temporal trend: physical radial velocity discontinuity
+ *          `min(|dr_f|, median_{k in N_3(f)} |dr_f - dr_k * (dt_f / dt_k)|) / min(r_f, r_{f+1})`
+ *          preserves constant-velocity radial motion at any speed (even 3+ m/s straight
+ *          along the ray!) while catching 1-frame steps, 2-frame occlusion ramps,
+ *          1-frame spikes, and coherent-patch occlusions.
+ *        - Frame-coherent trend: for moderate jumps (`|rho| < 0.25`) on frames with
+ *          `>= 32` active edges, caps the score by `|rho_signed - frame_median_rho| / 0.7`
+ *          so whole-body coherent radial shifts or global per-frame depth scale drifts
+ *          are not falsely fragmented.
  */
 
-export const DEFAULT_Z_JUMP_THRESHOLD = 0.12;
-export const DEFAULT_MAX_RAY_ANGLE_DEG = 10;
+export const DEFAULT_Z_JUMP_THRESHOLD = 0.05;
+export const DEFAULT_MAX_RAY_ANGLE_DEG = 15;
+export const DEFAULT_LATERAL_PENALTY = 5.0;
 export const DEFAULT_TEMPORAL_HALF_WINDOW = 3;
+export const DEFAULT_FRAME_TREND_MIN_EDGES = 32;
+export const DEFAULT_FRAME_TREND_MAX_RHO = 0.25;
+export const DEFAULT_FRAME_TREND_RATIO = 0.7;
 const EPS = 1e-9;
 
+function quickselectMedian(values, length) {
+  if (length <= 0) return 0;
+  let left = 0;
+  let right = length - 1;
+  const k = length >> 1;
+  while (left < right) {
+    const mid = (left + right) >> 1;
+    const pivot = values[mid];
+    values[mid] = values[right];
+    values[right] = pivot;
+    let store = left;
+    for (let i = left; i < right; i++) {
+      if (values[i] < pivot) {
+        const tmp = values[store];
+        values[store] = values[i];
+        values[i] = tmp;
+        store++;
+      }
+    }
+    values[right] = values[store];
+    values[store] = pivot;
+    if (store === k) break;
+    if (store < k) left = store + 1;
+    else right = store - 1;
+  }
+  if (length & 1) return values[k];
+  let maxLeft = -Infinity;
+  for (let i = 0; i < k; i++) {
+    if (values[i] > maxLeft) maxLeft = values[i];
+  }
+  return 0.5 * (maxLeft + values[k]);
+}
+
 /**
- * Compute per-edge sightline jump scores for all `(frames - 1) * queries` slots.
+ * Compute per-edge pure-depth jump scores for all `(frames - 1) * queries` slots.
  *
- * An edge `(f -> f + 1, q)` at flat index `edgeIdx = f * queries + q` receives:
- * - `0` when either endpoint is invalid, crosses a segment boundary, has degenerate
- *   depth (`<= 1e-6`), or moves at an angle `> maxRayAngleDeg` away from the viewing ray.
- * - Otherwise `jumpScore = min(|rho_signed(f)|, median_{k in N(f)} |rho_signed(f) - rho_signed(k)|)`,
- *   where `rho_signed(f) = ((P_{f+1} - P_f) · u_mid) / min(r_f, r_{f+1})` is the
- *   dimensionless signed relative depth step along the midpoint viewing ray `u_mid`.
+ * Comparing `scores[edgeIdx] >= threshold` is algebraically equivalent to:
+ *   `theta <= maxRayAngleDeg`
+ *   AND `jumpScore_phys >= threshold + lateralPenalty * lat_rel`
+ *   AND `(validCount < 32 || |rho| >= 0.25 || |rho_signed - frameMed| >= 0.7 * threshold)`.
  *
  * @param {object} params
  * @param {number} params.frames
@@ -37,9 +90,11 @@ const EPS = 1e-9;
  * @param {Uint8Array | number[]} params.valid - `[frames, queries]`
  * @param {Float32Array | number[]} params.centers - `[frames, 3]` camera centers
  * @param {Uint32Array | number[]} [params.segments] - `[frames]` segment IDs
+ * @param {Float64Array | number[]} [params.timestamps] - `[frames]` seconds (optional)
  * @param {number} [params.maxRayAngleDeg]
+ * @param {number} [params.lateralPenalty]
  * @param {number} [params.halfWindow]
- * @returns {Float32Array} Flat `(frames - 1) * queries` array of non-negative jump scores
+ * @returns {Float32Array} Flat `(frames - 1) * queries` array of non-negative scores
  */
 export function computeTrackEdgeJumpScores({
   frames,
@@ -48,7 +103,9 @@ export function computeTrackEdgeJumpScores({
   valid,
   centers,
   segments = null,
+  timestamps = null,
   maxRayAngleDeg = DEFAULT_MAX_RAY_ANGLE_DEG,
+  lateralPenalty = DEFAULT_LATERAL_PENALTY,
   halfWindow = DEFAULT_TEMPORAL_HALF_WINDOW,
 }) {
   const edgeFrames = Math.max(0, (frames | 0) - 1);
@@ -59,17 +116,31 @@ export function computeTrackEdgeJumpScores({
 
   const minCosTheta = Math.cos((maxRayAngleDeg * Math.PI) / 180);
   const halfWin = Math.max(0, halfWindow | 0);
+  const alpha = Math.max(0, lateralPenalty);
 
-  // Pass 1: compute signed relative sightline step `rhoSigned` and mark valid / ray-aligned edges.
-  // Using NaN in `rhoSigned` marks invalid or cross-segment edges cleanly in one buffer.
-  const rhoSigned = new Float32Array(totalEdges);
+  // Per-edge-frame dt (defaults to 1.0 when timestamps are omitted or non-positive).
+  const dt = new Float64Array(edgeFrames);
+  for (let f = 0; f < edgeFrames; f++) {
+    const rawDt = timestamps ? timestamps[f + 1] - timestamps[f] : 1;
+    dt[f] = Number.isFinite(rawDt) && rawDt > EPS ? rawDt : 1;
+  }
+
+  // Pass 1: compute signed world radial displacement `drSigned`, inverse `rMin`,
+  // lateral relative step `latRel`, ray-alignment flag, and per-frame median `rhoSigned`.
+  // NaN in `drSigned` marks invalid or cross-segment edges cleanly.
+  const drSigned = new Float32Array(totalEdges);
+  const rMinArr = new Float32Array(totalEdges);
+  const latRelArr = new Float32Array(totalEdges);
   const rayAligned = new Uint8Array(totalEdges);
+  const frameMedRho = new Float64Array(edgeFrames);
+  const frameValidCount = new Int32Array(edgeFrames);
+  const scratchRho = new Float32Array(qCount);
 
   for (let f = 0; f < edgeFrames; f++) {
     const segBreak = segments ? segments[f] !== segments[f + 1] : false;
     const edgeRow = f * qCount;
     if (segBreak) {
-      rhoSigned.fill(NaN, edgeRow, edgeRow + qCount);
+      drSigned.fill(NaN, edgeRow, edgeRow + qCount);
       continue;
     }
     const c0Idx = f * 3;
@@ -83,10 +154,12 @@ export function computeTrackEdgeJumpScores({
 
     const vRow0 = edgeRow;
     const vRow1 = edgeRow + qCount;
+    let vCount = 0;
+
     for (let q = 0; q < qCount; q++) {
       const eIdx = edgeRow + q;
       if (!valid[vRow0 + q] || !valid[vRow1 + q]) {
-        rhoSigned[eIdx] = NaN;
+        drSigned[eIdx] = NaN;
         continue;
       }
       const p0Idx = (vRow0 + q) * 3;
@@ -109,7 +182,7 @@ export function computeTrackEdgeJumpScores({
       const r1 = Math.sqrt(v1x * v1x + v1y * v1y + v1z * v1z);
       const rMin = r0 < r1 ? r0 : r1;
       if (!(rMin > 1e-6)) {
-        rhoSigned[eIdx] = NaN;
+        drSigned[eIdx] = NaN;
         continue;
       }
 
@@ -120,7 +193,7 @@ export function computeTrackEdgeJumpScores({
       const umz = v0z * invR0 + v1z * invR1;
       const umLen = Math.sqrt(umx * umx + umy * umy + umz * umz);
       if (!(umLen > EPS)) {
-        rhoSigned[eIdx] = NaN;
+        drSigned[eIdx] = NaN;
         continue;
       }
       const invUm = 1 / umLen;
@@ -131,43 +204,60 @@ export function computeTrackEdgeJumpScores({
       const dpx = p1x - p0x;
       const dpy = p1y - p0y;
       const dpz = p1z - p0z;
-      const step3d = Math.sqrt(dpx * dpx + dpy * dpy + dpz * dpz);
+      const stepSq = dpx * dpx + dpy * dpy + dpz * dpz;
+      const step3d = Math.sqrt(stepSq);
       const dr = dpx * ux + dpy * uy + dpz * uz;
       const drAbs = Math.abs(dr);
 
-      rhoSigned[eIdx] = dr / rMin;
+      drSigned[eIdx] = dr;
+      rMinArr[eIdx] = rMin;
+      scratchRho[vCount++] = dr / rMin;
+
       if (step3d > EPS && drAbs >= minCosTheta * step3d) {
+        const latSq = stepSq - dr * dr;
+        latRelArr[eIdx] = latSq > 0 ? Math.sqrt(latSq) / rMin : 0;
         rayAligned[eIdx] = 1;
       }
     }
+
+    frameValidCount[f] = vCount;
+    if (vCount >= DEFAULT_FRAME_TREND_MIN_EDGES) {
+      frameMedRho[f] = quickselectMedian(scratchRho, vCount);
+    }
   }
 
-  // Pass 2: for each ray-aligned edge, compute median absolute velocity discontinuity
-  // against surrounding valid edges in `[f - halfWin .. f + halfWin] \ {f}` of the same segment.
+  // Pass 2: physical temporal velocity discontinuity minus lateral anisotropy penalty,
+  // capped by frame-coherent trend deviation for moderate jumps.
   const maxNeighbors = halfWin * 2;
   const diffs = new Float64Array(Math.max(1, maxNeighbors));
+  const invFrameRatio = 1 / DEFAULT_FRAME_TREND_RATIO;
 
   for (let f = 0; f < edgeFrames; f++) {
     const edgeRow = f * qCount;
     const fSeg = segments ? segments[f] : 0;
+    const fDt = dt[f];
+    const useFrameTrend = frameValidCount[f] >= DEFAULT_FRAME_TREND_MIN_EDGES;
+    const fMed = frameMedRho[f];
     const lo = Math.max(0, f - halfWin);
     const hi = Math.min(edgeFrames - 1, f + halfWin);
 
     for (let q = 0; q < qCount; q++) {
       const eIdx = edgeRow + q;
       if (!rayAligned[eIdx]) continue;
-      const cur = rhoSigned[eIdx];
-      const curAbs = Math.abs(cur);
-      if (!(curAbs > 0)) continue;
+      const curDr = drSigned[eIdx];
+      const curDrAbs = Math.abs(curDr);
+      if (!(curDrAbs > 0)) continue;
+      const rMin = rMinArr[eIdx];
 
       let count = 0;
       for (let k = lo; k <= hi; k++) {
         if (k === f) continue;
         if (segments && (segments[k] !== fSeg || segments[k + 1] !== fSeg)) continue;
-        const nr = rhoSigned[k * qCount + q];
-        if (!Number.isFinite(nr)) continue;
-        // Inline insertion sort over <= 6 values (zero heap allocation).
-        const d = Math.abs(cur - nr);
+        const nrDr = drSigned[k * qCount + q];
+        if (!Number.isFinite(nrDr)) continue;
+        // Scale neighbor displacement by `fDt / dt[k]` to compare physical radial velocities.
+        const expectedDr = nrDr * (fDt / dt[k]);
+        const d = Math.abs(curDr - expectedDr);
         let pos = count++;
         while (pos > 0 && diffs[pos - 1] > d) {
           diffs[pos] = diffs[pos - 1];
@@ -176,13 +266,25 @@ export function computeTrackEdgeJumpScores({
         diffs[pos] = d;
       }
 
-      if (count === 0) {
-        scores[eIdx] = curAbs;
-      } else {
+      let discDr = curDrAbs;
+      if (count > 0) {
         const mid = count >> 1;
         const med = (count & 1) ? diffs[mid] : 0.5 * (diffs[mid - 1] + diffs[mid]);
-        scores[eIdx] = med < curAbs ? med : curAbs;
+        if (med < discDr) discDr = med;
       }
+
+      let score = discDr / rMin - alpha * latRelArr[eIdx];
+      if (!(score > 0)) continue;
+
+      if (useFrameTrend) {
+        const rho = curDr / rMin;
+        if (Math.abs(rho) < DEFAULT_FRAME_TREND_MAX_RHO) {
+          const frameCap = Math.abs(rho - fMed) * invFrameRatio;
+          if (frameCap < score) score = frameCap;
+        }
+      }
+
+      if (score > 0) scores[eIdx] = score;
     }
   }
 
