@@ -4,9 +4,13 @@ import fs from "node:fs";
 import zlib from "node:zlib";
 
 import {
+  DEFAULT_GRAZING_ANGLE_DEG,
   DEFAULT_Z_JUMP_THRESHOLD,
   computeTrackEdgeJumpScores,
+  computeTrackPointGrazingScores,
+  grazingAngleDegToTan,
   shouldBreakTrackEdge,
+  shouldFilterTrackEdgeByGrazing,
 } from "../hololab/types/pi4-output-beautified/track-filter.js";
 
 function makeSingleTrackScene({ points, valid = null, centers = null, segments = null, timestamps = null }) {
@@ -318,4 +322,178 @@ test("real cam9 beautified scene (5dce68c6): eliminates major + residual pure-de
   }
   assert.ok(totalBroken > 4000 && totalBroken < 5500, `Unexpected cam9 totalBroken=${totalBroken}`);
   console.log(`[bench] cam9 5dce68c6 (60x53720): precompute=${elapsedMs.toFixed(1)}ms, totalBroken@5%=${totalBroken}`);
+});
+
+test("spatial grazing filter: scale/rotation/camera-motion invariance, sharp thin-finger preservation, and flying-pixel curtain rejection", () => {
+  // 1D row of 10 pixels at focal = 400 px (lateral step ~ z / 400):
+  //   u=0,1,2: real thin finger (z=0.660, 0.661, 0.662) -> sharp step right at u=2->3
+  //   u=3,4,5: flying-pixel curtain ramp (z=0.74, 0.84, 0.92) -> steep on BOTH sides!
+  //   u=6,7,8: real torso behind (z=0.980, 0.982, 0.983)
+  //   u=9: isolated mask-rim background leak (z=1.500, no u=10 neighbor)
+  const zs = [0.660, 0.661, 0.662, 0.740, 0.840, 0.920, 0.980, 0.982, 0.983, 1.500];
+  const queries = zs.length;
+  const frames = 2;
+  const focal = 400;
+  const queryUv = new Float32Array(queries * 2);
+  const tracks = new Float32Array(frames * queries * 3);
+  const valid = new Uint8Array(frames * queries).fill(1);
+  const centers = new Float32Array([0, 0, 0, 0.3, -0.2, 0.5]); // moving camera between f=0 and f=1
+
+  for (let f = 0; f < frames; f++) {
+    const cx = centers[f * 3];
+    const cy = centers[f * 3 + 1];
+    const cz = centers[f * 3 + 2];
+    for (let q = 0; q < queries; q++) {
+      queryUv[q * 2] = q;
+      queryUv[q * 2 + 1] = 10;
+      const z = zs[q];
+      const x = ((q - 5) / focal) * z;
+      tracks[(f * queries + q) * 3] = cx + x;
+      tracks[(f * queries + q) * 3 + 1] = cy;
+      tracks[(f * queries + q) * 3 + 2] = cz + z;
+    }
+  }
+
+  const validBefore = Array.from(valid);
+  const scores = computeTrackPointGrazingScores({ frames, queries, tracks, valid, centers, queryUv });
+  assert.deepEqual(Array.from(valid), validBefore, "valid array must never be mutated");
+
+  const tanCut = grazingAngleDegToTan(DEFAULT_GRAZING_ANGLE_DEG);
+  // Real finger (0,1,2) & real torso (6,7,8) MUST stay below cutoff (including sharp boundary pixels u=2 and u=6!):
+  for (const q of [0, 1, 2, 6, 7, 8]) {
+    assert.ok(scores[q] < tanCut, `real surface pixel u=${q} falsely flagged: tan=${scores[q].toFixed(2)}`);
+  }
+  // Flying-pixel curtain (3,4,5) & mask-rim background leak (9) MUST be flagged:
+  for (const q of [3, 4, 5, 9]) {
+    assert.ok(scores[q] >= tanCut, `flying/leak pixel u=${q} missed: tan=${scores[q].toFixed(2)}`);
+  }
+  // Camera translation between f=0 and f=1 must yield identical scores (within Float32 precision):
+  for (let q = 0; q < queries; q++) {
+    const tol = 1e-3 * Math.max(1, Math.abs(scores[q]));
+    assert.ok(Math.abs(scores[q] - scores[queries + q]) <= tol, `camera motion changed grazing at q=${q}: ${scores[q]} vs ${scores[queries + q]}`);
+  }
+  // Uniform scale (13.7x) and 90-degree rotation invariance:
+  const scaledTracks = Float32Array.from(tracks, (v) => v * 13.7);
+  const scaledCenters = Float32Array.from(centers, (v) => v * 13.7);
+  const sScaled = computeTrackPointGrazingScores({
+    frames, queries, tracks: scaledTracks, valid, centers: scaledCenters, queryUv,
+  });
+  const rotTracks = new Float32Array(tracks.length);
+  const rotCenters = new Float32Array(centers.length);
+  for (let i = 0; i < tracks.length; i += 3) {
+    rotTracks[i] = tracks[i + 2];
+    rotTracks[i + 1] = tracks[i + 1];
+    rotTracks[i + 2] = -tracks[i];
+  }
+  for (let i = 0; i < centers.length; i += 3) {
+    rotCenters[i] = centers[i + 2];
+    rotCenters[i + 1] = centers[i + 1];
+    rotCenters[i + 2] = -centers[i];
+  }
+  const sRot = computeTrackPointGrazingScores({
+    frames, queries, tracks: rotTracks, valid, centers: rotCenters, queryUv,
+  });
+  for (let i = 0; i < scores.length; i++) {
+    const tol = 1e-3 * Math.max(1, Math.abs(scores[i]));
+    assert.ok(Math.abs(scores[i] - sScaled[i]) <= tol, `scale mismatch at ${i}: ${scores[i]} vs ${sScaled[i]}`);
+    assert.ok(Math.abs(scores[i] - sRot[i]) <= tol, `rot mismatch at ${i}: ${scores[i]} vs ${sRot[i]}`);
+  }
+
+  // Toggle OFF must disable filtering completely:
+  assert.equal(shouldFilterTrackEdgeByGrazing(scores, 4, queries + 4, true, tanCut), true);
+  assert.equal(shouldFilterTrackEdgeByGrazing(scores, 4, queries + 4, false, tanCut), false);
+});
+
+test("spatial grazing filter: sparse legacy query_uv (no 4-neighbors) and missing query_uv produce zero cuts", () => {
+  const frames = 4;
+  const queries = 8;
+  const tracks = new Float32Array(frames * queries * 3);
+  const valid = new Uint8Array(frames * queries).fill(1);
+  const centers = new Float32Array(frames * 3);
+  const sparseUv = new Float32Array([10, 10, 50, 20, 90, 30, 130, 40, 170, 50, 210, 60, 250, 70, 290, 80]);
+  for (let f = 0; f < frames; f++) {
+    for (let q = 0; q < queries; q++) {
+      tracks[(f * queries + q) * 3 + 2] = 0.5 + q * 0.5;
+    }
+  }
+  const sSparse = computeTrackPointGrazingScores({ frames, queries, tracks, valid, centers, queryUv: sparseUv });
+  assert.ok(sSparse.every((v) => v === 0), "sparse tracks must yield zero grazing scores");
+
+  const sMissing = computeTrackPointGrazingScores({ frames, queries, tracks, valid, centers, queryUv: null });
+  assert.ok(sMissing.every((v) => v === 0), "missing query_uv must yield zero grazing scores");
+});
+
+test("real cam9 beautified scene (5dce68c6): spatial grazing filter removes red-circle & head-top flying curtains while preserving real surfaces & fast hand", (t) => {
+  const dir = "/cloud/cloud-ssd2/hololab/w/f81c2aa5-fccd-4082-80e4-372c7042f754/j/5dce68c6-dfa4-49f5-a5d0-af4578998919/beautified";
+  if (!fs.existsSync(`${dir}/scene.json`) || !fs.existsSync(`${dir}/data.bin.gz`)) {
+    t.skip("real cam9 beautified artifact not present on disk");
+    return;
+  }
+  const manifest = JSON.parse(fs.readFileSync(`${dir}/scene.json`, "utf8"));
+  const raw = zlib.gunzipSync(fs.readFileSync(`${dir}/data.bin.gz`));
+  const arr = (name, Type) => {
+    const spec = manifest.data.arrays[name];
+    return new Type(raw.buffer, raw.byteOffset + spec.offset, spec.bytes / Type.BYTES_PER_ELEMENT);
+  };
+  const frames = manifest.frames;
+  const queries = manifest.queries;
+  const tracks = arr("track_xyz", Float32Array);
+  const valid = arr("track_valid", Uint8Array);
+  const centers = arr("camera_centers", Float32Array);
+  const queryUv = arr("query_uv", Float32Array);
+
+  const t0 = performance.now();
+  const grazing = computeTrackPointGrazingScores({ frames, queries, tracks, valid, centers, queryUv });
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 1500, `grazing precompute took too long: ${elapsedMs.toFixed(1)} ms`);
+
+  const tanCut = grazingAngleDegToTan(DEFAULT_GRAZING_ANGLE_DEG);
+  const f48 = 48;
+
+  // Red-circle arm/plush <-> torso flying curtain pixels at f=48 (v0=265, u0=276..282) MUST be flagged:
+  for (const q of [25871, 25872, 25873, 25874, 25875, 25876, 25877]) {
+    assert.ok(
+      grazing[f48 * queries + q] >= tanCut,
+      `Expected red-circle flying pixel q=${q} at f=48 to be flagged (tan=${grazing[f48 * queries + q].toFixed(2)})`,
+    );
+  }
+  // Head-top flying spikes at f=48 (u0=197, v0=59..62) MUST be flagged:
+  for (const q of [9, 31, 58, 89]) {
+    assert.ok(
+      grazing[f48 * queries + q] >= tanCut,
+      `Expected head-top flying pixel q=${q} at f=48 to be flagged (tan=${grazing[f48 * queries + q].toFixed(2)})`,
+    );
+  }
+  // Real plush interior (q=25860..25866) & real torso (q=25880..25884) MUST be preserved:
+  for (const q of [25860, 25863, 25866, 25880, 25882, 25884]) {
+    assert.ok(
+      grazing[f48 * queries + q] < tanCut,
+      `Real surface pixel q=${q} at f=48 falsely flagged (tan=${grazing[f48 * queries + q].toFixed(2)})`,
+    );
+  }
+  // Fast waving hand benchmark q=4795 MUST have 0 grazing cuts across all 60 frames:
+  let handCuts = 0;
+  for (let f = 0; f < frames - 1; f++) {
+    if (shouldFilterTrackEdgeByGrazing(grazing, f * queries + 4795, (f + 1) * queries + 4795, true, tanCut)) {
+      handCuts++;
+    }
+  }
+  assert.equal(handCuts, 0, `fast waving hand q=4795 had ${handCuts} false grazing cuts`);
+
+  // Overall retention across all 60 frames must remain > 96%:
+  let validEdges = 0;
+  let cutEdges = 0;
+  for (let f = 0; f < frames - 1; f++) {
+    const r0 = f * queries;
+    const r1 = r0 + queries;
+    for (let q = 0; q < queries; q++) {
+      if (valid[r0 + q] && valid[r1 + q]) {
+        validEdges++;
+        if (shouldFilterTrackEdgeByGrazing(grazing, r0 + q, r1 + q, true, tanCut)) cutEdges++;
+      }
+    }
+  }
+  const cutPct = (100 * cutEdges) / validEdges;
+  assert.ok(cutPct > 1.0 && cutPct < 4.0, `Unexpected grazing cut ratio: ${cutPct.toFixed(2)}%`);
+  console.log(`[bench] cam9 5dce68c6 grazing: precompute=${elapsedMs.toFixed(1)}ms, cutEdges@76deg=${cutEdges}/${validEdges} (${cutPct.toFixed(2)}%)`);
 });

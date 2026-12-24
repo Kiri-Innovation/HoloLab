@@ -41,6 +41,7 @@ export const DEFAULT_TEMPORAL_HALF_WINDOW = 3;
 export const DEFAULT_FRAME_TREND_MIN_EDGES = 32;
 export const DEFAULT_FRAME_TREND_MAX_RHO = 0.25;
 export const DEFAULT_FRAME_TREND_RATIO = 0.7;
+export const DEFAULT_GRAZING_ANGLE_DEG = 76;
 const EPS = 1e-9;
 
 function quickselectMedian(values, length) {
@@ -298,9 +299,288 @@ export function computeTrackEdgeJumpScores({
 
 /**
  * Helper predicate for rendering or inspecting whether edge `(edgeFrame -> edgeFrame + 1, query)`
- * should be broken under the current filter toggle and threshold.
+ * should be broken under the current depth-jump filter toggle and threshold.
  */
 export function shouldBreakTrackEdge(jumpScores, edgeIdx, enabled, threshold) {
   if (!enabled || !jumpScores || !(threshold > 0)) return false;
   return jumpScores[edgeIdx] >= threshold;
+}
+
+/**
+ * Convert a grazing-angle cutoff in degrees (e.g. `76` deg) to `tan(theta)`.
+ */
+export function grazingAngleDegToTan(angleDeg) {
+  if (!Number.isFinite(angleDeg) || angleDeg <= 0 || angleDeg >= 90) return Infinity;
+  return Math.tan((angleDeg * Math.PI) / 180);
+}
+
+/**
+ * Compute per-`(frame, query)` single-frame spatial grazing-angle tangents `tan(theta_grazing)`
+ * from 4-connected pixel-grid neighbors in `query_uv` (`[queries, 2]`).
+ *
+ * Semantics:
+ * - Never mutates `track_xyz` or `track_valid`.
+ * - Strictly scale-, rotation-, translation-, and camera-motion-invariant (evaluated
+ *   at each single frame `f` against `centers[f]`).
+ * - Uses two-sided opposing-neighbor `min(|tan_neg|, |tan_pos|)` per image axis with
+ *   inward-neighbor fallback at mask rims (`valid === 0` outside `dynamic_mask`):
+ *     - Real sharp boundaries (thin fingers, face, plush edges) keep a small grazing
+ *       score because their interior neighbor lies at nearly the same depth.
+ *     - Monocular depth-bleeding / flying-pixel curtains spanning foreground-to-background
+ *       gaps have steep grazing slopes on BOTH sides along the cross-edge axis, yielding
+ *       large `tan(theta_grazing)` (`>= 4..30+`, i.e. `76°–88°`).
+ *     - Mask-rim background leaks (e.g. head-top hair rim leaking onto back wall) have
+ *       only an inward foreground neighbor at very different depth, also yielding huge
+ *       `tan(theta_grazing)`.
+ * - Legacy sparse track exports (e.g. `Q = 64` random queries with no 4-connected
+ *   `query_uv` neighbors) return all zeros in `< 1 ms` with zero false cuts.
+ *
+ * @param {object} params
+ * @param {number} params.frames
+ * @param {number} params.queries
+ * @param {Float32Array | number[]} params.tracks - `[frames, queries, 3]`
+ * @param {Uint8Array | number[]} params.valid - `[frames, queries]`
+ * @param {Float32Array | number[]} params.centers - `[frames, 3]`
+ * @param {Float32Array | number[] | null} params.queryUv - `[queries, 2]` pixel `(u, v)`
+ * @returns {Float32Array} Flat `frames * queries` array of non-negative `tan(theta_grazing)`
+ */
+export function computeTrackPointGrazingScores({
+  frames,
+  queries,
+  tracks,
+  valid,
+  centers,
+  queryUv,
+}) {
+  const fCount = Math.max(0, frames | 0);
+  const qCount = Math.max(0, queries | 0);
+  const totalPoints = fCount * qCount;
+  const scores = new Float32Array(totalPoints);
+  if (totalPoints === 0 || !tracks || !valid || !centers || !queryUv || queryUv.length < qCount * 2) {
+    return scores;
+  }
+
+  // Build 4-connected integer grid topology strictly from `query_uv`.
+  const us = new Int32Array(qCount);
+  const vs = new Int32Array(qCount);
+  let minU = Infinity;
+  let maxU = -Infinity;
+  let minV = Infinity;
+  let maxV = -Infinity;
+  let finiteCount = 0;
+
+  for (let q = 0; q < qCount; q++) {
+    const rawU = queryUv[q * 2];
+    const rawV = queryUv[q * 2 + 1];
+    if (!Number.isFinite(rawU) || !Number.isFinite(rawV)) {
+      us[q] = -2147483648;
+      vs[q] = -2147483648;
+      continue;
+    }
+    const u = Math.round(rawU);
+    const v = Math.round(rawV);
+    us[q] = u;
+    vs[q] = v;
+    if (u < minU) minU = u;
+    if (u > maxU) maxU = u;
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+    finiteCount++;
+  }
+  if (finiteCount < 2) return scores;
+
+  const qR = new Int32Array(qCount).fill(-1);
+  const qD = new Int32Array(qCount).fill(-1);
+  const gridW = maxU - minU + 1;
+  const gridH = maxV - minV + 1;
+  let neighborPairs = 0;
+
+  if (gridW > 0 && gridH > 0 && gridW * gridH <= 16_777_216) {
+    const grid = new Int32Array(gridW * gridH).fill(-1);
+    for (let q = 0; q < qCount; q++) {
+      const u = us[q];
+      if (u === -2147483648) continue;
+      grid[(vs[q] - minV) * gridW + (u - minU)] = q;
+    }
+    for (let q = 0; q < qCount; q++) {
+      const u = us[q];
+      if (u === -2147483648) continue;
+      const gx = u - minU;
+      const gy = vs[q] - minV;
+      const idx = gy * gridW + gx;
+      if (gx + 1 < gridW) {
+        const nr = grid[idx + 1];
+        if (nr >= 0) {
+          qR[q] = nr;
+          neighborPairs++;
+        }
+      }
+      if (gy + 1 < gridH) {
+        const nd = grid[idx + gridW];
+        if (nd >= 0) {
+          qD[q] = nd;
+          neighborPairs++;
+        }
+      }
+    }
+  } else {
+    const map = new Map();
+    for (let q = 0; q < qCount; q++) {
+      if (us[q] === -2147483648) continue;
+      map.set(`${us[q]},${vs[q]}`, q);
+    }
+    for (let q = 0; q < qCount; q++) {
+      const u = us[q];
+      if (u === -2147483648) continue;
+      const v = vs[q];
+      const nr = map.get(`${u + 1},${v}`);
+      if (nr !== undefined) {
+        qR[q] = nr;
+        neighborPairs++;
+      }
+      const nd = map.get(`${u},${v + 1}`);
+      if (nd !== undefined) {
+        qD[q] = nd;
+        neighborPairs++;
+      }
+    }
+  }
+
+  if (neighborPairs === 0) return scores;
+
+  // Reusable per-frame scratch buffers (zero heap allocation inside frame loop).
+  const rArr = new Float32Array(qCount);
+  const uxArr = new Float32Array(qCount);
+  const uyArr = new Float32Array(qCount);
+  const uzArr = new Float32Array(qCount);
+  const tL = new Float32Array(qCount);
+  const tR = new Float32Array(qCount);
+  const tU = new Float32Array(qCount);
+  const tD = new Float32Array(qCount);
+
+  for (let f = 0; f < fCount; f++) {
+    const row = f * qCount;
+    const cIdx = f * 3;
+    const cx = centers[cIdx];
+    const cy = centers[cIdx + 1];
+    const cz = centers[cIdx + 2];
+
+    tL.fill(NaN);
+    tR.fill(NaN);
+    tU.fill(NaN);
+    tD.fill(NaN);
+
+    for (let q = 0; q < qCount; q++) {
+      if (!valid[row + q]) {
+        rArr[q] = 0;
+        continue;
+      }
+      const pIdx = (row + q) * 3;
+      const vx = tracks[pIdx] - cx;
+      const vy = tracks[pIdx + 1] - cy;
+      const vz = tracks[pIdx + 2] - cz;
+      const r = Math.sqrt(vx * vx + vy * vy + vz * vz);
+      if (r > 1e-6) {
+        rArr[q] = r;
+        const invR = 1 / r;
+        uxArr[q] = vx * invR;
+        uyArr[q] = vy * invR;
+        uzArr[q] = vz * invR;
+      } else {
+        rArr[q] = 0;
+      }
+    }
+
+    for (let q = 0; q < qCount; q++) {
+      const rq = rArr[q];
+      if (!(rq > 0)) continue;
+      const p0Idx = (row + q) * 3;
+      const p0x = tracks[p0Idx];
+      const p0y = tracks[p0Idx + 1];
+      const p0z = tracks[p0Idx + 2];
+      const u0x = uxArr[q];
+      const u0y = uyArr[q];
+      const u0z = uzArr[q];
+
+      const qr = qR[q];
+      if (qr >= 0) {
+        const rr = rArr[qr];
+        if (rr > 0) {
+          const umx = u0x + uxArr[qr];
+          const umy = u0y + uyArr[qr];
+          const umz = u0z + uzArr[qr];
+          const umLen = Math.sqrt(umx * umx + umy * umy + umz * umz);
+          if (umLen > EPS) {
+            const p1Idx = (row + qr) * 3;
+            const dpx = tracks[p1Idx] - p0x;
+            const dpy = tracks[p1Idx + 1] - p0y;
+            const dpz = tracks[p1Idx + 2] - p0z;
+            const dr = Math.abs((dpx * umx + dpy * umy + dpz * umz) / umLen);
+            const dlatSq = dpx * dpx + dpy * dpy + dpz * dpz - dr * dr;
+            const dlat = dlatSq > 0 ? Math.sqrt(dlatSq) : 0;
+            const rMin = rq < rr ? rq : rr;
+            const minDenom = rMin * 1e-6;
+            const tanVal = dr / (dlat > minDenom ? dlat : minDenom);
+            tR[q] = tanVal;
+            tL[qr] = tanVal;
+          }
+        }
+      }
+
+      const qd = qD[q];
+      if (qd >= 0) {
+        const rd = rArr[qd];
+        if (rd > 0) {
+          const umx = u0x + uxArr[qd];
+          const umy = u0y + uyArr[qd];
+          const umz = u0z + uzArr[qd];
+          const umLen = Math.sqrt(umx * umx + umy * umy + umz * umz);
+          if (umLen > EPS) {
+            const p1Idx = (row + qd) * 3;
+            const dpx = tracks[p1Idx] - p0x;
+            const dpy = tracks[p1Idx + 1] - p0y;
+            const dpz = tracks[p1Idx + 2] - p0z;
+            const dr = Math.abs((dpx * umx + dpy * umy + dpz * umz) / umLen);
+            const dlatSq = dpx * dpx + dpy * dpy + dpz * dpz - dr * dr;
+            const dlat = dlatSq > 0 ? Math.sqrt(dlatSq) : 0;
+            const rMin = rq < rd ? rq : rd;
+            const minDenom = rMin * 1e-6;
+            const tanVal = dr / (dlat > minDenom ? dlat : minDenom);
+            tD[q] = tanVal;
+            tU[qd] = tanVal;
+          }
+        }
+      }
+    }
+
+    for (let q = 0; q < qCount; q++) {
+      if (!(rArr[q] > 0)) continue;
+      const aL = tL[q];
+      const aR = tR[q];
+      const hasL = aL === aL;
+      const hasR = aR === aR;
+      const sx = hasL && hasR ? (aL < aR ? aL : aR) : (hasL ? aL : (hasR ? aR : 0));
+
+      const aU = tU[q];
+      const aD = tD[q];
+      const hasU = aU === aU;
+      const hasD = aD === aD;
+      const sy = hasU && hasD ? (aU < aD ? aU : aD) : (hasU ? aU : (hasD ? aD : 0));
+
+      if (sx > 0 || sy > 0) {
+        scores[row + q] = Math.sqrt(sx * sx + sy * sy);
+      }
+    }
+  }
+
+  return scores;
+}
+
+/**
+ * Helper predicate for rendering or inspecting whether edge `(startIdx -> endIdx)`
+ * touches a spatial flying-pixel / grazing-angle silhouette point.
+ */
+export function shouldFilterTrackEdgeByGrazing(grazingScores, startIdx, endIdx, enabled, tanThreshold) {
+  if (!enabled || !grazingScores || !(tanThreshold > 0) || !Number.isFinite(tanThreshold)) return false;
+  return grazingScores[startIdx] >= tanThreshold || grazingScores[endIdx] >= tanThreshold;
 }

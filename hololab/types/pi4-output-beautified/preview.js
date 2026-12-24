@@ -9,9 +9,13 @@ import {
   stepOrbitForwardBackward,
 } from "./orbit-control.js";
 import {
+  DEFAULT_GRAZING_ANGLE_DEG,
   DEFAULT_Z_JUMP_THRESHOLD,
   computeTrackEdgeJumpScores,
+  computeTrackPointGrazingScores,
+  grazingAngleDegToTan,
   shouldBreakTrackEdge,
+  shouldFilterTrackEdgeByGrazing,
 } from "./track-filter.js";
 
 const byId = (id) => document.getElementById(id);
@@ -29,6 +33,9 @@ const layers = ["cloud", "frame", "tracks", "cameras"].map((name) => byId("show-
 const breakDepthJumps = byId("break-depth-jumps");
 const depthJumpThreshold = byId("depth-jump-threshold");
 const depthJumpValue = byId("depth-jump-value");
+const filterGrazingEdges = byId("filter-grazing-edges");
+const grazingAngleThreshold = byId("grazing-angle-threshold");
+const grazingAngleValue = byId("grazing-angle-value");
 const pointSizeMultiplier = 0.75;
 const verticalProjection = 2.54;
 // Calibrate the world diameter to the old point scale at a reference height of 256 px.
@@ -96,11 +103,27 @@ async function loadScene(base, signal) {
   const segments = array("segments", "<u4", Uint32Array, [frames]);
   const tracks = queries ? array("track_xyz", "<f4", Float32Array, [frames, queries, 3]) : [];
   const valid = queries ? array("track_valid", "|u1", Uint8Array, [frames, queries]) : [];
+  const queryUv = queries && data.arrays?.query_uv
+    ? array("query_uv", "<f4", Float32Array, [queries, 2])
+    : null;
   const filterStart = performance.now();
   const trackEdgeJumpScores = queries && frames > 1
     ? computeTrackEdgeJumpScores({ frames, queries, tracks, valid, centers, segments, timestamps })
     : null;
   const trackJumpPrecomputeMs = performance.now() - filterStart;
+  const grazingStart = performance.now();
+  let trackPointGrazingScores = null;
+  let trackGrazingSource = "none";
+  if (queries && data.arrays?.track_grazing) {
+    trackPointGrazingScores = array("track_grazing", "<f4", Float32Array, [frames, queries]);
+    trackGrazingSource = "precomputed";
+  } else if (queries && queryUv) {
+    trackPointGrazingScores = computeTrackPointGrazingScores({
+      frames, queries, tracks, valid, centers, queryUv,
+    });
+    trackGrazingSource = "query_uv";
+  }
+  const trackGrazingPrecomputeMs = performance.now() - grazingStart;
   return {
     manifest,
     offsets,
@@ -114,8 +137,12 @@ async function loadScene(base, signal) {
     segments,
     tracks,
     valid,
+    queryUv,
     trackEdgeJumpScores,
     trackJumpPrecomputeMs,
+    trackPointGrazingScores,
+    trackGrazingPrecomputeMs,
+    trackGrazingSource,
   };
 }
 
@@ -427,19 +454,32 @@ function depthJumpFilterEnabled() {
   return Boolean(breakDepthJumps?.checked);
 }
 
+function currentGrazingAngleDeg() {
+  const value = grazingAngleThreshold?.valueAsNumber;
+  return Number.isFinite(value) && value > 0 && value < 90 ? value : DEFAULT_GRAZING_ANGLE_DEG;
+}
+
+function grazingFilterEnabled() {
+  return Boolean(filterGrazingEdges?.checked);
+}
+
 function trackLines() {
   const vertices = [];
   const queries = scene.manifest.queries ?? 0;
   const jumpScores = scene.trackEdgeJumpScores;
   const filterEnabled = depthJumpFilterEnabled();
   const threshold = currentDepthJumpThreshold();
+  const grazingScores = scene.trackPointGrazingScores;
+  const grazingOn = grazingFilterEnabled();
+  const grazingTan = grazingOn ? grazingAngleDegToTan(currentGrazingAngleDeg()) : Infinity;
   for (let index = Math.max(1, frame - 11); index <= frame; index++) {
     if (scene.segments[index] !== scene.segments[frame] || scene.segments[index - 1] !== scene.segments[frame]) continue;
     for (let query = 0; query < queries; query++) {
       const end = index * queries + query;
       const start = end - queries;
       if (scene.valid[start] && scene.valid[end]
-          && !shouldBreakTrackEdge(jumpScores, start, filterEnabled, threshold)) {
+          && !shouldBreakTrackEdge(jumpScores, start, filterEnabled, threshold)
+          && !shouldFilterTrackEdgeByGrazing(grazingScores, start, end, grazingOn, grazingTan)) {
         vertices.push(...scene.tracks.subarray(start * 3, start * 3 + 3),
                       ...scene.tracks.subarray(end * 3, end * 3 + 3));
       }
@@ -498,7 +538,13 @@ canvas.__holoTrackFilterState = () => {
   const jumpScores = scene.trackEdgeJumpScores;
   const enabled = depthJumpFilterEnabled();
   const threshold = currentDepthJumpThreshold();
+  const grazingScores = scene.trackPointGrazingScores;
+  const grazingEnabled = grazingFilterEnabled();
+  const grazingAngleDeg = currentGrazingAngleDeg();
+  const grazingTan = grazingEnabled ? grazingAngleDegToTan(grazingAngleDeg) : Infinity;
   let windowEdges = 0;
+  let windowBrokenZ = 0;
+  let windowBrokenGrazing = 0;
   let windowBroken = 0;
   for (let index = Math.max(1, frame - 11); index <= frame; index++) {
     if (scene.segments[index] !== scene.segments[frame] || scene.segments[index - 1] !== scene.segments[frame]) continue;
@@ -507,7 +553,11 @@ canvas.__holoTrackFilterState = () => {
       const start = end - queries;
       if (scene.valid[start] && scene.valid[end]) {
         windowEdges++;
-        if (shouldBreakTrackEdge(jumpScores, start, enabled, threshold)) windowBroken++;
+        const cutZ = shouldBreakTrackEdge(jumpScores, start, enabled, threshold);
+        const cutG = shouldFilterTrackEdgeByGrazing(grazingScores, start, end, grazingEnabled, grazingTan);
+        if (cutZ) windowBrokenZ++;
+        if (cutG) windowBrokenGrazing++;
+        if (cutZ || cutG) windowBroken++;
       }
     }
   }
@@ -517,17 +567,30 @@ canvas.__holoTrackFilterState = () => {
       if (jumpScores[i] >= threshold) totalBroken++;
     }
   }
+  let totalGrazingPoints = 0;
+  if (grazingEnabled && grazingScores) {
+    for (let i = 0; i < grazingScores.length; i++) {
+      if (grazingScores[i] >= grazingTan) totalGrazingPoints++;
+    }
+  }
   return {
     enabled,
     threshold,
+    grazingEnabled,
+    grazingAngleDeg,
+    grazingSource: scene.trackGrazingSource ?? "none",
     precomputeMs: scene.trackJumpPrecomputeMs ?? 0,
+    grazingPrecomputeMs: scene.trackGrazingPrecomputeMs ?? 0,
     frames: scene.manifest.frames,
     queries,
     frame,
     windowEdges,
     windowBroken,
+    windowBrokenZ,
+    windowBrokenGrazing,
     windowRendered: windowEdges - windowBroken,
     totalBroken,
+    totalGrazingPoints,
   };
 };
 
@@ -598,14 +661,24 @@ pointSize.addEventListener("input", () => {
   render();
 });
 function syncDepthJumpControls() {
-  if (!breakDepthJumps || !depthJumpThreshold) return;
   const tracksOn = Boolean(layers[2]?.checked);
-  breakDepthJumps.disabled = !tracksOn;
-  depthJumpThreshold.disabled = !tracksOn || !breakDepthJumps.checked;
-  if (depthJumpValue) {
-    const pct = Math.round(currentDepthJumpThreshold() * 100) + "%";
-    depthJumpValue.value = pct;
-    depthJumpThreshold.setAttribute("aria-valuetext", pct);
+  if (breakDepthJumps && depthJumpThreshold) {
+    breakDepthJumps.disabled = !tracksOn;
+    depthJumpThreshold.disabled = !tracksOn || !breakDepthJumps.checked;
+    if (depthJumpValue) {
+      const pct = Math.round(currentDepthJumpThreshold() * 100) + "%";
+      depthJumpValue.value = pct;
+      depthJumpThreshold.setAttribute("aria-valuetext", pct);
+    }
+  }
+  if (filterGrazingEdges && grazingAngleThreshold) {
+    filterGrazingEdges.disabled = !tracksOn;
+    grazingAngleThreshold.disabled = !tracksOn || !filterGrazingEdges.checked;
+    if (grazingAngleValue) {
+      const deg = Math.round(currentGrazingAngleDeg()) + "°";
+      grazingAngleValue.value = deg;
+      grazingAngleThreshold.setAttribute("aria-valuetext", deg);
+    }
   }
 }
 for (const layer of layers) layer.addEventListener("change", () => {
@@ -617,6 +690,14 @@ breakDepthJumps?.addEventListener("change", () => {
   render();
 });
 depthJumpThreshold?.addEventListener("input", () => {
+  syncDepthJumpControls();
+  render();
+});
+filterGrazingEdges?.addEventListener("change", () => {
+  syncDepthJumpControls();
+  render();
+});
+grazingAngleThreshold?.addEventListener("input", () => {
   syncDepthJumpControls();
   render();
 });

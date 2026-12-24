@@ -50,6 +50,14 @@
           </div>
           <input id="depth-jump-threshold" type="range" min="0.02" max="0.30" step="0.01" value="0.05" aria-valuetext="5%">
         </div>
+        <label class="layer-subcontrol"><input id="filter-grazing-edges" type="checkbox" checked>Hide grazing edges</label>
+        <div class="layer-threshold" id="grazing-angle-row">
+          <div class="layer-threshold-label">
+            <label for="grazing-angle-threshold">Grazing cutoff</label>
+            <output id="grazing-angle-value" for="grazing-angle-threshold" aria-hidden="true">76°</output>
+          </div>
+          <input id="grazing-angle-threshold" type="range" min="65" max="88" step="1" value="76" aria-valuetext="76°">
+        </div>
         <label><input id="show-cameras" type="checkbox" checked>Cameras</label>
       </div>
     </details>

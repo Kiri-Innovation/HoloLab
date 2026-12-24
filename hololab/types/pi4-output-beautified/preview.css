@@ -49,5 +49,7 @@ details { position: relative; }
 .layer-subcontrol { padding-left: 14px; }
 .layer-threshold { padding: 2px 0 4px 14px; min-width: 144px; }
 .layer-threshold-label { display: flex; justify-content: space-between; gap: 8px; font-variant-numeric: tabular-nums; }
-#depth-jump-threshold { display: block; width: 100%; margin: 2px 0 0; height: 18px; cursor: pointer; touch-action: none; }
-#depth-jump-threshold:disabled { opacity: .45; cursor: default; }
+#depth-jump-threshold,
+#grazing-angle-threshold { display: block; width: 100%; margin: 2px 0 0; height: 18px; cursor: pointer; touch-action: none; }
+#depth-jump-threshold:disabled,
+#grazing-angle-threshold:disabled { opacity: .45; cursor: default; }
