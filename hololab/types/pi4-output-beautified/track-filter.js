@@ -34,8 +34,9 @@
  */
 
 export const DEFAULT_Z_JUMP_THRESHOLD = 0.05;
-export const DEFAULT_MAX_RAY_ANGLE_DEG = 15;
+export const DEFAULT_MAX_RAY_ANGLE_DEG = 12;
 export const DEFAULT_LATERAL_PENALTY = 5.0;
+export const DEFAULT_MAX_LATERAL_PENALTY = 0.09;
 export const DEFAULT_TEMPORAL_HALF_WINDOW = 3;
 export const DEFAULT_FRAME_TREND_MIN_EDGES = 32;
 export const DEFAULT_FRAME_TREND_MAX_RHO = 0.25;
@@ -106,6 +107,7 @@ export function computeTrackEdgeJumpScores({
   timestamps = null,
   maxRayAngleDeg = DEFAULT_MAX_RAY_ANGLE_DEG,
   lateralPenalty = DEFAULT_LATERAL_PENALTY,
+  maxLateralPenalty = DEFAULT_MAX_LATERAL_PENALTY,
   halfWindow = DEFAULT_TEMPORAL_HALF_WINDOW,
 }) {
   const edgeFrames = Math.max(0, (frames | 0) - 1);
@@ -117,6 +119,7 @@ export function computeTrackEdgeJumpScores({
   const minCosTheta = Math.cos((maxRayAngleDeg * Math.PI) / 180);
   const halfWin = Math.max(0, halfWindow | 0);
   const alpha = Math.max(0, lateralPenalty);
+  const maxLatPen = Math.max(0, maxLateralPenalty);
 
   // Per-edge-frame dt (defaults to 1.0 when timestamps are omitted or non-positive).
   const dt = new Float64Array(edgeFrames);
@@ -273,7 +276,9 @@ export function computeTrackEdgeJumpScores({
         if (med < discDr) discDr = med;
       }
 
-      let score = discDr / rMin - alpha * latRelArr[eIdx];
+      const rawLatPen = alpha * latRelArr[eIdx];
+      const latPen = rawLatPen < maxLatPen ? rawLatPen : maxLatPen;
+      let score = discDr / rMin - latPen;
       if (!(score > 0)) continue;
 
       if (useFrameTrend) {

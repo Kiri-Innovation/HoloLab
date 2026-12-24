@@ -272,6 +272,11 @@ test("real cam9 beautified scene (5dce68c6): eliminates major + residual pure-de
     ["R3 Torso/hem spike q=36514 f21->22", 21, 36514],
     ["R3 Elbow spike q=25105 f25->26", 25, 25105],
     ["R4 Box spike q=38317 f27->28", 27, 38317],
+    ["R5b Finger-gap spike q=3962 f27->28 (19% rho)", 27, 3962],
+    ["R5b Finger-gap spike q=3663 f49->50 (18.5% rho)", 49, 3663],
+    ["R5b Finger-gap spike q=4026 f49->50 (17.1% rho)", 49, 4026],
+    ["R5b Finger-gap spike q=3963 f31->32 (16.5% rho)", 31, 3963],
+    ["R5b Finger-gap spike q=3724 f27->28 (16.5% rho)", 27, 3724],
   ];
   for (const [label, f, q] of brokenCases) {
     const idx = f * queries + q;
