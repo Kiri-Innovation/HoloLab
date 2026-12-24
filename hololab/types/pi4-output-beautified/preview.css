@@ -46,3 +46,8 @@ button[aria-pressed="true"] { border-color: #7cc8e0; }
 details { position: relative; }
 .layers { position: absolute; bottom: calc(100% + 5px); right: 0; width: max-content; display: grid; gap: 4px; padding: 7px; background: #1a2330; border: 1px solid #394858; border-radius: 5px; }
 .layers label { display: flex; align-items: center; gap: 4px; }
+.layer-subcontrol { padding-left: 14px; }
+.layer-threshold { padding: 2px 0 4px 14px; min-width: 144px; }
+.layer-threshold-label { display: flex; justify-content: space-between; gap: 8px; font-variant-numeric: tabular-nums; }
+#depth-jump-threshold { display: block; width: 100%; margin: 2px 0 0; height: 18px; cursor: pointer; touch-action: none; }
+#depth-jump-threshold:disabled { opacity: .45; cursor: default; }

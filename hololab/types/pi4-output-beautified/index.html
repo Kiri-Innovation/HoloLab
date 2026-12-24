@@ -42,6 +42,14 @@
         <label><input id="show-cloud" type="checkbox" checked>Static cloud</label>
         <label><input id="show-frame" type="checkbox" checked>Current frame</label>
         <label><input id="show-tracks" type="checkbox" checked>Tracks</label>
+        <label class="layer-subcontrol"><input id="break-depth-jumps" type="checkbox" checked>Break Z jumps</label>
+        <div class="layer-threshold" id="depth-jump-row">
+          <div class="layer-threshold-label">
+            <label for="depth-jump-threshold">Z jump cutoff</label>
+            <output id="depth-jump-value" for="depth-jump-threshold" aria-hidden="true">12%</output>
+          </div>
+          <input id="depth-jump-threshold" type="range" min="0.05" max="0.40" step="0.01" value="0.12" aria-valuetext="12%">
+        </div>
         <label><input id="show-cameras" type="checkbox" checked>Cameras</label>
       </div>
     </details>

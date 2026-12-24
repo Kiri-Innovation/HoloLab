@@ -8,6 +8,11 @@ import {
   stepOrbitFocusTransition,
   stepOrbitForwardBackward,
 } from "./orbit-control.js";
+import {
+  DEFAULT_Z_JUMP_THRESHOLD,
+  computeTrackEdgeJumpScores,
+  shouldBreakTrackEdge,
+} from "./track-filter.js";
 
 const byId = (id) => document.getElementById(id);
 const canvas = byId("point-cloud");
@@ -21,6 +26,9 @@ const pointSizeToggle = byId("point-size-toggle");
 const pointSizePanel = byId("point-size-panel");
 const pointSizeDismiss = byId("point-size-dismiss");
 const layers = ["cloud", "frame", "tracks", "cameras"].map((name) => byId("show-" + name));
+const breakDepthJumps = byId("break-depth-jumps");
+const depthJumpThreshold = byId("depth-jump-threshold");
+const depthJumpValue = byId("depth-jump-value");
 const pointSizeMultiplier = 0.75;
 const verticalProjection = 2.54;
 // Calibrate the world diameter to the old point scale at a reference height of 256 px.
@@ -84,6 +92,15 @@ async function loadScene(base, signal) {
   }
   const framePoints = offsets[frames];
   const queries = manifest.queries ?? 0;
+  const centers = array("camera_centers", "<f4", Float32Array, [frames, 3]);
+  const segments = array("segments", "<u4", Uint32Array, [frames]);
+  const tracks = queries ? array("track_xyz", "<f4", Float32Array, [frames, queries, 3]) : [];
+  const valid = queries ? array("track_valid", "|u1", Uint8Array, [frames, queries]) : [];
+  const filterStart = performance.now();
+  const trackEdgeJumpScores = queries && frames > 1
+    ? computeTrackEdgeJumpScores({ frames, queries, tracks, valid, centers, segments })
+    : null;
+  const trackJumpPrecomputeMs = performance.now() - filterStart;
   return {
     manifest,
     offsets,
@@ -92,11 +109,13 @@ async function loadScene(base, signal) {
     rgb: array("rgb", "|u1", Uint8Array, [manifest.points, 3]),
     frameXYZ: array("frame_xyz", "<f4", Float32Array, [framePoints, 3]),
     frameRGB: array("frame_rgb", "|u1", Uint8Array, [framePoints, 3]),
-    centers: array("camera_centers", "<f4", Float32Array, [frames, 3]),
+    centers,
     frustums: array("camera_frustums", "<f4", Float32Array, [frames, 5, 3]),
-    segments: array("segments", "<u4", Uint32Array, [frames]),
-    tracks: queries ? array("track_xyz", "<f4", Float32Array, [frames, queries, 3]) : [],
-    valid: queries ? array("track_valid", "|u1", Uint8Array, [frames, queries]) : [],
+    segments,
+    tracks,
+    valid,
+    trackEdgeJumpScores,
+    trackJumpPrecomputeMs,
   };
 }
 
@@ -399,15 +418,28 @@ function visiblePointLayers() {
   return result;
 }
 
+function currentDepthJumpThreshold() {
+  const value = depthJumpThreshold?.valueAsNumber;
+  return Number.isFinite(value) && value > 0 ? value : DEFAULT_Z_JUMP_THRESHOLD;
+}
+
+function depthJumpFilterEnabled() {
+  return Boolean(breakDepthJumps?.checked);
+}
+
 function trackLines() {
   const vertices = [];
   const queries = scene.manifest.queries ?? 0;
+  const jumpScores = scene.trackEdgeJumpScores;
+  const filterEnabled = depthJumpFilterEnabled();
+  const threshold = currentDepthJumpThreshold();
   for (let index = Math.max(1, frame - 11); index <= frame; index++) {
     if (scene.segments[index] !== scene.segments[frame] || scene.segments[index - 1] !== scene.segments[frame]) continue;
     for (let query = 0; query < queries; query++) {
       const end = index * queries + query;
       const start = end - queries;
-      if (scene.valid[start] && scene.valid[end]) {
+      if (scene.valid[start] && scene.valid[end]
+          && !shouldBreakTrackEdge(jumpScores, start, filterEnabled, threshold)) {
         vertices.push(...scene.tracks.subarray(start * 3, start * 3 + 3),
                       ...scene.tracks.subarray(end * 3, end * 3 + 3));
       }
@@ -457,6 +489,45 @@ canvas.__holoOrbitState = () => {
     follow: isFollow,
     frame,
     transitioning: focusTransition !== null,
+  };
+};
+
+canvas.__holoTrackFilterState = () => {
+  if (!scene) return null;
+  const queries = scene.manifest.queries ?? 0;
+  const jumpScores = scene.trackEdgeJumpScores;
+  const enabled = depthJumpFilterEnabled();
+  const threshold = currentDepthJumpThreshold();
+  let windowEdges = 0;
+  let windowBroken = 0;
+  for (let index = Math.max(1, frame - 11); index <= frame; index++) {
+    if (scene.segments[index] !== scene.segments[frame] || scene.segments[index - 1] !== scene.segments[frame]) continue;
+    for (let query = 0; query < queries; query++) {
+      const end = index * queries + query;
+      const start = end - queries;
+      if (scene.valid[start] && scene.valid[end]) {
+        windowEdges++;
+        if (shouldBreakTrackEdge(jumpScores, start, enabled, threshold)) windowBroken++;
+      }
+    }
+  }
+  let totalBroken = 0;
+  if (enabled && jumpScores) {
+    for (let i = 0; i < jumpScores.length; i++) {
+      if (jumpScores[i] >= threshold) totalBroken++;
+    }
+  }
+  return {
+    enabled,
+    threshold,
+    precomputeMs: scene.trackJumpPrecomputeMs ?? 0,
+    frames: scene.manifest.frames,
+    queries,
+    frame,
+    windowEdges,
+    windowBroken,
+    windowRendered: windowEdges - windowBroken,
+    totalBroken,
   };
 };
 
@@ -526,7 +597,30 @@ pointSize.addEventListener("input", () => {
   pointSize.setAttribute("aria-valuetext", value);
   render();
 });
-for (const layer of layers) layer.addEventListener("change", render);
+function syncDepthJumpControls() {
+  if (!breakDepthJumps || !depthJumpThreshold) return;
+  const tracksOn = Boolean(layers[2]?.checked);
+  breakDepthJumps.disabled = !tracksOn;
+  depthJumpThreshold.disabled = !tracksOn || !breakDepthJumps.checked;
+  if (depthJumpValue) {
+    const pct = Math.round(currentDepthJumpThreshold() * 100) + "%";
+    depthJumpValue.value = pct;
+    depthJumpThreshold.setAttribute("aria-valuetext", pct);
+  }
+}
+for (const layer of layers) layer.addEventListener("change", () => {
+  syncDepthJumpControls();
+  render();
+});
+breakDepthJumps?.addEventListener("change", () => {
+  syncDepthJumpControls();
+  render();
+});
+depthJumpThreshold?.addEventListener("input", () => {
+  syncDepthJumpControls();
+  render();
+});
+syncDepthJumpControls();
 reset.addEventListener("click", () => { resetOrbit(); render(); });
 follow.addEventListener("click", () => {
   cancelFocusTransition(true);
