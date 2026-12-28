@@ -281,6 +281,13 @@ class NodeRuntime:
         # awatch call binds to the new list.
         self._watch_task: asyncio.Task[None] | None = None
         self._config_watch_task: asyncio.Task[None] | None = None
+        self._background_reload_task: asyncio.Task[None] | None = None
+        self._background_reload_rerun: bool = False
+        self._packs_sync_pending: bool = False
+        self._pack_watch_mode: str = "stopped"
+        self._pack_watch_error: str | None = None
+        self._config_watch_mode: str = "stopped"
+        self._config_watch_error: str | None = None
         self._pack_reload_lock = asyncio.Lock()
 
         # Env cache — populated once at startup by
@@ -519,6 +526,7 @@ class NodeRuntime:
             for t in (
                 self._watch_task,
                 self._config_watch_task,
+                self._background_reload_task,
                 sweep_task,
                 metrics_task,
                 environment_task,
@@ -709,7 +717,7 @@ class NodeRuntime:
             await self._refresh_environment_evidence(send_update=False)
             if self._ws is not None:
                 inventory = await asyncio.to_thread(self._pack_inventory)
-                await self._safe_send(
+                sent = await self._safe_send(
                     "packs_updated",
                     PacksUpdated(
                         packs=inventory,
@@ -717,19 +725,33 @@ class NodeRuntime:
                         type_roots=[str(root) for root in self._config.pack_scan_dirs],
                     ),
                 )
+                self._packs_sync_pending = sent is False
+            else:
+                self._packs_sync_pending = True
 
         self._watch_task = asyncio.create_task(
             self._pack_watch_loop(), name="hololab-node-pack-watch"
         )
 
-    async def _reload_packs(self) -> dict[str, Any]:
+    async def _reload_packs(self, *, only_if_changed: bool = False) -> dict[str, Any]:
         """Serialize watcher/manual rescans and publish even source-only edits."""
+        from hololab.type_registry import registry as type_registry
+
         async with self._pack_reload_lock:
+            previous_type_gen = type_registry.generation
             packs = await asyncio.to_thread(_load_packs, list(self._config.pack_scan_dirs))
-            changed = not self._packs_equivalent(packs)
+            manifest_changed = not self._packs_equivalent(packs)
             packs = await asyncio.to_thread(self._reuse_verified_packs, packs)
+            packs_changed = packs.keys() != self._packs.keys() or any(
+                packs[key] is not self._packs[key] for key in packs
+            )
+            types_changed = type_registry.generation != previous_type_gen
+            sync_pending = self._packs_sync_pending
+            if only_if_changed and not packs_changed and not types_changed and not sync_pending:
+                return {"count": len(packs), "manifest_changed": False, "changed": False}
             inventory = await asyncio.to_thread(self._pack_inventory, packs)
             self._packs = packs
+            self._packs_sync_pending = True
             await self._send(
                 "packs_updated",
                 PacksUpdated(
@@ -738,7 +760,62 @@ class NodeRuntime:
                     type_roots=[str(root) for root in self._config.pack_scan_dirs],
                 ),
             )
-            return {"count": len(packs), "manifest_changed": changed}
+            self._packs_sync_pending = False
+            return {
+                "count": len(packs),
+                "manifest_changed": manifest_changed,
+                "changed": packs_changed or types_changed or sync_pending,
+            }
+
+    async def _reconcile_packs_after_recovery(self) -> None:
+        """Catch up any pack/type edits that happened during a watcher outage."""
+        result = await self._reload_packs(only_if_changed=True)
+        if result.get("changed"):
+            log.info("packs reconciled after watcher recovery", **result)
+            await self._refresh_environment_evidence(send_update=True)
+
+    def _schedule_environment_evidence_refresh(self, *, fresh: bool = False) -> None:
+        """Refresh environment evidence asynchronously without blocking RPC replies."""
+        if self._env_reload_task is not None and not self._env_reload_task.done():
+            self._env_reload_task.cancel()
+
+        async def _run() -> None:
+            try:
+                await self._refresh_environment_evidence(send_update=True, fresh=fresh)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("environment evidence refresh failed")
+
+        self._env_reload_task = asyncio.create_task(_run(), name="hololab-envs-reload")
+
+    def _schedule_background_pack_reload(self, *, reason: str) -> None:
+        """Nudge a pack-only rescan without touching config.yaml or file server."""
+        existing = self._background_reload_task
+        if existing is not None and not existing.done():
+            self._background_reload_rerun = True
+            return
+
+        async def _run() -> None:
+            current_reason = reason
+            try:
+                while True:
+                    self._background_reload_rerun = False
+                    result = await self._reload_packs(only_if_changed=True)
+                    if result.get("changed"):
+                        log.info("packs refreshed in background", reason=current_reason, **result)
+                        await self._refresh_environment_evidence(send_update=True)
+                    if not self._background_reload_rerun:
+                        break
+                    current_reason = f"{reason}:coalesced"
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("background pack reload failed", reason=current_reason, error=str(exc))
+
+        self._background_reload_task = asyncio.create_task(
+            _run(), name="hololab-node-pack-bg-reload"
+        )
 
     async def _pack_reload_reply(self, request) -> None:
         from hololab.protocol.messages import PackReloadResp
@@ -749,6 +826,8 @@ class NodeRuntime:
             if sync.get("pack_roots_changed"):
                 result["manifest_changed"] = True
             result["config_sync"] = sync
+            if result.get("changed") or sync.get("pack_roots_changed"):
+                self._schedule_environment_evidence_refresh()
         except Exception as exc:
             result = {"error": str(exc)}
         await self._safe_send(
@@ -758,29 +837,33 @@ class NodeRuntime:
     async def _pack_watch_loop(self) -> None:
         """Watch the packs directory and push ``packs_updated`` on change.
 
-        Uses ``watchfiles.awatch`` — cheap, cross-platform. Debouncing is
-        provided by watchfiles's own step interval (default 50 ms). The full
-        inventory is re-scanned and sent; the gateway overwrites its cache.
+        Uses ``watchfiles.awatch`` via :func:`hololab.watch_utils.resilient_awatch`
+        so inotify exhaustion (``EMFILE`` / ``ENOSPC``) or transient runtime
+        watcher errors fall back to polling and later recover instead of
+        silently disabling auto-refresh for the lifetime of the node.
         """
+        from hololab.type_registry import BUNDLED_ROOT
+        from hololab.watch_utils import resilient_awatch
 
-        # Every configured pack root is watched — a change under any
-        # of them triggers a rescan of the full list, so a developer
-        # editing a manifest in their custom source directory triggers
-        # a ``packs_updated`` without needing to restart the node.
+        def resolve_roots() -> list[Path]:
+            return _pack_watch_roots([*self._config.pack_scan_dirs, BUNDLED_ROOT / "types"])
+
+        def on_mode_change(mode: str, exc: Exception | None) -> None:
+            self._pack_watch_mode = mode
+            self._pack_watch_error = str(exc) if exc is not None else None
+
         try:
-            pack_dirs = list(self._config.pack_scan_dirs)
-            from hololab.type_registry import BUNDLED_ROOT
-
-            watch_roots = _pack_watch_roots([*pack_dirs, BUNDLED_ROOT / "types"])
-
-            # Deferred import so plain --help stays fast.  Keep it inside
-            # the guarded block: a missing optional dependency used to make
-            # this background task die before its exception handler, with no
-            # useful indication that hot reload was disabled.
-            from watchfiles import awatch
-
-            log.info("pack watcher started", roots=[str(root) for root in watch_roots])
-            async for _changes in awatch(*watch_roots, recursive=True, step=250):
+            initial_roots = resolve_roots()
+            log.info("pack watcher started", roots=[str(root) for root in initial_roots])
+            async for _changes in resilient_awatch(
+                resolve_roots,
+                name="pack watcher",
+                poll_delay_ms=2500,
+                on_mode_change=on_mode_change,
+                on_recovered=self._reconcile_packs_after_recovery,
+                recursive=True,
+                step=250,
+            ):
                 try:
                     result = await self._reload_packs()
                     log.info("packs changed on disk", **result)
@@ -790,37 +873,56 @@ class NodeRuntime:
                     # not disable future automatic or manual refreshes.
                     log.warning("pack refresh failed; watcher continues", error=str(exc))
         except asyncio.CancelledError:
+            self._pack_watch_mode = "stopped"
             raise
-        except Exception as exc:
-            log.warning("pack watcher errored", error=str(exc))
 
     async def _config_watch_loop(self) -> None:
         """Watch config.yaml's parent so atomic editor replacements are seen."""
+        from hololab.watch_utils import resilient_awatch
 
         target = self._config_path.resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
         previous_digest = await asyncio.to_thread(_file_digest, target)
-        try:
-            from watchfiles import awatch
 
+        def resolve_roots() -> list[Path]:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            return [target.parent]
+
+        def on_mode_change(mode: str, exc: Exception | None) -> None:
+            self._config_watch_mode = mode
+            self._config_watch_error = str(exc) if exc is not None else None
+
+        async def sync_if_changed() -> None:
+            nonlocal previous_digest
+            digest = await asyncio.to_thread(_file_digest, target)
+            if digest is None or digest == previous_digest:
+                return
+            previous_digest = digest
+            result = await self.sync_config_from_disk(trigger="watch")
+            if result.get("ok"):
+                await self._safe_send(
+                    "node_config_updated",
+                    NodeConfigUpdated(config=self._effective_config_view()),
+                )
+
+        try:
             log.info("config watcher started", path=str(target))
-            async for changes in awatch(target.parent, recursive=False, debounce=300, step=100):
+            async for changes in resilient_awatch(
+                resolve_roots,
+                name="config watcher",
+                poll_delay_ms=500,
+                on_mode_change=on_mode_change,
+                on_recovered=sync_if_changed,
+                recursive=False,
+                debounce=300,
+                step=100,
+            ):
                 if not any(Path(changed).resolve() == target for _, changed in changes):
                     continue
-                digest = await asyncio.to_thread(_file_digest, target)
-                if digest is None or digest == previous_digest:
-                    continue
-                previous_digest = digest
-                result = await self.sync_config_from_disk(trigger="watch")
-                if result.get("ok"):
-                    await self._safe_send(
-                        "node_config_updated",
-                        NodeConfigUpdated(config=self._effective_config_view()),
-                    )
+                await sync_if_changed()
         except asyncio.CancelledError:
+            self._config_watch_mode = "stopped"
             raise
-        except Exception as exc:
-            log.warning("config watcher errored", path=str(target), error=str(exc))
 
     def _packs_equivalent(self, other: dict[tuple[str, str], LoadedPack]) -> bool:
         """Return True if ``other`` has the same (name, version, hash) set as current."""
@@ -900,11 +1002,17 @@ class NodeRuntime:
 
         changed: list[EnvironmentEvidenceEntry] = []
         config = self._config
+        drift_detected = False
         for key, pack in list(self._packs.items()):
-            manifest, manifest_hash = await asyncio.to_thread(
-                load_manifest, pack.manifest_path, previous=(pack.manifest, pack.manifest_hash)
-            )
+            try:
+                manifest, manifest_hash = await asyncio.to_thread(
+                    load_manifest, pack.manifest_path, previous=(pack.manifest, pack.manifest_hash)
+                )
+            except OSError:
+                drift_detected = True
+                continue
             if manifest_hash != pack.manifest_hash:
+                drift_detected = True
                 continue
             report = (
                 await self._environment_report(manifest, fresh=True)
@@ -934,6 +1042,8 @@ class NodeRuntime:
             self._environment_evidence.pop(key, None)
         if send_update and changed and self._ws is not None:
             await self._safe_send("environment_updated", EnvironmentUpdated(evidence=changed))
+        if drift_detected:
+            self._schedule_background_pack_reload(reason="environment_recheck_manifest_drift")
 
     @staticmethod
     def _environment_evidence_material(report: dict[str, Any]) -> dict[str, Any]:
@@ -1147,6 +1257,12 @@ class NodeRuntime:
         # session across a gateway restart.
         self._ws_ready.set()
         self._library_wake.set()
+        if self._packs is not packs or self._config is not config:
+            self._packs_sync_pending = True
+            self._schedule_background_pack_reload(reason="post_handshake_sync")
+        elif self._packs_sync_pending:
+            self._packs_sync_pending = False
+            self._schedule_environment_evidence_refresh()
 
     async def _ensure_constant_reply(self, payload):
         from hololab.node.constants import materialize
@@ -1499,14 +1615,23 @@ class NodeRuntime:
         started = time.monotonic()
         manifest_ready = report_ready = None
         try:
-            key = installed_key(self._packs, request.algorithm_name, request.algorithm_version)
+            try:
+                key = installed_key(self._packs, request.algorithm_name, request.algorithm_version)
+            except KeyError:
+                self._schedule_background_pack_reload(reason="capability_pack_missing")
+                raise
             pack = self._packs[key]
             config = self._config
-            manifest, manifest_hash = await asyncio.to_thread(
-                load_manifest, pack.manifest_path, previous=(pack.manifest, pack.manifest_hash)
-            )
+            try:
+                manifest, manifest_hash = await asyncio.to_thread(
+                    load_manifest, pack.manifest_path, previous=(pack.manifest, pack.manifest_hash)
+                )
+            except OSError:
+                self._schedule_background_pack_reload(reason="capability_manifest_missing")
+                raise ValueError("package inventory changed; retry environment check") from None
             manifest_ready = time.monotonic()
             if manifest_hash != pack.manifest_hash:
+                self._schedule_background_pack_reload(reason="capability_manifest_drift")
                 raise ValueError("package inventory changed; retry environment check")
             report = await self._environment_report(
                 manifest, fresh=request.fresh, check_batch_id=request.check_batch_id
@@ -3453,13 +3578,15 @@ class NodeRuntime:
                 raise RuntimeError("gateway registration is not complete")
             await ws.send(encode(kind, payload, v=self._protocol_v))
 
-    async def _safe_send(self, kind: str, payload: Any) -> None:
+    async def _safe_send(self, kind: str, payload: Any) -> bool:
         """Like ``_send`` but swallows connection errors (mid-shutdown)."""
 
         try:
             await self._send(kind, payload)
+            return True
         except Exception as exc:
             log.debug("safe_send dropped frame", kind=kind, error=str(exc))
+            return False
 
     async def _send_job_fail(
         self,
@@ -3821,11 +3948,19 @@ def _pack_watch_roots(pack_dirs: list[Path]) -> list[Path]:
 
     seen: list[Path] = []
     for root in pack_dirs:
-        if root.exists() and not root.is_dir():
-            watched = root.parent
-        else:
-            root.mkdir(parents=True, exist_ok=True)
-            watched = root
+        try:
+            if (root.exists() and not root.is_dir()) or (
+                not root.exists() and root.suffix in (".yaml", ".yml")
+            ):
+                watched = root.parent
+                if not watched.is_dir():
+                    continue
+            else:
+                root.mkdir(parents=True, exist_ok=True)
+                watched = root
+        except OSError as exc:
+            log.warning("skipping unreadable pack watch root", root=str(root), error=str(exc))
+            continue
         if watched not in seen:
             seen.append(watched)
     return seen

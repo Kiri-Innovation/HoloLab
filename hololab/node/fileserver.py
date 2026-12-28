@@ -375,25 +375,38 @@ def create_fileserver_app(
             log.warning("pack asset inventory refresh failed", error=str(exc))
 
     async def watch_pack_assets(roots):
-        from watchfiles import awatch
-
         from hololab.pack_install import RECEIPT
+        from hololab.watch_utils import resilient_awatch
 
-        try:
-            # Reconcile once after the watcher has attached, including edits
-            # between the initial scan and watcher startup.
-            initial = True
-            async for changes in awatch(*roots, step=250, rust_timeout=1000, yield_on_timeout=True):
-                if initial or any(
-                    Path(path).suffix in (".yaml", ".yml")
-                    or Path(path).name == RECEIPT
-                    or not Path(path).is_file()
-                    for _, path in changes
-                ):
-                    await refresh_pack_assets()
-                initial = False
-        except Exception as exc:
-            log.warning("pack asset watcher stopped", error=str(exc))
+        def resolve_roots():
+            return [root for root in roots if root.is_dir()]
+
+        # Reconcile once after the watcher has attached, including edits
+        # between the initial scan and watcher startup.
+        initial = True
+
+        async def reconcile_after_recovery():
+            nonlocal initial
+            await refresh_pack_assets()
+            initial = False
+
+        async for changes in resilient_awatch(
+            resolve_roots,
+            name="pack asset watcher",
+            poll_delay_ms=2500,
+            on_recovered=reconcile_after_recovery,
+            step=250,
+            rust_timeout=1000,
+            yield_on_timeout=True,
+        ):
+            if initial or any(
+                Path(path).suffix in (".yaml", ".yml")
+                or Path(path).name == RECEIPT
+                or not Path(path).is_file()
+                for _, path in changes
+            ):
+                await refresh_pack_assets()
+            initial = False
 
     @asynccontextmanager
     async def lifespan(_app):

@@ -435,7 +435,7 @@ class WorkflowFiles:
             await asyncio.wait_for(self.stop_event.wait(), timeout=1)
 
     async def watch(self):
-        from watchfiles import awatch
+        from hololab.watch_utils import resilient_awatch
 
         while not self.stop_event.is_set():
             root = self.root
@@ -458,8 +458,11 @@ class WorkflowFiles:
                     )
 
                 roots = watch_roots(await self.entries())
-                async for changes in awatch(
-                    *roots,
+                async for changes in resilient_awatch(
+                    lambda roots=roots: roots,
+                    name="workflow watcher",
+                    poll_delay_ms=1000,
+                    on_recovered=self.scan,
                     recursive=True,
                     step=250,
                     yield_on_timeout=True,
@@ -470,7 +473,7 @@ class WorkflowFiles:
                         break
                     if any(path.endswith(".workflow") for _, path in changes):
                         await self.scan([path for _, path in changes if path.endswith(".workflow")])
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, RuntimeError) as exc:
                 log.warning("workflow refresh failed", error=str(exc))
                 await self._tick()
 
