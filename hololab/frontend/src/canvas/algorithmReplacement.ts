@@ -220,7 +220,7 @@ function replacementParameters(data: NonNullable<ReturnType<typeof algorithmNode
       if (value !== undefined && value !== spec.default) changes.push({name, from: value, to: spec.default, reason: '目标版本默认值'});
     }
     // Bound values are validated against workflow variable declarations by the existing editor.
-    if (old && stable({...old, default: null, description: null, pinned: false}) === stable({...spec, default: null, description: null, pinned: false}) && data.param_bindings?.[name]) {
+    if (old && stable({...old, default: null, description: null, pinned: false, group: null}) === stable({...spec, default: null, description: null, pinned: false, group: null}) && data.param_bindings?.[name]) {
       bindings[name] = data.param_bindings[name]; retained.add(name);
     }
   }

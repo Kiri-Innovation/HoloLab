@@ -7,7 +7,12 @@ import { useId, useState, useRef, useEffect, useLayoutEffect, type ReactNode, ty
 import { createPortal } from "react-dom";
 import type { CatalogPack, GraphNode, VariableDeclarations } from "../wire";
 import { MarkdownView } from "../ui/MarkdownView";
-import { PackParameterField, packParameterRows } from "./PackParameterField";
+import { PackParameterField, packParameterRows, type PackParameterRow } from "./PackParameterField";
+import {
+  groupParameterRows,
+  parameterRowError,
+  parameterRowModified,
+} from "./parameterGroups";
 import type { ComputeNode } from "../wire";
 import { ParameterPinButton } from "./ParameterPinButton";
 import { parameterPinKey } from "./parameterPins";
@@ -76,6 +81,68 @@ export function NodeInspector({
   pinnedParams = [],
   onTogglePin,
 }: NodeInspectorProps) {
+  const inspectorId = useId();
+  const [groupOpenOverrides, setGroupOpenOverrides] = useState<Record<string, boolean>>({});
+  const scopeKey = selected && pack ? `${selected.id}:${pack.name}@${pack.version}` : "";
+  const prevScopeRef = useRef(scopeKey);
+  const prevErrorCountsRef = useRef<Record<string, number>>({});
+
+  if (prevScopeRef.current !== scopeKey) {
+    prevScopeRef.current = scopeKey;
+    prevErrorCountsRef.current = {};
+  }
+
+  useEffect(() => {
+    setGroupOpenOverrides({});
+  }, [scopeKey]);
+
+  const rows = selected && pack ? packParameterRows(pack, selected.params) : [];
+  const groupedRows = selected && pack ? groupParameterRows(pack, rows) : { grouped: false, ungrouped: [], sections: [] };
+  const sectionStats = selected && pack && groupedRows.grouped
+    ? Object.fromEntries(
+        groupedRows.sections.map((section) => {
+          let errorCount = 0;
+          let modifiedCount = 0;
+          for (const row of section.rows) {
+            if (parameterRowError(pack, selected.params, row, variables, selected.param_bindings) !== null) {
+              errorCount += 1;
+            }
+            if (parameterRowModified(pack, selected.params, row, selected.param_bindings)) {
+              modifiedCount += 1;
+            }
+          }
+          return [section.id, { errorCount, modifiedCount }];
+        }),
+      )
+    : {};
+
+  useEffect(() => {
+    if (!groupedRows.grouped) return;
+    const prev = prevErrorCountsRef.current;
+    const newlyErrored: string[] = [];
+    const nextCounts: Record<string, number> = {};
+    for (const section of groupedRows.sections) {
+      const count = sectionStats[section.id]?.errorCount ?? 0;
+      nextCounts[section.id] = count;
+      if (count > 0 && count > (prev[section.id] ?? 0)) {
+        newlyErrored.push(section.id);
+      }
+    }
+    prevErrorCountsRef.current = nextCounts;
+    if (newlyErrored.length > 0) {
+      setGroupOpenOverrides((current) => {
+        let changed = false;
+        const next = { ...current };
+        for (const id of newlyErrored) {
+          if (next[id] !== true) {
+            next[id] = true;
+            changed = true;
+          }
+        }
+        return changed ? next : current;
+      });
+    }
+  });
 
   if (!selected || !pack) {
     return (
@@ -119,6 +186,48 @@ export function NodeInspector({
   const certification = packCertification(pack);
   const pin = (names: string[]) => onTogglePin ? <ParameterPinButton names={names}
     algorithmKey={parameterPinKey(pack)} pinned={pinnedParams} onToggle={onTogglePin} /> : null;
+
+  const isSectionOpen = (sectionId: string, defaultCollapsed: boolean) => {
+    if (Object.prototype.hasOwnProperty.call(groupOpenOverrides, sectionId)) {
+      return groupOpenOverrides[sectionId];
+    }
+    const errors = sectionStats[sectionId]?.errorCount ?? 0;
+    return !defaultCollapsed || errors > 0;
+  };
+
+  const toggleSection = (sectionId: string, defaultCollapsed: boolean) => {
+    const currentlyOpen = isSectionOpen(sectionId, defaultCollapsed);
+    setGroupOpenOverrides((current) => ({ ...current, [sectionId]: !currentlyOpen }));
+  };
+
+  const allSectionsOpen = groupedRows.sections.length > 0
+    && groupedRows.sections.every((section) => isSectionOpen(section.id, section.collapsed));
+
+  const setAllSectionsOpen = (open: boolean) => {
+    setGroupOpenOverrides(
+      Object.fromEntries(groupedRows.sections.map((section) => [section.id, open])),
+    );
+  };
+
+  const renderParameterRow = ({ name, spec, names, label, type }: PackParameterRow) => (
+    <div key={name} className={`hl-inspector-field${onTogglePin ? " hl-inspector-field--pinnable" : ""}`} style={FIELD}>
+      <ParameterLabel name={label} type={type} optional={spec.optional} />
+      <PackParameterField key={`${selected.id}:${name}:${selected.assigned_node_id}`}
+        pack={pack} params={selected.params} name={name} names={names}
+        nodeId={selected.assigned_node_id ?? null}
+        initialDirectory={computeNodesById?.[selected.assigned_node_id ?? ""]?.workspace_root ?? "/"}
+        variables={variables} binding={selected.param_bindings?.[name]}
+        effectiveValue={preparationStatus ? undefined : effectiveParams?.[name]}
+        onBindingChange={variable => {
+          const bindings = { ...selected.param_bindings };
+          if (variable === null) delete bindings[name]; else bindings[name] = variable;
+          onChange({ param_bindings: bindings });
+        }}
+        onChange={onParamsChange} />
+      {pin(names)}
+      {spec.description && <ParameterHelp key={`${selected.id}:${name}`} name={names.length > 1 ? names.join(" / ") : name}>{spec.description}</ParameterHelp>}
+    </div>
+  );
 
 
   return (
@@ -237,7 +346,18 @@ export function NodeInspector({
         <InlineInputEditor node={selected} pack={pack} sources={inputSources} onChange={port_values=>onChange({port_values})} />
       </section>}
       <div className="hl-inspector-parameters" role="region" aria-label="Parameters">
-        <h3 style={{ ...SECTION_TITLE, marginTop: 18 }}>Parameters</h3>
+        <div className="hl-inspector-parameters-header" style={{ marginTop: 18 }}>
+          <h3 style={{ ...SECTION_TITLE, margin: 0 }}>Parameters</h3>
+          {groupedRows.grouped && groupedRows.sections.length >= 2 && (
+            <button
+              type="button"
+              className="hl-param-groups-toggle-all"
+              onClick={() => setAllSectionsOpen(!allSectionsOpen)}
+            >
+              {allSectionsOpen ? "全部折叠" : "全部展开"}
+            </button>
+          )}
+        </div>
         {differenceText && <div role="status" className="hl-parameter-difference" title={differenceText}
           style={{ fontSize: "var(--fs-xs)", color: "var(--text-muted)", marginBottom: 8,
             whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{differenceText}</div>}
@@ -306,26 +426,75 @@ export function NodeInspector({
           <div style={{ ...HINT, color: "var(--text-subtle)" }}>
             This pack takes no parameters.
           </div>
+        ) : !groupedRows.grouped ? (
+          rows.map(renderParameterRow)
         ) : (
-          packParameterRows(pack, selected.params).map(({ name, spec, names, label, type }) =>
-            <div key={name} className={`hl-inspector-field${onTogglePin ? " hl-inspector-field--pinnable" : ""}`} style={FIELD}>
-              <ParameterLabel name={label} type={type} optional={spec.optional} />
-              <PackParameterField key={`${selected.id}:${name}:${selected.assigned_node_id}`}
-                pack={pack} params={selected.params} name={name} names={names}
-                nodeId={selected.assigned_node_id ?? null}
-                initialDirectory={computeNodesById?.[selected.assigned_node_id ?? ""]?.workspace_root ?? "/"}
-                variables={variables} binding={selected.param_bindings?.[name]}
-                effectiveValue={preparationStatus ? undefined : effectiveParams?.[name]}
-                onBindingChange={variable => {
-                  const bindings = { ...selected.param_bindings };
-                  if (variable === null) delete bindings[name]; else bindings[name] = variable;
-                  onChange({ param_bindings: bindings });
-                }}
-                onChange={onParamsChange} />
-              {pin(names)}
-              {spec.description && <ParameterHelp key={`${selected.id}:${name}`} name={names.length > 1 ? names.join(" / ") : name}>{spec.description}</ParameterHelp>}
-            </div>
-          )
+          <div className="hl-param-groups">
+            {groupedRows.ungrouped.length > 0 && (
+              <div className="hl-param-group-ungrouped">
+                {groupedRows.ungrouped.map(renderParameterRow)}
+              </div>
+            )}
+            {groupedRows.sections.map((section) => {
+              const open = isSectionOpen(section.id, section.collapsed);
+              const stats = sectionStats[section.id] ?? { errorCount: 0, modifiedCount: 0 };
+              const bodyId = `${inspectorId}-group-${section.id}`;
+              return (
+                <section
+                  key={section.id}
+                  className="hl-param-group"
+                  data-hl-param-group={section.id}
+                  data-open={open ? "true" : "false"}
+                  data-has-error={stats.errorCount > 0 ? "true" : undefined}
+                  aria-label={section.title}
+                >
+                  <button
+                    type="button"
+                    className="hl-param-group-toggle"
+                    aria-expanded={open}
+                    aria-controls={bodyId}
+                    onClick={() => toggleSection(section.id, section.collapsed)}
+                    title={section.description ?? undefined}
+                  >
+                    <span className="hl-param-group-chevron" aria-hidden="true">
+                      <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M4.25 2.5 7.75 6l-3.5 3.5" />
+                      </svg>
+                    </span>
+                    <span className="hl-param-group-title">{section.title}</span>
+                    <span className="hl-param-group-meta">
+                      {stats.errorCount > 0 && (
+                        <span
+                          className="hl-param-group-badge hl-param-group-badge--error"
+                          role="status"
+                          aria-label={`${stats.errorCount} 个参数错误`}
+                        >
+                          {stats.errorCount} 错
+                        </span>
+                      )}
+                      {stats.modifiedCount > 0 && (
+                        <span
+                          className="hl-param-group-badge hl-param-group-badge--modified"
+                          aria-label={`${stats.modifiedCount} 个已修改或已绑定参数`}
+                        >
+                          {stats.modifiedCount} 已改
+                        </span>
+                      )}
+                      <span className="hl-param-group-count" aria-label={`共 ${section.rows.length} 项`}>
+                        {section.rows.length}
+                      </span>
+                    </span>
+                  </button>
+                  <div id={bodyId} className="hl-param-group-body" hidden={!open}>
+                    {section.description && (
+                      <p className="hl-param-group-description">{section.description}</p>
+                    )}
+                    {section.rows.map(renderParameterRow)}
+                  </div>
+                </section>
+              );
+            })}
+          </div>
         )}
       </div>
       {preview}

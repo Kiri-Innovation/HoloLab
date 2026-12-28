@@ -750,6 +750,7 @@ class NodeRegistry:
                         "node_ids": [],
                         "inputs": {},
                         "outputs": {},
+                        "param_groups": [],
                         "params": {},
                         "description": None,
                         "category": [],
@@ -895,6 +896,9 @@ class NodeRegistry:
                             }
                             for n, s in manifest.outputs.items()
                         }
+                        entry["param_groups"] = [
+                            group.model_dump(mode="json") for group in manifest.param_groups
+                        ]
                         entry["params"] = {
                             n: {
                                 "type": s.type.value,
@@ -903,6 +907,7 @@ class NodeRegistry:
                                 "max": s.max,
                                 "values": deepcopy(s.values),
                                 "pinned": s.pinned,
+                                "group": s.group,
                                 "default": deepcopy(s.default),
                                 "description": s.description,
                                 "optional": s.optional,

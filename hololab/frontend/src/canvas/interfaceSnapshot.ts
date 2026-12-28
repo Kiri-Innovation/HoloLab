@@ -93,7 +93,9 @@ function manifestPack(node: GraphNode, identity: any): CatalogPack | null {
   const pack = {name:node.algorithm_name,version:node.algorithm_version,manifest_hash:identity.manifest.sha256,
     code_sha256:identity.sha256,arrayable:m.arrayable ?? false,
     inputs:Object.fromEntries(Object.entries(m.inputs ?? {}).map(([k,v])=>[k,manifestPort(v,true)])),
-    outputs:Object.fromEntries(Object.entries(m.outputs ?? {}).map(([k,v])=>[k,manifestPort(v,false)])),params:m.params ?? {},node_ids:[]} as unknown as CatalogPack;
+    outputs:Object.fromEntries(Object.entries(m.outputs ?? {}).map(([k,v])=>[k,manifestPort(v,false)])),
+    param_groups:Array.isArray(m.param_groups) ? m.param_groups : [],
+    params:m.params ?? {},node_ids:[]} as unknown as CatalogPack;
   return readInterface({...node,code_identity:undefined},captureInterface(pack)).pack ?? null;
 }
 export type HistoryAPI = {

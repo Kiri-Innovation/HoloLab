@@ -165,8 +165,16 @@ class OutputPortSpecOut(BaseModel):
     dim_labels: list[str] = Field(default_factory=list)
 
 
+class ParamGroupSpecOut(BaseModel):
+    id: str
+    title: str
+    description: str | None = None
+    collapsed: bool = False
+
+
 class ParamSpecOut(BaseModel):
     pinned: bool = False
+    group: str | None = None
     items: str | None = None
     min: float | int | None = None
     max: float | int | None = None
@@ -243,6 +251,7 @@ class CatalogPackEntry(BaseModel):
     )
     inputs: dict[str, PortSpecOut] = Field(default_factory=dict)
     outputs: dict[str, OutputPortSpecOut] = Field(default_factory=dict)
+    param_groups: list[ParamGroupSpecOut] = Field(default_factory=list)
     params: dict[str, ParamSpecOut] = Field(default_factory=dict)
     arrayable: bool = Field(
         default=False,

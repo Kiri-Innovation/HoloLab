@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
@@ -300,6 +301,74 @@ class OutputSpec(BaseModel):
         return self
 
 
+class ParamGroupSpec(BaseModel):
+    """Declared presentation-only section for organizing node parameters.
+
+    Parameter groups affect only Inspector layout and default collapse state.
+    Runtime parameter keys, defaults, validation, variable bindings, and job
+    payloads remain flat and unchanged.
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    id: str
+    title: str
+    description: str | None = None
+    collapsed: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_group_spec_aliases(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            alias_hints = {
+                "group": "id",
+                "group_id": "id",
+                "name": "id",
+                "label": "title",
+                "default_collapsed": "collapsed",
+                "expanded": "collapsed",
+                "open": "collapsed",
+                "default_open": "collapsed",
+            }
+            for key in value:
+                if key in alias_hints:
+                    raise ValueError(
+                        f"Unknown param_groups field {key!r}; use {alias_hints[key]!r}"
+                    )
+        return value
+
+    @field_validator("id")
+    @classmethod
+    def _valid_id(cls, value: str) -> str:
+        if not isinstance(value, str) or not value or value != value.strip():
+            raise ValueError(
+                "param_groups.id must be a non-empty string without surrounding whitespace"
+            )
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value):
+            raise ValueError(
+                f"param_groups.id {value!r} must start with an alphanumeric character "
+                "and contain only [A-Za-z0-9_.-]"
+            )
+        return value
+
+    @field_validator("title")
+    @classmethod
+    def _valid_title(cls, value: str) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("param_groups.title must be a non-empty string")
+        return value.strip()
+
+    @field_validator("description")
+    @classmethod
+    def _clean_description(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("param_groups.description must be a string")
+        stripped = value.strip()
+        return stripped or None
+
+
 class ParamSpec(BaseModel):
     """Declared user-facing parameter for an algorithm node.
 
@@ -318,6 +387,7 @@ class ParamSpec(BaseModel):
     values: list[Any] | None = None  # required for enum
     optional: bool = False
     pinned: bool = Field(default=False, strict=True)
+    group: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -326,6 +396,19 @@ class ParamSpec(BaseModel):
             for key in value:
                 if key != "pinned" and (key.startswith("pin") or "pinned" in key):
                     raise ValueError(f"Unknown pin field {key!r}; use pinned: true/false")
+                if key in ("group_id", "param_group", "groups", "section", "sections"):
+                    raise ValueError(f"Unknown group field {key!r}; use group: '<id>'")
+        return value
+
+    @field_validator("group")
+    @classmethod
+    def _valid_group(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value or value != value.strip():
+            raise ValueError(
+                "param group must be a non-empty string without surrounding whitespace"
+            )
         return value
 
     must_exist: bool | None = Field(default=None, strict=True)
@@ -764,6 +847,7 @@ class Manifest(BaseModel):
 
     inputs: dict[str, InputSpec] = Field(default_factory=dict)
     outputs: dict[str, OutputSpec]
+    param_groups: list[ParamGroupSpec] = Field(default_factory=list)
     params: dict[str, ParamSpec] = Field(default_factory=dict)
     runtime: RuntimeSpec
     exec: ExecSpec
@@ -914,6 +998,22 @@ class Manifest(BaseModel):
             raise ValueError("manifest must declare at least one output")
         return self
 
+    @model_validator(mode="after")
+    def _check_param_groups(self) -> Manifest:
+        seen: set[str] = set()
+        for group in self.param_groups:
+            if group.id in seen:
+                raise ValueError(f"duplicate param_groups id {group.id!r}")
+            seen.add(group.id)
+        for param_name, spec in self.params.items():
+            if spec.group is not None and spec.group not in seen:
+                declared = sorted(seen)
+                raise ValueError(
+                    f"param {param_name!r} references unknown param group {spec.group!r}; "
+                    f"declare it in top-level param_groups (declared: {declared})"
+                )
+        return self
+
 
 def load_manifest(
     path: Path, *, previous: tuple[Manifest, str] | None = None
@@ -957,10 +1057,9 @@ def load_manifest(
 
     # Top-level unknown-key warning — captures the common "new pack
     # authored against a schema version this node doesn't know" case.
-    # Nested unknowns (e.g. ``runtime.something-new``) are dropped
-    # silently to keep the walk cheap; deep-diffing every nested model
-    # against the raw dict adds complexity for a case pack authors
-    # rarely hit.
+    # Also warn on unknown keys inside ``param_groups`` and ``params`` so
+    # typos in parameter metadata are never silently lost while keeping
+    # forward-compatible ``extra="ignore"`` behavior across rolling upgrades.
     known_top = set(Manifest.model_fields.keys())
     unknown = [k for k in data if k not in known_top]
     if unknown:
@@ -973,6 +1072,40 @@ def load_manifest(
             sorted(unknown),
             sorted(known_top),
         )
+
+    known_param_group_fields = set(ParamGroupSpec.model_fields.keys())
+    raw_param_groups = data.get("param_groups")
+    if isinstance(raw_param_groups, list):
+        for idx, entry in enumerate(raw_param_groups):
+            if isinstance(entry, dict):
+                extra_group_keys = [k for k in entry if k not in known_param_group_fields]
+                if extra_group_keys:
+                    import logging
+
+                    logging.getLogger("hololab.manifest").warning(
+                        "manifest %s: param_groups[%d] has unknown field(s) %s (known: %s).",
+                        path,
+                        idx,
+                        sorted(extra_group_keys),
+                        sorted(known_param_group_fields),
+                    )
+
+    known_param_fields = set(ParamSpec.model_fields.keys())
+    raw_params = data.get("params")
+    if isinstance(raw_params, dict):
+        for param_name, entry in raw_params.items():
+            if isinstance(entry, dict):
+                extra_param_keys = [k for k in entry if k not in known_param_fields]
+                if extra_param_keys:
+                    import logging
+
+                    logging.getLogger("hololab.manifest").warning(
+                        "manifest %s: param %r has unknown field(s) %s (known: %s).",
+                        path,
+                        param_name,
+                        sorted(extra_param_keys),
+                        sorted(known_param_fields),
+                    )
 
     try:
         manifest = Manifest.model_validate(data)

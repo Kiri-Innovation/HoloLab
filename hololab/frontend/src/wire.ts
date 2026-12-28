@@ -330,8 +330,16 @@ export interface InputPortSpec extends PortSpec {
   required: boolean;
 }
 
+export interface ParamGroupSpec {
+  id: string;
+  title: string;
+  description?: string | null;
+  collapsed?: boolean;
+}
+
 export interface ParamSpec {
   pinned?: boolean;
+  group?: string | null;
   items?: string | null;
   min?: number | null;
   max?: number | null;
@@ -412,6 +420,7 @@ export interface CatalogPack {
   source_dir?: string | null;
   inputs: Record<string, InputPortSpec>;
   outputs: Record<string, OutputPortSpec>;
+  param_groups?: ParamGroupSpec[];
   params: Record<string, ParamSpec>;
   node_viewers?: NodeViewerSpec[];
   // Opt-in: a pack-owned viewer is the complete card-bottom UI, so do not

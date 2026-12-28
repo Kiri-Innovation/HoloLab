@@ -86,6 +86,7 @@ previews:
 | `source_entry`| No       | ⌘/Ctrl+click "Jump to source" target (the pack's core implementation script). Relative paths resolve against **the manifest.yaml's own directory**; absent → modifier+click opens the manifest's directory. |
 | `inputs`      | No       | Map of input name → input spec.                                        |
 | `outputs`     | Yes      | Map of output name → output spec. Must have ≥ 1 output.                |
+| `param_groups`| No       | Ordered list of presentation-only parameter sections (`id`, `title`, optional `description`, `collapsed`). See [Parameter groups](#parameter-groups). |
 | `params`      | No       | Map of param name → param spec.                                        |
 | `runtime`     | Yes      | Runtime requirements. See [Runtime](#runtime).                         |
 | `exec`        | Yes      | Command template. See [Exec](#exec).                                   |
@@ -1003,6 +1004,55 @@ never pick up later manifest defaults. Removed parameters are not rendered, and
 explicit configurations do not carry over between versions. Only actual Pack
 parameters support this flag; package source and Fan-out controls do not.
 Use `pinned`, not aliases such as `pin` or `default_pinned` (rejected by validation).
+
+### Parameter groups
+
+Packs with many parameters may declare optional top-level `param_groups` and
+assign parameters via `params.<name>.group`. Grouping is **presentation-only**
+metadata for the Inspector form: runtime parameter keys, defaults, validation,
+variable bindings, snapshots, and execution templates stay flat and unchanged.
+
+```yaml
+param_groups:
+  - id: model_input
+    title: "Model & Input"
+    description: "Resolution and sampling controls."
+    collapsed: false
+  - id: advanced_ba
+    title: "Rig BA"
+    collapsed: true
+
+params:
+  max_size:
+    type: int
+    default: 512
+    group: model_input
+  rig_ba_max_iters:
+    type: int
+    default: 60
+    group: advanced_ba
+```
+
+Rules:
+
+- Each `param_groups` entry requires a unique `id` (`[A-Za-z0-9][A-Za-z0-9_.-]*`)
+  and non-empty `title`. `description` is optional; `collapsed` is a strict
+  boolean defaulting to `false`.
+- Every `params.<name>.group` must match a declared `param_groups[].id`.
+  Unknown group references and duplicate group IDs fail manifest validation.
+- Use `group` on parameters (not `section`/`param_group`/`group_id`) and
+  `id`/`title`/`collapsed` on `param_groups` entries.
+- Packs without `param_groups` continue rendering flat in declaration order.
+  Parameters omitting `group` on a grouped pack stay visible above the sections.
+- Mixed-version deployment: older nodes/gateways ignore `param_groups` and
+  `group` via `extra="ignore"`, keeping packs runnable with flat parameter
+  lists; older frontends ignore the new catalog fields. Adding or editing
+  `param_groups`/`group` modifies `manifest.yaml` bytes and therefore updates
+  the pack's `manifest_hash`/`code_sha256` (publish a new version for already
+  published packs).
+- Inspector auto-expands or highlights collapsed sections whenever a contained
+  parameter has a validation or variable-binding error. Node card `pinned`
+  parameters stay compact and flat.
 
 
 ### Constant values: format versus algorithm ranges

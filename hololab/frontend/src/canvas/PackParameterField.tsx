@@ -2,13 +2,20 @@ import "./workflowEvidence.css";
 import { omitEmptyOptionalPaths } from "./optionalPaths";
 import { canonicalPackageName } from "../packageIdentity";
 import { parameterDifferenceText } from "./parameterDifferences";
-import type { VariableDeclarations } from "../wire";
-import type { CatalogPack } from "../wire";
+import type { CatalogPack, ParamSpec, VariableDeclarations } from "../wire";
 import { ArrayParameterInput, ParameterInput, Vec3ArrayParameterInput } from "./ParameterInput";
 import { DimListEditor } from "./DimListEditor";
 import { arrayParamsForEditor } from "./arrayMigration";
 
-export function packParameterRows(pack: CatalogPack, params: Record<string, unknown>) {
+export interface PackParameterRow {
+  name: string;
+  spec: ParamSpec;
+  names: string[];
+  label: string;
+  type: string;
+}
+
+export function packParameterRows(pack: CatalogPack, params: Record<string, unknown>): PackParameterRow[] {
   const editable = arrayParamsForEditor(pack.name, pack.version, params);
   const keys = ["x", "y", "scale"];
   const columns = keys.map(key => editable[key] ?? pack.params[key]?.default ?? []);
