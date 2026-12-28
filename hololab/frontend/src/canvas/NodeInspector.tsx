@@ -11,7 +11,6 @@ import { PackParameterField, packParameterRows, type PackParameterRow } from "./
 import {
   groupParameterRows,
   parameterRowError,
-  parameterRowModified,
 } from "./parameterGroups";
 import type { ComputeNode } from "../wire";
 import { ParameterPinButton } from "./ParameterPinButton";
@@ -98,20 +97,16 @@ export function NodeInspector({
 
   const rows = selected && pack ? packParameterRows(pack, selected.params) : [];
   const groupedRows = selected && pack ? groupParameterRows(pack, rows) : { grouped: false, ungrouped: [], sections: [] };
-  const sectionStats = selected && pack && groupedRows.grouped
+  const sectionErrorCounts = selected && pack && groupedRows.grouped
     ? Object.fromEntries(
         groupedRows.sections.map((section) => {
           let errorCount = 0;
-          let modifiedCount = 0;
           for (const row of section.rows) {
             if (parameterRowError(pack, selected.params, row, variables, selected.param_bindings) !== null) {
               errorCount += 1;
             }
-            if (parameterRowModified(pack, selected.params, row, selected.param_bindings)) {
-              modifiedCount += 1;
-            }
           }
-          return [section.id, { errorCount, modifiedCount }];
+          return [section.id, errorCount];
         }),
       )
     : {};
@@ -122,7 +117,7 @@ export function NodeInspector({
     const newlyErrored: string[] = [];
     const nextCounts: Record<string, number> = {};
     for (const section of groupedRows.sections) {
-      const count = sectionStats[section.id]?.errorCount ?? 0;
+      const count = sectionErrorCounts[section.id] ?? 0;
       nextCounts[section.id] = count;
       if (count > 0 && count > (prev[section.id] ?? 0)) {
         newlyErrored.push(section.id);
@@ -191,7 +186,7 @@ export function NodeInspector({
     if (Object.prototype.hasOwnProperty.call(groupOpenOverrides, sectionId)) {
       return groupOpenOverrides[sectionId];
     }
-    const errors = sectionStats[sectionId]?.errorCount ?? 0;
+    const errors = sectionErrorCounts[sectionId] ?? 0;
     return !defaultCollapsed || errors > 0;
   };
 
@@ -437,7 +432,7 @@ export function NodeInspector({
             )}
             {groupedRows.sections.map((section) => {
               const open = isSectionOpen(section.id, section.collapsed);
-              const stats = sectionStats[section.id] ?? { errorCount: 0, modifiedCount: 0 };
+              const hasError = (sectionErrorCounts[section.id] ?? 0) > 0;
               const bodyId = `${inspectorId}-group-${section.id}`;
               return (
                 <section
@@ -445,7 +440,7 @@ export function NodeInspector({
                   className="hl-param-group"
                   data-hl-param-group={section.id}
                   data-open={open ? "true" : "false"}
-                  data-has-error={stats.errorCount > 0 ? "true" : undefined}
+                  data-has-error={hasError ? "true" : undefined}
                   aria-label={section.title}
                 >
                   <button
@@ -462,28 +457,20 @@ export function NodeInspector({
                       </svg>
                     </span>
                     <span className="hl-param-group-title">{section.title}</span>
-                    <span className="hl-param-group-meta">
-                      {stats.errorCount > 0 && (
-                        <span
-                          className="hl-param-group-badge hl-param-group-badge--error"
-                          role="status"
-                          aria-label={`${stats.errorCount} 个参数错误`}
-                        >
-                          {stats.errorCount} 错
-                        </span>
-                      )}
-                      {stats.modifiedCount > 0 && (
-                        <span
-                          className="hl-param-group-badge hl-param-group-badge--modified"
-                          aria-label={`${stats.modifiedCount} 个已修改或已绑定参数`}
-                        >
-                          {stats.modifiedCount} 已改
-                        </span>
-                      )}
-                      <span className="hl-param-group-count" aria-label={`共 ${section.rows.length} 项`}>
-                        {section.rows.length}
+                    {hasError && (
+                      <span
+                        className="hl-param-group-error"
+                        role="status"
+                        aria-label="此分组包含参数错误"
+                        title="此分组包含参数错误"
+                      >
+                        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <circle cx="8" cy="8" r="6.25" />
+                          <path d="M8 4.8v3.6" />
+                          <circle cx="8" cy="11.2" r="0.65" fill="currentColor" stroke="none" />
+                        </svg>
                       </span>
-                    </span>
+                    )}
                   </button>
                   <div id={bodyId} className="hl-param-group-body" hidden={!open}>
                     {section.description && (

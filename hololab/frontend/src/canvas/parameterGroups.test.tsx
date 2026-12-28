@@ -190,7 +190,7 @@ describe("NodeInspector grouped rendering", () => {
     expect(html).toContain(">beta</code>");
   });
 
-  it("renders ordered collapsible sections, respects collapsed defaults, preserves pins and variable binding controls", () => {
+  it("renders ordered flat collapsible headers without numeric counts, preserves pins and variable binding controls", () => {
     const html = renderToStaticMarkup(
       <NodeInspector
         selected={baseNode(groupedPack, { params: { max_size: 768 }, param_bindings: { iters: "v_iters" } })}
@@ -212,8 +212,10 @@ describe("NodeInspector grouped rendering", () => {
     expect(html).not.toContain("空章节");
     // Toggle-all control shown when >= 2 sections exist
     expect(html).toContain("全部展开");
-    // Modified / bound badges shown on headers
-    expect(html).toContain("1 已改");
+    // No numeric counts (param counts, modified counts, or numeric error badges) on headers
+    expect(html).not.toContain("hl-param-group-count");
+    expect(html).not.toContain("hl-param-group-badge");
+    expect(html).not.toContain("已改");
     // Variable binding select preserved inside collapsed section DOM
     expect(html).toContain('aria-label="iters 绑定变量"');
     // Pin buttons preserved for grouped and ungrouped fields
@@ -221,7 +223,7 @@ describe("NodeInspector grouped rendering", () => {
     expect(html).toContain('aria-label="Unpin unassigned_flag on all community/grouped-demo@0.1.0 nodes in this workflow"');
   });
 
-  it("auto-expands a default-collapsed section and shows error badge when a contained parameter is invalid", () => {
+  it("auto-expands a default-collapsed section and shows a non-numeric error indicator when a contained parameter is invalid", () => {
     const html = renderToStaticMarkup(
       <NodeInspector
         selected={baseNode(groupedPack, {
@@ -237,7 +239,10 @@ describe("NodeInspector grouped rendering", () => {
       />,
     );
     expect(html).toContain('data-hl-param-group="solver" data-open="true" data-has-error="true"');
-    expect(html).toContain("2 错");
+    expect(html).toContain('class="hl-param-group-error"');
+    expect(html).toContain('aria-label="此分组包含参数错误"');
+    expect(html).not.toContain("2 错");
+    expect(html).not.toContain("hl-param-group-count");
   });
 
   it("preserves workflow variable bindings during algorithm replacement when only group metadata changes", () => {
