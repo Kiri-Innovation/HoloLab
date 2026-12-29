@@ -1,0 +1,9 @@
+kind: Type
+name: open4dgs-trigs-viewer-session
+summary: summary.py:summary
+preview_rule:
+  order: 30
+  storage: dir
+  override: text
+  preview:
+    viewer: text

@@ -1,0 +1,13 @@
+kind: Type
+name: open4dgs-trigs-checkpoint
+summary: summary.py:summary
+preview_rule:
+  order: 25
+  storage: file
+  override: text
+  preview:
+    viewer: text
+dispatch:
+  order: 25
+  suffixes:
+    - .pt
