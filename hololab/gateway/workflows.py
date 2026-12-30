@@ -831,7 +831,8 @@ class WorkflowStore:
                     )
                 ]
                 await conn.executemany(
-                    "INSERT INTO workflow_cases VALUES (?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO workflow_cases (case_id, workflow_id, name, values_json, revision, position) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
                     [
                         (
                             case.case_id,
@@ -2166,6 +2167,202 @@ def effective_output_dim_labels(
     return [outer, *labels]
 
 
+def pack_handle_from_declaration(entry: dict[str, Any]) -> PackHandle | None:
+    """Build a read-only ``PackHandle`` from a manifest or interface declaration.
+
+    Strictly fail-closed on any malformed field: never raises on corrupted
+    declarations, never splits bare strings into character tuples, and rejects
+    ports lacking a valid type declaration.
+    """
+    if not isinstance(entry, dict):
+        return None
+
+    def _str_list(val: Any, *, allow_none: bool = True) -> tuple[str, ...] | None:
+        if val is None:
+            return () if allow_none else None
+        if not isinstance(val, list):
+            return None
+        if any(not isinstance(item, str) or not item for item in val):
+            return None
+        return tuple(val)
+
+    def _opt_str(val: Any) -> tuple[bool, str | None]:
+        if val is None:
+            return True, None
+        if isinstance(val, str) and val:
+            return True, val
+        return False, None
+
+    def _bool_field(mapping: dict[str, Any], key: str, default: bool) -> bool | None:
+        if key not in mapping or mapping[key] is None:
+            return default
+        val = mapping[key]
+        return val if isinstance(val, bool) else None
+
+    arrayable = _bool_field(entry, "arrayable", False)
+    if arrayable is None:
+        return None
+
+    raw_params = entry.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        return None
+    param_defaults: dict[str, Any] = {}
+    for pname, spec in (raw_params or {}).items():
+        if not isinstance(pname, str) or not pname or not isinstance(spec, dict):
+            return None
+        if "default" in spec:
+            param_defaults[pname] = spec["default"]
+
+    raw_inputs = entry.get("inputs")
+    raw_outputs = entry.get("outputs")
+    if raw_inputs is not None and not isinstance(raw_inputs, dict):
+        return None
+    if not isinstance(raw_outputs, dict):
+        return None
+
+    inputs: dict[str, InputPortView] = {}
+    for n, i in (raw_inputs or {}).items():
+        if not isinstance(n, str) or not n or not isinstance(i, dict):
+            return None
+        tags = _str_list(i.get("tags"))
+        required = _bool_field(i, "required", True)
+        arrayed = _bool_field(i, "arrayed", False)
+        scalar = _bool_field(i, "scalar", False)
+        require_axis_label_match = _bool_field(i, "require_axis_label_match", True)
+        inline = i.get("inline")
+        storage = "dir" if i.get("storage") is None else i.get("storage")
+        dim_labels = _str_list(i.get("dim_labels"))
+        ok_cdf, content_dims_from = _opt_str(i.get("content_dims_from"))
+        if (
+            tags is None
+            or required is None
+            or arrayed is None
+            or scalar is None
+            or require_axis_label_match is None
+            or (inline is not None and not isinstance(inline, bool))
+            or storage not in ("dir", "file")
+            or dim_labels is None
+            or not ok_cdf
+        ):
+            return None
+        raw_any_of = i.get("any_of")
+        any_of_list: list[tuple[tuple[str, ...], bool, tuple[str, ...]]] = []
+        if raw_any_of is not None:
+            if not isinstance(raw_any_of, list):
+                return None
+            for v in raw_any_of:
+                if not isinstance(v, dict):
+                    return None
+                v_tags = _str_list(v.get("tags"), allow_none=False)
+                v_arrayed = _bool_field(v, "arrayed", False)
+                v_dims = _str_list(v.get("dim_labels"))
+                if not v_tags or v_arrayed is None or v_dims is None:
+                    return None
+                any_of_list.append((v_tags, v_arrayed, v_dims))
+        if any_of_list:
+            if tags or arrayed or dim_labels or scalar:
+                return None
+        elif not tags:
+            return None
+        inputs[n] = InputPortView(
+            tags=tags,
+            required=required,
+            inline=inline,
+            inline_default=i.get("inline_default"),
+            storage=storage,
+            arrayed=arrayed,
+            scalar=scalar,
+            dim_labels=dim_labels,
+            content_dims_from=content_dims_from,
+            require_axis_label_match=require_axis_label_match,
+            any_of=tuple(any_of_list),
+        )
+
+    outputs: dict[str, OutputPortView] = {}
+    for n, o in raw_outputs.items():
+        if not isinstance(n, str) or not n or not isinstance(o, dict):
+            return None
+        tags = _str_list(o.get("tags"))
+        arrayed = _bool_field(o, "arrayed", False)
+        scalar = _bool_field(o, "scalar", False)
+        dim_labels = _str_list(o.get("dim_labels"))
+        ok_tf, tags_from = _opt_str(o.get("tags_from"))
+        ok_dlf, dim_labels_from = _opt_str(o.get("dim_labels_from"))
+        ok_dlfi, dim_labels_from_input = _opt_str(o.get("dim_labels_from_input"))
+        raw_drop = o.get("dim_labels_drop_outer")
+        if raw_drop is None:
+            drop_outer = 0
+        elif type(raw_drop) is int and raw_drop >= 0:
+            drop_outer = raw_drop
+        else:
+            return None
+        if (
+            tags is None
+            or arrayed is None
+            or scalar is None
+            or dim_labels is None
+            or not ok_tf
+            or not ok_dlf
+            or not ok_dlfi
+        ):
+            return None
+        if not tags and not tags_from:
+            return None
+        if tags_from is not None and tags_from not in inputs:
+            return None
+        outputs[n] = OutputPortView(
+            tags=tags,
+            arrayed=arrayed,
+            tags_from=tags_from,
+            scalar=scalar,
+            dim_labels=dim_labels,
+            dim_labels_from=dim_labels_from,
+            dim_labels_from_input=dim_labels_from_input,
+            dim_labels_drop_outer=drop_outer,
+        )
+
+    return PackHandle(
+        inputs=inputs,
+        outputs=outputs,
+        arrayable=arrayable,
+        param_defaults=param_defaults,
+    )
+
+
+class _NodeScopedPackIndex(dict):
+    """Read-only pack view overlaying verified per-node historical declarations.
+
+    Standard ``get((name, version))`` / ``__contains__`` / iteration ONLY expose
+    live/frozen installed catalog entries. Per-node historical declarations are
+    strictly opt-in via ``get_for_node(node)`` (never matching other nodes of the
+    same package version and never matching ``excluded_node_id``), while
+    ``blocked_node_ids`` suppresses fallback to drifted or untrusted live packs.
+    """
+
+    def __init__(
+        self,
+        base: dict[tuple[str, str], PackHandle],
+        node_packs: dict[str, PackHandle],
+        *,
+        excluded_node_id: str | None = None,
+        blocked_node_ids: set[str] | None = None,
+    ) -> None:
+        super().__init__(base)
+        self._node_packs = dict(node_packs)
+        self._excluded_node_id = excluded_node_id
+        self._blocked_node_ids = set(blocked_node_ids or ())
+
+    def is_node_blocked(self, node: GraphNode) -> bool:
+        if self._excluded_node_id is not None and node.id == self._excluded_node_id:
+            return False
+        return node.id in self._blocked_node_ids
+
+    def get_for_node(self, node: GraphNode) -> PackHandle | None:
+        if self._excluded_node_id is not None and node.id == self._excluded_node_id:
+            return None
+        return self._node_packs.get(node.id)
+
+
 def packs_by_key_from_catalog(
     catalog: list[dict[str, Any]] | dict[tuple[str, str], dict[str, Any]],
 ) -> dict[tuple[str, str], PackHandle]:
@@ -2301,6 +2498,8 @@ def validate_snapshot(
     online_node_ids: set[str],
     packs_offered_by_node: dict[str, set[tuple[str, str]]],
     target_node_id: str | None = None,
+    historical_node_packs: dict[str, PackHandle] | None = None,
+    blocked_live_nodes: set[str] | None = None,
 ) -> list[ValidationIssue]:
     """Run every validation rule from ``docs/workflow-schema.md#validation-rules``.
 
@@ -2478,12 +2677,23 @@ def validate_snapshot(
                 )
             )
 
+    edge_packs: dict[tuple[str, str], PackHandle] = (
+        _NodeScopedPackIndex(
+            packs_by_key,
+            historical_node_packs or {},
+            excluded_node_id=target_node_id,
+            blocked_node_ids=blocked_live_nodes,
+        )
+        if target_node_id is not None and (historical_node_packs or blocked_live_nodes)
+        else packs_by_key
+    )
+
     for node in nodes_to_check:
         if node.kind == "intrinsic" and node.operation == "array-assemble":
             from hololab.gateway.array_assemble import resolve
 
             try:
-                resolve(node, graph, node_by_id, packs_by_key, strict=True)
+                resolve(node, graph, node_by_id, edge_packs, strict=True)
             except ValueError as exc:
                 issues.append(ValidationIssue(where=f"node:{node.id}", message=str(exc)))
 
@@ -2510,7 +2720,7 @@ def validate_snapshot(
     def _port_types(n, pack):
         cached = resolved_types_cache.get(n.id)
         if cached is None:
-            cached, _ = resolved_port_types(n, pack, graph, node_by_id, packs_by_key)
+            cached, _ = resolved_port_types(n, pack, graph, node_by_id, edge_packs)
             resolved_types_cache[n.id] = cached
         return cached
 
@@ -2574,10 +2784,32 @@ def validate_snapshot(
                 )
             )
             continue
-        src_pack = port_view(src, packs_by_key)
+        src_pack = port_view(src, edge_packs)
         tgt_pack = port_view(tgt, packs_by_key)
-        if src_pack is None or tgt_pack is None:
+        if tgt_pack is None:
             continue  # already reported above
+        if src_pack is None:
+            if target_node_id is not None:
+                is_blocked = hasattr(edge_packs, "is_node_blocked") and edge_packs.is_node_blocked(
+                    src
+                )
+                reason = (
+                    "已漂移或历史接口声明校验失败，且缺少当前 Case 可验证的历史接口声明"  # noqa: RUF001
+                    if is_blocked
+                    else "已不在当前目录且缺少当前 Case 可验证的历史接口声明"
+                )
+                issues.append(
+                    ValidationIssue(
+                        where=f"edge:{edge.id}",
+                        message=(
+                            f"上游节点 {src.id} 使用的旧包 "
+                            f"{src.algorithm_name}@{src.algorithm_version} "
+                            f"{reason}，无法校验输入 {edge.targetHandle!r}"  # noqa: RUF001
+                        ),
+                    )
+                )
+                incoming_edges[(edge.target, edge.targetHandle)].append(edge.id)
+            continue  # already reported above in whole-graph mode
         if edge.sourceHandle not in src_pack.outputs:
             issues.append(
                 ValidationIssue(

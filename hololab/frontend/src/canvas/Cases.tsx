@@ -50,6 +50,68 @@ import "./cases.css";
 
 const ACTIVE = new Set(["queued", "running", "recovering"]);
 
+export type PinnedIdentityDropRisk = {
+  baseVersionId: string;
+  affectedCaseCount: number;
+};
+
+export function parsePinnedIdentityDropRisk(err: unknown): PinnedIdentityDropRisk | null {
+  if (!(err instanceof ApiError) || !err.detail || typeof err.detail !== "object") return null;
+  const raw = err.detail as { detail?: Record<string, unknown> } & Record<string, unknown>;
+  const detail = raw.detail && typeof raw.detail === "object" ? raw.detail : raw;
+  if (detail.code !== "pinned_identity_drop_risk" || typeof detail.base_version_id !== "string") {
+    return null;
+  }
+  return {
+    baseVersionId: detail.base_version_id,
+    affectedCaseCount: typeof detail.affected_case_count === "number" ? detail.affected_case_count : 0,
+  };
+}
+
+export async function submitCaseNodeWithPinnedGuard<T>(options: {
+  endpoint: string;
+  batchId: string;
+  caseRevision: string | number;
+  submit: (
+    endpoint: string,
+    body: {
+      batch_id: string;
+      case_revision: string | number;
+      reuse_pinned_head_if_unchanged?: boolean;
+      inherit_unrun_identities_from_version_id?: string;
+      preserve_unrun_sibling_identities?: boolean;
+      allow_drop_pinned_identities?: boolean;
+    },
+  ) => Promise<T>;
+  confirmKeepHistory: (risk: PinnedIdentityDropRisk) => boolean;
+  nextBatchId: () => string;
+  onRetryBatch?: (retryBatchId: string) => void;
+}): Promise<{ cancelled: true } | { cancelled: false; batchId: string; submitted: T }> {
+  try {
+    const submitted = await options.submit(options.endpoint, {
+      batch_id: options.batchId,
+      case_revision: options.caseRevision,
+      reuse_pinned_head_if_unchanged: true,
+    });
+    return { cancelled: false, batchId: options.batchId, submitted };
+  } catch (err) {
+    const risk = parsePinnedIdentityDropRisk(err);
+    if (!risk) throw err;
+    if (!options.confirmKeepHistory(risk)) {
+      return { cancelled: true };
+    }
+    const retryBatchId = options.nextBatchId();
+    options.onRetryBatch?.(retryBatchId);
+    const submitted = await options.submit(options.endpoint, {
+      batch_id: retryBatchId,
+      case_revision: options.caseRevision,
+      inherit_unrun_identities_from_version_id: risk.baseVersionId,
+      preserve_unrun_sibling_identities: true,
+    });
+    return { cancelled: false, batchId: retryBatchId, submitted };
+  }
+}
+
 type Values = Record<string, unknown>;
 const EMPTY_VALUES: Values = {};
 type Case = { case_id: string; name: string; values: Values; revision: number | string };
@@ -550,6 +612,83 @@ export function useCases(wid: string | null, refreshSignal: number, connected = 
     } : previous);
     setActionError(null);
   };
+  const remove = async (id: string) => {
+    if (!wid) return;
+    const currentRows = scoped?.wid === wid ? scoped.data.cases : [];
+    const removedIdx = currentRows.findIndex(item => item.case_id === id);
+    try {
+      await caseApi<{ case_id: string; archived: boolean }>(
+        wid,
+        `/${encodeURIComponent(id)}`,
+        "DELETE",
+      );
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 404 || err.status === 409)) {
+        void refresh("explicit");
+      }
+      throw err;
+    }
+    const slot = JSON.stringify([wid, id]);
+    if (editsRef.current[slot]) {
+      const nextEdits = { ...editsRef.current };
+      delete nextEdits[slot];
+      editsRef.current = nextEdits;
+      setEdits(nextEdits);
+    }
+    const remaining = currentRows.filter(item => item.case_id !== id);
+    if (selectedRef.current === id) {
+      const fallback = remaining[Math.max(0, removedIdx - 1)] ?? remaining[0];
+      if (fallback) {
+        select(fallback.case_id);
+      } else {
+        sessionStorage.removeItem(`hololab.case.${wid}`);
+        setSelection(undefined);
+      }
+    }
+    ++refreshGeneration.current;
+    setScoped(previous => previous?.wid === wid ? {
+      wid, data: { ...previous.data, cases: previous.data.cases.filter(item => item.case_id !== id) },
+    } : previous);
+    setActionError(null);
+    await refresh("explicit");
+  };
+  const reorder = async (nextIds: string[], expectedOrder: string[]) => {
+    if (!wid) return;
+    const previousCases = scoped?.wid === wid ? scoped.data.cases : [];
+    const byId = new Map(previousCases.map(item => [item.case_id, item]));
+    const optimistic = nextIds
+      .map(cid => byId.get(cid))
+      .filter((item): item is Case => Boolean(item));
+    if (optimistic.length === previousCases.length) {
+      ++refreshGeneration.current;
+      setScoped(previous => previous?.wid === wid ? {
+        wid, data: { ...previous.data, cases: optimistic },
+      } : previous);
+    }
+    try {
+      const result = await caseApi<{ cases: Case[] }>(wid, "/order", "PUT", {
+        case_ids: nextIds,
+        expected_order: expectedOrder,
+      });
+      if (currentWid.current !== wid) return;
+      ++refreshGeneration.current;
+      setScoped(previous => previous?.wid === wid ? {
+        wid, data: { ...previous.data, cases: result.cases },
+      } : previous);
+      setActionError(null);
+    } catch (err) {
+      if (currentWid.current === wid) {
+        ++refreshGeneration.current;
+        setScoped(previous => previous?.wid === wid ? {
+          wid, data: { ...previous.data, cases: previousCases },
+        } : previous);
+        if (err instanceof ApiError && (err.status === 404 || err.status === 409)) {
+          void refresh("explicit");
+        }
+      }
+      throw err;
+    }
+  };
   const reloadValues = async () => {
     if (!wid || !draft || !window.confirm("放弃当前 Case 中未保存的值？")) return;
     const actionGen = ++actionGeneration.current;
@@ -680,23 +819,59 @@ export function useCases(wid: string | null, refreshSignal: number, connected = 
         batch_id?: string;
         attempts?: Array<{ case_id: string; attempt_id: string }>;
       } | undefined;
+      let activeTrackKey = trackKey;
+      let acceptedBatchId = batchId;
+      const endpoint = `/api/workflows/${encodeURIComponent(wid)}/cases/${encodeURIComponent(cid)}/nodes/${encodeURIComponent(nodeId)}/run`;
       try {
-        submitted = await submitTimedCaseNode(
-          `/api/workflows/${encodeURIComponent(wid)}/cases/${encodeURIComponent(cid)}/nodes/${encodeURIComponent(nodeId)}/run`,
-          { batch_id: batchId, case_revision: revision }, operation,
-        );
+        const outcome = await submitCaseNodeWithPinnedGuard<{
+          batch_id?: string;
+          attempts?: Array<{ case_id: string; attempt_id: string }>;
+        }>({
+          endpoint,
+          batchId,
+          caseRevision: revision,
+          submit: (url, body) => submitTimedCaseNode(url, body, operation),
+          confirmKeepHistory: (risk) =>
+            window.confirm(
+              `当前画布改动可能使 ${risk.affectedCaseCount} 个 Case 丢失历史固定节点继承。\n\n` +
+              `点击“确定”：保留历史节点身份继续运行（推荐）；\n点击“取消”：取消本次运行。`,
+            ),
+          nextBatchId: newId,
+          onRetryBatch: (retryBatchId) => {
+            batchKeys.current.set(requestKey, retryBatchId);
+            const retryTrackKey = `${retryBatchId}::${cid}`;
+            trackedRunsRef.current.delete(activeTrackKey);
+            activeTrackKey = retryTrackKey;
+            trackedRunsRef.current.set(retryTrackKey, {
+              workflowId: wid,
+              caseId: cid,
+              nodeId,
+              batchId: retryBatchId,
+              createdAt: Date.now(),
+            });
+            setTrackedPendingCount(trackedRunsRef.current.size);
+          },
+        });
+        if (outcome.cancelled) {
+          trackedRunsRef.current.delete(activeTrackKey);
+          setTrackedPendingCount(trackedRunsRef.current.size);
+          batchKeys.current.delete(requestKey);
+          return;
+        }
+        acceptedBatchId = outcome.batchId;
+        submitted = outcome.submitted;
       } catch (err) {
-        trackedRunsRef.current.delete(trackKey);
+        trackedRunsRef.current.delete(activeTrackKey);
         setTrackedPendingCount(trackedRunsRef.current.size);
         throw err;
       }
       const attemptId = submitted?.attempts?.find(a => a.case_id === cid)?.attempt_id;
-      const existing = trackedRunsRef.current.get(trackKey);
+      const existing = trackedRunsRef.current.get(activeTrackKey);
       if (existing && attemptId) {
         existing.attemptId = attemptId;
       }
       if (timing) reportRunTiming(operation, "summary", {
-        outcome: "accepted", request_id: batchId,
+        outcome: "accepted", request_id: acceptedBatchId,
         input_delay_ms: Math.max(0, started - timing.inputAt),
         save_duration_ms: saved - started, click_to_save_ms: saved - timing.inputAt,
         click_to_dispatch_response_ms: performance.now() - timing.inputAt,
@@ -835,15 +1010,20 @@ export function useCases(wid: string | null, refreshSignal: number, connected = 
     return out;
   }, [wid, selected, ifRefreshingByKey]);
 
+  const activeCaseIds = useMemo(
+    () => new Set(data.attempts.filter(a => ACTIVE.has(a.state)).map(a => a.case_id)),
+    [data.attempts],
+  );
+
   const ifSelections = data.if_selections?.[selected] ?? EMPTY_IF_SELECTIONS;
 
   return {
     data, selected, select, caseScoped, snapshot, canvasJobs, onJobUpdate,
     latestAttempt: latest, effectiveAttempt: effective, preservedHistorical, unpublishedFailure,
     values: draft?.values ?? currentCase?.values ?? EMPTY_VALUES,
-    ifSelections, ifRefreshingByNode, refreshIfSelection,
+    ifSelections, ifRefreshingByNode, refreshIfSelection, activeCaseIds,
     allVersions, setAllVersions, starVersion, reloadValues,
-    dirty: !!draft, edit, save, create, rename, run, runSelected, runNode, matrixOpen, setMatrixOpen, matrixTrigger,
+    dirty: !!draft, edit, save, create, rename, remove, reorder, run, runSelected, runNode, matrixOpen, setMatrixOpen, matrixTrigger,
     connected, notice, error, httpDegraded, setError, reportActionError, dismissError, retrySync,
   };
 }
@@ -878,7 +1058,11 @@ export function CaseSelector({ cases, beforeRun }: {
     <div className="hl-case-selector nodrag nopan">
       <CaseDropdown rows={cases.data.cases} selected={cases.selected} onSelect={cases.select}
         connected={cases.connected}
-        onRename={cases.rename} onCreate={async name => {
+        activeCaseIds={cases.activeCaseIds}
+        onRename={cases.rename}
+        onDelete={cases.remove}
+        onReorder={cases.reorder}
+        onCreate={async name => {
           await beforeRun();
           return cases.create(name);
         }} />
@@ -931,6 +1115,14 @@ export function CasesMatrix({ cases, onOpen, beforeRun, workflowId, previewNodes
   const [checked, setChecked] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const { versions, attempts } = cases.data;
+  const visibleCaseIdSet = useMemo(
+    () => new Set(cases.data.cases.map(item => item.case_id)),
+    [cases.data.cases],
+  );
+  const activeChecked = useMemo(
+    () => checked.filter(id => visibleCaseIdSet.has(id)),
+    [checked, visibleCaseIdSet],
+  );
   // Commit cells in table order. A new set of columns or rows restarts
   // the metadata queue and unmounts viewers from the old selection.
   const gridKey = JSON.stringify([
@@ -973,15 +1165,15 @@ export function CasesMatrix({ cases, onOpen, beforeRun, workflowId, previewNodes
       if (!version) return;
       setBusy(true);
       const mode = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value");
-      try { await beforeRun(); await cases.run(checked, version.version_id, mode === "full" ? "full" : "incremental"); }
+      try { await beforeRun(); await cases.run(activeChecked, version.version_id, mode === "full" ? "full" : "incremental"); }
       catch (err) { cases.reportActionError(err, "run"); }
       finally { setBusy(false); }
     }}>
       <label>批测版本 <select aria-label="批测版本" value={version?.version_id ?? ""} onChange={event => setVersionId(event.target.value)}>
         {versions.map(v => <option key={v.version_id} value={v.version_id}>{versionLabel(v)}</option>)}
       </select></label>
-      <button type="submit" value="incremental" disabled={busy || !version || !checked.length}>增量运行所选 Cases</button>
-      <button type="submit" value="full" disabled={busy || !version || !checked.length}>全量运行所选 Cases</button>
+      <button type="submit" value="incremental" disabled={busy || !version || !activeChecked.length}>增量运行所选 Cases</button>
+      <button type="submit" value="full" disabled={busy || !version || !activeChecked.length}>全量运行所选 Cases</button>
     </form>
     {!previewNodes.input && !previewNodes.output && <p className="hl-cases-preview-hint">
       尚未设置格位预览。关闭矩阵后，在画布上右键可运行节点，选择「标记为输入预览」或「标记为输出预览」。

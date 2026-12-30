@@ -1141,6 +1141,21 @@ CREATE INDEX case_attempts_snapshot ON case_attempts(snapshot_id);
     )
 )
 
+# V43 — recoverable soft-delete (archival) for workflow Cases. Purely additive:
+# archived Cases remain in workflow_cases with archived_ts set, preserving all
+# historical case_attempts, snapshots, case_batches, jobs, handles, and unique
+# name/position integrity for restore.
+MIGRATIONS.append(
+    (
+        43,
+        """
+ALTER TABLE workflow_cases ADD COLUMN archived_ts REAL DEFAULT NULL;
+CREATE INDEX IF NOT EXISTS idx_workflow_cases_active
+ ON workflow_cases(workflow_id, position) WHERE archived_ts IS NULL;
+""",
+    )
+)
+
 
 async def current_schema_version(conn: aiosqlite.Connection) -> int:
     """Return the DB's applied schema version, or 0 for a fresh database."""

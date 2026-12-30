@@ -897,6 +897,8 @@ class SnapshotCaseEvidence(BaseModel):
     mode: str = "full"
     target_node_id: str | None = None
     inherited_nodes: list[CaseInheritedNode] = Field(default_factory=list)
+    pinned_upstream_identities: dict[str, Any] | None = None
+    reanchor_sources: list[dict[str, Any]] | None = None
 
 
 class SnapshotDetail(BaseModel):

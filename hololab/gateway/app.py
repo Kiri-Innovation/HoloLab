@@ -3957,6 +3957,14 @@ def _mount_routes(app: FastAPI) -> None:
                     case_evidence["inherited_nodes"] = [
                         dict(zip(fields, item, strict=True)) for item in await cur.fetchall()
                     ]
+                pinned = (snap.graph.execution or {}).get("pinned_upstream_identities")
+                if isinstance(pinned, dict) and pinned.get("nodes"):
+                    case_evidence["pinned_upstream_identities"] = pinned
+                canvas_sync = (snap.graph.execution or {}).get("canvas_sync")
+                if isinstance(canvas_sync, dict) and isinstance(
+                    canvas_sync.get("source_snapshots"), list
+                ):
+                    case_evidence["reanchor_sources"] = canvas_sync["source_snapshots"]
         from hololab.gateway.preparation import snapshot_code_evidence, snapshot_variable_evidence
         from hololab.publication_notes import notes_for
 

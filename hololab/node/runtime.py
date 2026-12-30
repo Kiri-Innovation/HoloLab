@@ -2502,16 +2502,49 @@ class NodeRuntime:
             mtime=st.st_mtime,
         )
 
+    def _all_allowed_handle_roots(self) -> list[Path]:
+        roots = [Path(r) for r in self._all_workspace_roots()]
+        lib_root = getattr(self._config, "library_root", None)
+        if lib_root:
+            lib_path = Path(lib_root)
+            if lib_path not in roots:
+                roots.append(lib_path)
+        return roots
+
+    def _leaf_file_allowed_roots(self) -> list[Path]:
+        wf_dir = getattr(self._config, "workflows_dir", None)
+        return [Path(wf_dir)] if wf_dir else []
+
     async def _handle_check_req(self, req: HandleCheckReq) -> None:
+        from hololab.node.handle_verify import verify_handle_content
+
+        allowed_roots = self._all_allowed_handle_roots()
+        leaf_file_roots = self._leaf_file_allowed_roots()
+
         def _run_checks() -> list[HandleCheckResult]:
             results: list[HandleCheckResult] = []
             for item in req.handles:
                 target = self._resolve_existing(item.path)
                 if target is None:
-                    results.append(HandleCheckResult(handle_id=item.handle_id, state="dead"))
-                    continue
-                row = self._classify(target, item.storage)
-                row.handle_id = item.handle_id
+                    row = HandleCheckResult(handle_id=item.handle_id, state="dead")
+                else:
+                    row = self._classify(target, item.storage)
+                    row.handle_id = item.handle_id
+                if item.verify_content:
+                    c_status, c_reason = verify_handle_content(
+                        target,
+                        Path(item.path),
+                        item.storage,
+                        row.state,
+                        tags=list(item.tags),
+                        array_depth=item.array_depth,
+                        expected_children=list(item.expected_children),
+                        expect_symlink=item.expect_symlink,
+                        allowed_roots=allowed_roots,
+                        leaf_file_allowed_roots=leaf_file_roots,
+                    )
+                    row.content_status = c_status
+                    row.content_reason = c_reason
                 results.append(row)
             return results
 

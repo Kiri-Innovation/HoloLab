@@ -10,6 +10,8 @@ export type CaseActionContext =
   | "save"
   | "create"
   | "rename"
+  | "delete"
+  | "reorder"
   | "reload"
   | "run"
   | "star"
@@ -31,6 +33,8 @@ const ACTION_LABELS: Record<CaseActionContext, string> = {
   save: "保存 Case 值",
   create: "创建 Case",
   rename: "重命名 Case",
+  delete: "删除 Case",
+  reorder: "调整 Case 顺序",
   reload: "重新载入 Case 值",
   run: "运行 Case",
   star: "更新版本星标",

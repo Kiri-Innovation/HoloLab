@@ -138,7 +138,12 @@ def port_view(node, packs):
     if node.kind != "intrinsic":
         from hololab.gateway.logical_arrays import logical_port_view
 
-        return logical_port_view(node, packs.get((node.algorithm_name, node.algorithm_version)))
+        if hasattr(packs, "is_node_blocked") and packs.is_node_blocked(node):
+            return None
+        pack = packs.get_for_node(node) if hasattr(packs, "get_for_node") else None
+        if pack is None:
+            pack = packs.get((node.algorithm_name, node.algorithm_version))
+        return logical_port_view(node, pack)
     return PackHandle(
         inputs={
             s: InputPortView(tags=("any",), required=False, arrayed=False)

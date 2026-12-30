@@ -898,8 +898,188 @@ async def prepare_execution(
     return result
 
 
+def resolve_verified_historical_pack_handle(
+    node,
+    *,
+    definition_node=None,
+    job_code_identity_json: str | None = None,
+) -> tuple[str, Any]:
+    """Resolve a read-only ``PackHandle`` for a lineage-verified upstream node.
+
+    Returns ``(status, handle)`` where ``status`` is one of:
+    - ``"ok"``: verified historical ``PackHandle`` recovered.
+    - ``"invalid"``: recorded historical evidence was tampered, mismatched, or
+      malformed — caller MUST fail closed without falling back to any other
+      source or to a live catalog pack.
+    - ``"absent"``: no verified historical manifest or ``code_sha256``-bound
+      frozen ``interface_snapshot`` was recorded.
+
+    Strictly fail-closed:
+    - Requires a real recorded ``sha256`` in ``job_code_identities`` for the
+      verified same-Case completed job.
+    - When ``definition_node`` records a frozen ``code_identity.sha256``, the
+      job's recorded ``sha256`` MUST match it.
+    - Prefers identity-bound ``code_identity.manifest.normalized`` (from the
+      job's own identity record first, then from ``definition_node`` when its
+      ``sha256`` matches ``job_sha``), strictly requiring a non-empty
+      ``manifest.sha256 == canonical(normalized)`` plus canonical package
+      name/version. Any invalid/tampered ``manifest`` block immediately fails
+      closed with ``("invalid", None)`` and NEVER falls through.
+    - Falls back only to a checksum-verified frozen
+      ``definition_node.interface_snapshot`` (never mutable draft
+      ``node.interface_snapshot``) whose ``code_sha256`` cryptographically
+      matches ``job_sha``.
+    - Never guesses from a newer live catalog version.
+    """
+    from hololab.content_scope import canonical
+    from hololab.gateway.case_lineage import parse_code_identity_sha256
+    from hololab.gateway.workflows import pack_handle_from_declaration
+
+    if node is None or node.kind != "algorithm":
+        return ("absent", None)
+    if definition_node is not None and not same_package(
+        definition_node.algorithm_name,
+        definition_node.algorithm_version,
+        node.algorithm_name,
+        node.algorithm_version,
+    ):
+        return ("invalid", None)
+
+    def_ci = None
+    def_sha: str | None = None
+    if definition_node is not None and definition_node.code_identity is not None:
+        if not isinstance(definition_node.code_identity, dict):
+            return ("invalid", None)
+        def_ci = definition_node.code_identity
+        raw_def_sha = def_ci.get("sha256")
+        if raw_def_sha is not None:
+            if not isinstance(raw_def_sha, str) or not raw_def_sha:
+                return ("invalid", None)
+            def_sha = raw_def_sha
+
+    job_sha = parse_code_identity_sha256(job_code_identity_json)
+    if not job_sha:
+        if job_code_identity_json is not None or def_sha is not None:
+            return ("invalid", None)
+        return ("absent", None)
+    if def_sha is not None and job_sha != def_sha:
+        return ("invalid", None)
+
+    try:
+        parsed = json.loads(job_code_identity_json) if job_code_identity_json else None
+    except (TypeError, ValueError):
+        return ("invalid", None)
+    if not isinstance(parsed, dict):
+        return ("invalid", None)
+    job_record = parsed
+
+    def _validate_manifest_record(record: dict | None) -> tuple[str, Any]:
+        if record is None or "manifest" not in record or record["manifest"] is None:
+            return ("absent", None)
+        if record.get("sha256") != job_sha:
+            return ("invalid", None)
+        manifest_block = record["manifest"]
+        if not isinstance(manifest_block, dict):
+            return ("invalid", None)
+        normalized = manifest_block.get("normalized")
+        if not isinstance(normalized, dict):
+            return ("invalid", None)
+        manifest_sha = manifest_block.get("sha256")
+        if (
+            not isinstance(manifest_sha, str)
+            or not manifest_sha
+            or canonical(normalized) != manifest_sha
+        ):
+            return ("invalid", None)
+        if canonical_name(normalized.get("name")) != canonical_name(node.algorithm_name):
+            return ("invalid", None)
+        if "version" in normalized and normalized["version"] != node.algorithm_version:
+            return ("invalid", None)
+        handle = pack_handle_from_declaration(normalized)
+        if handle is None:
+            return ("invalid", None)
+        return ("ok", handle)
+
+    # 1. Job-recorded code_identity.manifest (fail-closed immediately if present & invalid).
+    status, handle = _validate_manifest_record(job_record)
+    if status != "absent":
+        return (status, handle)
+
+    # 2. Frozen definition_node.code_identity.manifest (fail-closed immediately if present & invalid).
+    if def_ci is not None:
+        if def_sha == job_sha:
+            status, handle = _validate_manifest_record(def_ci)
+            if status != "absent":
+                return (status, handle)
+        elif def_ci.get("manifest") is not None:
+            return ("invalid", None)
+
+    # 3. Fallback ONLY to frozen definition_node.interface_snapshot (never mutable draft node)
+    #    AND strictly bound to job_sha via contract["code_sha256"] == job_sha.
+    evidence = (
+        getattr(definition_node, "interface_snapshot", None)
+        if definition_node is not None
+        else None
+    )
+    if evidence is None:
+        return ("absent", None)
+    if not isinstance(evidence, dict) or evidence.get("schemaVersion") != 1:
+        return ("invalid", None)
+    raw = evidence.get("declaration_json")
+    if not isinstance(raw, str) or hashlib.sha256(raw.encode()).hexdigest() != evidence.get(
+        "sha256"
+    ):
+        return ("invalid", None)
+    try:
+        contract = json.loads(raw)
+    except (TypeError, ValueError):
+        return ("invalid", None)
+    if (
+        not isinstance(contract, dict)
+        or not same_package(
+            contract.get("name"),
+            contract.get("version"),
+            node.algorithm_name,
+            node.algorithm_version,
+        )
+        or not isinstance(contract.get("arrayable"), bool)
+        or not isinstance(contract.get("inputs"), dict)
+        or not isinstance(contract.get("outputs"), dict)
+    ):
+        return ("invalid", None)
+    snap_code_sha = contract.get("code_sha256")
+    if snap_code_sha is None:
+        return ("absent", None)
+    if not isinstance(snap_code_sha, str) or snap_code_sha != job_sha:
+        return ("invalid", None)
+    handle = pack_handle_from_declaration(contract)
+    if handle is None:
+        return ("invalid", None)
+    return ("ok", handle)
+
+
+def extract_verified_historical_pack_handle(
+    node,
+    *,
+    definition_node=None,
+    job_code_identity_json: str | None = None,
+):
+    """Recover a read-only ``PackHandle`` for a lineage-verified upstream node."""
+    _, handle = resolve_verified_historical_pack_handle(
+        node,
+        definition_node=definition_node,
+        job_code_identity_json=job_code_identity_json,
+    )
+    return handle
+
+
 def validate_prepared_graph(
-    registry, prepared: WorkflowGraph, *, target_node_id: str | None = None
+    registry,
+    prepared: WorkflowGraph,
+    *,
+    target_node_id: str | None = None,
+    historical_node_packs: dict[str, Any] | None = None,
+    blocked_live_nodes: set[str] | None = None,
 ) -> None:
     from fastapi import HTTPException
 
@@ -927,6 +1107,8 @@ def validate_prepared_graph(
         online_node_ids=online_node_ids,
         packs_offered_by_node=packs_offered_by_node,
         target_node_id=target_node_id,
+        historical_node_packs=historical_node_packs if target_node_id is not None else None,
+        blocked_live_nodes=blocked_live_nodes if target_node_id is not None else None,
     )
     from hololab.gateway.conditional import resolve_graph_routing
 

@@ -369,6 +369,12 @@ async def load_case_version_graph(
     """Load a frozen ``case_versions`` graph (using the in-memory cache when available)."""
     from hololab.gateway.cases import _cache_case_version, _version_cache
 
+    async with conn.execute(
+        "SELECT 1 FROM case_versions WHERE workflow_id=? AND version_id=?",
+        (workflow_id, version_id),
+    ) as cur:
+        if await cur.fetchone() is None:
+            return None
     cache = _version_cache(app)
     cached = cache.get(version_id)
     if cached is not None:
@@ -458,15 +464,27 @@ async def compute_retained_members(
         expected_nodes=parent_expected,
     )
 
+    version_pinned_exec = (current_graph.execution or {}).get("pinned_upstream_identities")
+    pinned_node_ids = (
+        set(version_pinned_exec.get("nodes", ()))
+        if isinstance(version_pinned_exec, dict)
+        and isinstance(version_pinned_exec.get("nodes"), dict)
+        else set()
+    )
     current_expected = expected_nodes_map(current_graph)
-    if not same_version and latest:
-        # Defense-in-depth for cross-version inheritance: if a candidate job
-        # recorded a code identity in job_code_identities, confirm it matches
-        # the current version's expected code_sha256.
+    if (not same_version or pinned_node_ids) and latest:
+        # Defense-in-depth for cross-version inheritance and pinned versions:
+        # confirm recorded code_sha256 in job_code_identities matches the
+        # current version's expected code_sha256. For pinned nodes, a missing
+        # job_code_identities row (rec is None) MUST fail closed so unverified
+        # historical jobs are never inherited or stamped as pinned/recorded.
         eligible_job_ids = [
             job_id
             for nid, (job_id, _, _, ok) in latest.items()
-            if ok and nid not in structural_invalidated and nid in current_expected
+            if ok
+            and nid not in structural_invalidated
+            and nid in current_expected
+            and (not same_version or nid in pinned_node_ids)
         ]
         recorded_shas: dict[str, str | None] = {}
         if eligible_job_ids:
@@ -480,10 +498,15 @@ async def compute_retained_members(
         for nid, (job_id, origin_snap, origin_ver, ok) in list(latest.items()):
             if not ok:
                 continue
+            if same_version and nid not in pinned_node_ids:
+                continue
             exp = current_expected.get(nid)
             if exp is not None and exp.code_sha256:
                 rec = recorded_shas.get(job_id)
-                if rec is not None and rec != exp.code_sha256:
+                if nid in pinned_node_ids:
+                    if rec != exp.code_sha256:
+                        latest[nid] = (job_id, origin_snap, origin_ver, False)
+                elif rec is not None and rec != exp.code_sha256:
                     latest[nid] = (job_id, origin_snap, origin_ver, False)
 
     nodes_map = {n.id: n for n in prepared_graph.nodes}
@@ -868,6 +891,77 @@ async def _sync_one_sibling_case(
         parent_snap_id = tx_parent.snapshot_id if (tx_parent and retained) else None
         parent_ver_id = tx_parent.version_id if (tx_parent and retained) else None
 
+        recorded_retained_shas: dict[str, str | None] = {}
+        if retained:
+            ret_job_ids = [job_id for job_id, _, _ in retained.values()]
+            placeholders = ",".join("?" for _ in ret_job_ids)
+            async with conn.execute(
+                f"SELECT job_id, record_json FROM job_code_identities WHERE job_id IN ({placeholders})",
+                ret_job_ids,
+            ) as cur:
+                for jid, rec_json in await cur.fetchall():
+                    recorded_retained_shas[jid] = parse_code_identity_sha256(rec_json)
+
+        tx_graph_json = graph_json
+        version_pinned = (definition.execution or {}).get("pinned_upstream_identities")
+        pinned_nodes_meta = (
+            version_pinned.get("nodes")
+            if isinstance(version_pinned, dict) and isinstance(version_pinned.get("nodes"), dict)
+            else None
+        )
+        if pinned_nodes_meta is not None or retained:
+            scoped_graph = synced_graph.model_copy(deep=True)
+            scoped_exec = dict(scoped_graph.execution or {})
+            pinned_node_ids = set(pinned_nodes_meta or ())
+            # Never fabricate code_evidence="recorded" on a synced snapshot for
+            # unverified retained jobs (missing/mismatched job_code_identities)
+            # or pinned nodes that this sibling Case did not inherit.
+            for snode in scoped_graph.nodes:
+                if snode.kind != "algorithm" or snode.code_identity is None:
+                    continue
+                if snode.id in retained:
+                    expected_sha = (snode.code_identity or {}).get("sha256")
+                    rec_sha = recorded_retained_shas.get(retained[snode.id][0])
+                    if not expected_sha or rec_sha != expected_sha:
+                        snode.code_identity = None
+                elif snode.id in pinned_node_ids:
+                    snode.code_identity = None
+            if pinned_nodes_meta is not None:
+                scoped_nodes = {}
+                for nid, meta in pinned_nodes_meta.items():
+                    if nid not in retained:
+                        continue
+                    job_id, origin_snap, origin_ver = retained[nid]
+                    expected_pinned_sha = meta.get("pinned_code_sha256")
+                    if (
+                        not expected_pinned_sha
+                        or recorded_retained_shas.get(job_id) != expected_pinned_sha
+                    ):
+                        continue
+                    scoped_nodes[nid] = {
+                        **copy.deepcopy(meta),
+                        "live_code_sha256": None,
+                        "code_drifted": False,
+                        "live_code_status": "unverified",
+                        "source_job_id": job_id,
+                        "source_snapshot_id": parent_snap_id,
+                        "source_version_id": parent_ver_id,
+                        "origin_snapshot_id": origin_snap,
+                        "origin_version_id": origin_ver,
+                    }
+                if scoped_nodes:
+                    scoped_exec["pinned_upstream_identities"] = {
+                        "base_version_id": parent_ver_id or version_pinned.get("base_version_id"),
+                        "version_base_version_id": version_pinned.get("base_version_id"),
+                        "case_id": sibling_case_id,
+                        "source_snapshot_id": parent_snap_id,
+                        "nodes": scoped_nodes,
+                    }
+                else:
+                    scoped_exec.pop("pinned_upstream_identities", None)
+                scoped_graph.execution = scoped_exec
+            tx_graph_json = scoped_graph.model_dump_json(exclude_none=True)
+
         if retained:
             job_ids = [job_id for job_id, _, _ in retained.values()]
             await validate_job_references(conn, job_ids)
@@ -884,7 +978,7 @@ async def _sync_one_sibling_case(
         await conn.execute(
             "INSERT INTO snapshots (snapshot_id, workflow_id, graph_json, created_ts, parent_snapshot_id, case_id) "
             "VALUES (?, ?, ?, ?, ?, ?)",
-            (snapshot_id, workflow_id, graph_json, now, parent_snap_id, sibling_case_id),
+            (snapshot_id, workflow_id, tx_graph_json, now, parent_snap_id, sibling_case_id),
         )
         await conn.execute(
             "INSERT INTO case_attempts (attempt_id, workflow_id, case_id, version_id, batch_id, "

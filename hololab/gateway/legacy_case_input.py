@@ -56,7 +56,7 @@ async def plan_graph_values(conn, workflow_id, authored):
             return
         rows = await conn.execute_fetchall(
             """SELECT case_id, values_json, revision FROM workflow_cases
-               WHERE workflow_id=? LIMIT 2""",
+               WHERE workflow_id=? AND archived_ts IS NULL LIMIT 2""",
             (workflow_id,),
         )
         if len(rows) != 1:

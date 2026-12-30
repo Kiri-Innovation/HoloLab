@@ -124,6 +124,7 @@ async def check_handles_live(
     handles: list[Handle],
     *,
     timeout_s: float = DEFAULT_CHECK_TIMEOUT_S,
+    item_options: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Fire one ``handle_check_req`` batch, return {handle_id: result-dict}.
 
@@ -137,10 +138,16 @@ async def check_handles_live(
         return {}
 
     req_id = str(uuid.uuid4())
+    opts_map = item_options or {}
     payload = HandleCheckReq(
         req_id=req_id,
         handles=[
-            HandleCheckItem(handle_id=h.handle_id, path=h.path, storage=h.storage)
+            HandleCheckItem(
+                handle_id=h.handle_id,
+                path=h.path,
+                storage=h.storage,
+                **opts_map.get(h.handle_id, {}),
+            )
             for h in live_targets
         ],
     )

@@ -1,5 +1,7 @@
 """Single-node Case runs over exact, immutable Case/version membership."""
 
+import copy
+import json
 import time
 
 from anyio import to_thread
@@ -32,6 +34,7 @@ from hololab.gateway.preparation import (
     digest,
     merge_continuation,
     prepare_execution,
+    resolve_verified_historical_pack_handle,
     validate_prepared_graph,
 )
 from hololab.gateway.run_timing import publish_job_link, take_case_timing
@@ -534,7 +537,161 @@ async def run_case_node(
         *(f"edge:{eid}" for eid in relevant_edges),
     }
 
+    async with app.state.db.read() as conn:
+        (current,) = await fetch(
+            conn,
+            "SELECT version_id,case_revision,batch_id FROM case_attempts WHERE attempt_id=?",
+            (attempt_id,),
+        )
+        version, revision, attempt_batch_id = current
+        expected_parent_version_id: str | None = None
+        expected_parent_snapshot_id: str | None = None
+        pinned_live_observations: dict[str, dict] = {}
+        if attempt_batch_id:
+            batch_rows = await fetch(
+                conn,
+                "SELECT attempts_json FROM case_batches WHERE workflow_id=? AND batch_id=?",
+                (workflow_id, attempt_batch_id),
+            )
+            if batch_rows and batch_rows[0][0]:
+                try:
+                    batch_entries = json.loads(batch_rows[0][0])
+                except (TypeError, ValueError):
+                    batch_entries = []
+                for entry in batch_entries if isinstance(batch_entries, list) else ():
+                    if isinstance(entry, dict) and entry.get("attempt_id") == attempt_id:
+                        expected_parent_version_id = entry.get("pinned_base_version_id")
+                        expected_parent_snapshot_id = entry.get("pinned_source_snapshot_id")
+                        obs = entry.get("pinned_live_observations")
+                        if isinstance(obs, dict):
+                            pinned_live_observations = obs
+                        break
+        parent_row = await find_latest_case_parent(
+            conn,
+            workflow_id=workflow_id,
+            case_id=case_id,
+            version_id=version,
+            revision=revision,
+            before_attempt_id=attempt_id,
+        )
+        if expected_parent_snapshot_id is not None and (
+            parent_row is None
+            or parent_row.snapshot_id != expected_parent_snapshot_id
+            or (
+                expected_parent_version_id is not None
+                and parent_row.version_id != expected_parent_version_id
+            )
+        ):
+            raise ValueError(
+                f"期望的历史源快照 {expected_parent_snapshot_id} (版本 {expected_parent_version_id}) "
+                "在执行前已变化或不再为当前 Case 最新父快照，已中止执行。"  # noqa: RUF001
+            )
+        parent = parent_row.snapshot_id if parent_row is not None else None
+        parent_version = parent_row.version_id if parent_row is not None else version
+        retained = await compute_retained_members(
+            conn,
+            app,
+            workflow_id=workflow_id,
+            case_id=case_id,
+            current_version_id=version,
+            current_graph=definition,
+            prepared_graph=prepared,
+            revision=revision,
+            parent_row=parent_row,
+            target=target,
+        )
+        recorded_retained_records: dict[str, str | None] = {}
+        recorded_retained_shas: dict[str, str | None] = {}
+        if retained:
+            ret_job_ids = [job_id for job_id, _, _ in retained.values()]
+            placeholders = ",".join("?" for _ in ret_job_ids)
+            for jid, rec_json in await fetch(
+                conn,
+                f"SELECT job_id, record_json FROM job_code_identities WHERE job_id IN ({placeholders})",
+                tuple(ret_job_ids),
+            ):
+                recorded_retained_records[jid] = rec_json
+                recorded_retained_shas[jid] = parse_code_identity_sha256(rec_json)
+
+    # Recover read-only historical port declarations ONLY for completed,
+    # same-Case lineage-and-identity-verified upstream nodes (both retired
+    # legacy versions AND online same-name/same-version packs that may have
+    # drifted in place). Verified historical declarations take priority over
+    # live catalog entries for retained upstream nodes; invalid/tampered
+    # historical evidence or known live drift without verified history blocks
+    # fallback to the live pack (fail-closed). Never borrows from another Case,
+    # never mutates execution.packs or code_identity, and never guesses from a
+    # newer Pack version.
+    def_by_id = {n.id: n for n in definition.nodes}
+    prepared_pack_keys: set[tuple[str, str]] = set()
+    live_pack_shas_by_key: dict[tuple[str, str], set[str]] = {}
+    for p in (prepared.execution or {}).get("packs", []):
+        if isinstance(p, dict) and p.get("name") and p.get("version"):
+            pk_key = package_key(p["name"], p["version"])
+            prepared_pack_keys.add(pk_key)
+            sha = p.get("code_sha256") or (p.get("publication") or {}).get("code_sha256")
+            if isinstance(sha, str) and sha:
+                live_pack_shas_by_key.setdefault(pk_key, set()).add(sha)
+    registry = getattr(app.state, "registry", None)
+    if registry is not None and hasattr(registry, "all_sessions"):
+        for session in registry.all_sessions():
+            for pk in getattr(session, "packs", ()):
+                sha = getattr(pk, "code_sha256", None)
+                if isinstance(sha, str) and sha:
+                    live_pack_shas_by_key.setdefault(package_key(pk.name, pk.version), set()).add(
+                        sha
+                    )
+
+    historical_node_packs = {}
+    blocked_live_nodes: set[str] = set()
+    for nid, (job_id, _, _) in retained.items():
+        if nid == target:
+            continue
+        pnode = nodes.get(nid)
+        if pnode is None or pnode.kind != "algorithm":
+            continue
+        status, handle = resolve_verified_historical_pack_handle(
+            pnode,
+            definition_node=def_by_id.get(nid),
+            job_code_identity_json=recorded_retained_records.get(job_id),
+        )
+        if status == "ok" and handle is not None:
+            historical_node_packs[nid] = handle
+            continue
+        if status == "invalid":
+            blocked_live_nodes.add(nid)
+            continue
+        pkg_key = package_key(pnode.algorithm_name, pnode.algorithm_version)
+        if pkg_key in prepared_pack_keys:
+            job_sha = recorded_retained_shas.get(job_id)
+            live_obs = pinned_live_observations.get(nid) or {}
+            live_shas = live_pack_shas_by_key.get(pkg_key, set())
+            obs_live_sha = live_obs.get("live_code_sha256")
+            if (
+                bool(live_obs.get("code_drifted"))
+                or (
+                    isinstance(obs_live_sha, str)
+                    and obs_live_sha
+                    and job_sha
+                    and obs_live_sha != job_sha
+                )
+                or (live_shas and job_sha and any(s != job_sha for s in live_shas))
+            ):
+                blocked_live_nodes.add(nid)
+
     def _validate():
+        if historical_node_packs or blocked_live_nodes:
+            try:
+                validate_prepared_graph(
+                    app.state.registry,
+                    prepared,
+                    target_node_id=target,
+                    historical_node_packs=historical_node_packs or None,
+                    blocked_live_nodes=blocked_live_nodes or None,
+                )
+                return
+            except TypeError:
+                pass
         try:
             validate_prepared_graph(app.state.registry, prepared, target_node_id=target)
         except TypeError:
@@ -553,34 +710,6 @@ async def run_case_node(
             raise ValueError(f"{target}: 无法核实所选版本的代码。请检查节点所用的 Pack")
 
     async with app.state.db.read() as conn:
-        (current,) = await fetch(
-            conn,
-            "SELECT version_id,case_revision FROM case_attempts WHERE attempt_id=?",
-            (attempt_id,),
-        )
-        version, revision = current
-        parent_row = await find_latest_case_parent(
-            conn,
-            workflow_id=workflow_id,
-            case_id=case_id,
-            version_id=version,
-            revision=revision,
-            before_attempt_id=attempt_id,
-        )
-        parent = parent_row.snapshot_id if parent_row is not None else None
-        parent_version = parent_row.version_id if parent_row is not None else version
-        retained = await compute_retained_members(
-            conn,
-            app,
-            workflow_id=workflow_id,
-            case_id=case_id,
-            current_version_id=version,
-            current_graph=definition,
-            prepared_graph=prepared,
-            revision=revision,
-            parent_row=parent_row,
-            target=target,
-        )
         outputs = {}
         for edge in incoming:
             resolved = resolve_effective_source(
@@ -705,6 +834,38 @@ async def run_case_node(
         )
 
     async def record_lineage(conn):
+        if expected_parent_snapshot_id is not None:
+            snap_check = await fetch(
+                conn,
+                "SELECT 1 FROM snapshots WHERE snapshot_id=? AND workflow_id=? AND case_id=?",
+                (expected_parent_snapshot_id, workflow_id, case_id),
+            )
+            if not snap_check:
+                raise HTTPException(
+                    409,
+                    f"Source snapshot {expected_parent_snapshot_id} no longer exists for Case {case_id!r}",
+                )
+            tx_parent = await find_latest_case_parent(
+                conn,
+                workflow_id=workflow_id,
+                case_id=case_id,
+                version_id=version,
+                revision=revision,
+                before_attempt_id=attempt_id,
+            )
+            if (
+                tx_parent is None
+                or tx_parent.snapshot_id != expected_parent_snapshot_id
+                or (
+                    expected_parent_version_id is not None
+                    and tx_parent.version_id != expected_parent_version_id
+                )
+            ):
+                raise HTTPException(
+                    409,
+                    f"Case {case_id!r} parent snapshot changed concurrently during execution; "
+                    f"expected {expected_parent_snapshot_id}",
+                )
         await validate_inputs(conn)
         await conn.execute(
             "UPDATE case_attempts SET snapshot_published=1 WHERE attempt_id=?", (attempt_id,)
@@ -757,6 +918,21 @@ async def run_case_node(
             continued_graph = await to_thread.run_sync(
                 lambda: merge_continuation(baseline.graph, prepared, protected)
             )
+            base_pinned = (baseline.graph.execution or {}).get("pinned_upstream_identities")
+            if isinstance(base_pinned, dict) and isinstance(base_pinned.get("nodes"), dict):
+                kept_pinned = {
+                    nid: copy.deepcopy(meta)
+                    for nid, meta in base_pinned["nodes"].items()
+                    if nid in protected
+                }
+                if kept_pinned:
+                    continued_graph.execution = {
+                        **(continued_graph.execution or {}),
+                        "pinned_upstream_identities": {
+                            **{k: v for k, v in base_pinned.items() if k != "nodes"},
+                            "nodes": kept_pinned,
+                        },
+                    }
             snapshot = await app.state.workflows.extend_case_snapshot(
                 baseline,
                 continued_graph,
@@ -772,6 +948,69 @@ async def run_case_node(
                 created_new_snapshot = False
 
     if snapshot is None:
+        # Preserve frozen historical code identities on retained inherited nodes
+        # ONLY when the underlying job actually recorded a matching code identity
+        # in job_code_identities (never fabricate status="recorded" for unrecorded
+        # legacy jobs), and record Case-scoped pinned upstream provenance.
+        def_by_id = {n.id: n for n in definition.nodes}
+        for pnode in prepared.nodes:
+            if pnode.id in retained and pnode.kind == "algorithm" and pnode.code_identity is None:
+                dnode = def_by_id.get(pnode.id)
+                expected_sha = (
+                    (dnode.code_identity or {}).get("sha256") if dnode is not None else None
+                )
+                if (
+                    dnode is not None
+                    and dnode.code_identity
+                    and expected_sha
+                    and recorded_retained_shas.get(retained[pnode.id][0]) == expected_sha
+                ):
+                    pnode.code_identity = copy.deepcopy(dnode.code_identity)
+        version_pinned = (definition.execution or {}).get("pinned_upstream_identities")
+        if isinstance(version_pinned, dict) and isinstance(version_pinned.get("nodes"), dict):
+            scoped_nodes = {}
+            for nid, meta in version_pinned["nodes"].items():
+                if nid not in retained:
+                    continue
+                job_id, origin_snap, origin_ver = retained[nid]
+                expected_pinned_sha = meta.get("pinned_code_sha256")
+                if (
+                    not expected_pinned_sha
+                    or recorded_retained_shas.get(job_id) != expected_pinned_sha
+                ):
+                    continue
+                live_obs = pinned_live_observations.get(nid)
+                if isinstance(live_obs, dict):
+                    obs_fields = {
+                        "live_code_sha256": live_obs.get("live_code_sha256"),
+                        "code_drifted": bool(live_obs.get("code_drifted")),
+                        "live_code_status": live_obs.get("live_code_status", "unverified"),
+                    }
+                else:
+                    obs_fields = {
+                        "live_code_sha256": None,
+                        "code_drifted": False,
+                        "live_code_status": "unverified",
+                    }
+                scoped_nodes[nid] = {
+                    **copy.deepcopy(meta),
+                    **obs_fields,
+                    "source_job_id": job_id,
+                    "source_snapshot_id": parent,
+                    "source_version_id": parent_version,
+                    "origin_snapshot_id": origin_snap,
+                    "origin_version_id": origin_ver,
+                }
+            if scoped_nodes:
+                prepared.execution = {
+                    **(prepared.execution or {}),
+                    "pinned_upstream_identities": {
+                        "base_version_id": version_pinned.get("base_version_id"),
+                        "case_id": case_id,
+                        "source_snapshot_id": parent,
+                        "nodes": scoped_nodes,
+                    },
+                }
         snapshot = await app.state.workflows.create_snapshot(
             workflow_id=workflow_id,
             graph=prepared,

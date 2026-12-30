@@ -496,7 +496,15 @@ function gatewayResponseTiming(response: Response): number | undefined {
 
 // The Case API acknowledges admission with 202; the later job link comes by WS.
 export async function submitTimedCaseNode<T>(
-  url: string, body: { batch_id: string; case_revision: string | number },
+  url: string,
+  body: {
+    batch_id: string;
+    case_revision: string | number;
+    reuse_pinned_head_if_unchanged?: boolean;
+    inherit_unrun_identities_from_version_id?: string;
+    preserve_unrun_sibling_identities?: boolean;
+    allow_drop_pinned_identities?: boolean;
+  },
   operation: RunOperation | undefined,
 ): Promise<T> {
   const timingId = operation ? newId() : undefined;

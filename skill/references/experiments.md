@@ -148,6 +148,12 @@ do not submit new batches.
   Check the attempt error if preparation failed before a snapshot was
   created. Such a failure leaves a previous result for that same cell intact.
   The canvas runs the selected Case through this endpoint.
+  When editing a canvas whose head version carries pinned retired/drifted
+  upstream identities, pass `inherit_unrun_identities_from_version_id`
+  (pointing at the head version) and `preserve_unrun_sibling_identities: true`
+  so sibling Cases preserve their verified historical inheritance; omitting
+  them triggers `409 pinned_identity_drop_risk` unless
+  `allow_drop_pinned_identities: true` is explicitly supplied.
 - Poll `GET .../cases/batches/{batch_id}` until all attempts are terminal.
   `queued`, `running` and `recovering` are active states. Record each
   attempt's `error`, `frozen_values`, `case_revision` and `snapshot_id`.
@@ -182,8 +188,10 @@ curl -fsS "$CASES/batches/$BATCH_ID"
 
 The workflow graph has optional `case_preview_nodes`, for example
 `{"input":"capture-node-id","output":"export-node-id"}`. Either role can
-be omitted. The keys point to the executable graph nodes whose **outputs**
-the matrix should show. For a file-backed workflow, read
+be omitted. The keys point to executable graph nodes (whose **outputs** the
+matrix shows) or `kind: "view"` (`view_type: "artifact-preview"`) nodes
+(which resolve their wired upstream source port per snapshot through any
+`@builtin/if` or portal chain). For a file-backed workflow, read
 `GET /api/workflows/{id}?canvas=true` and send its graph with the changed
 mapping to `PUT /api/workflows/{id}/content`. Include the draft's `id`,
 `name`, `formatVersion:1`, `expected_mtime` from `mtime`, and `base_rev`

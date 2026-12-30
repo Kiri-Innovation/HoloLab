@@ -587,6 +587,11 @@ class HandleCheckItem(BaseModel):
     handle_id: str
     path: str  # absolute path recorded when the handle was registered
     storage: str = "dir"  # "dir" | "file"
+    verify_content: bool = False
+    tags: list[str] = Field(default_factory=list)
+    array_depth: int = 0
+    expected_children: list[str] = Field(default_factory=list)
+    expect_symlink: bool = False
 
 
 class HandleCheckReq(BaseModel):
@@ -612,6 +617,10 @@ class HandleCheckResult(BaseModel):
     state: str  # "alive" | "incomplete" | "dead"
     size_bytes: int | None = None
     mtime: float | None = None
+    content_status: str | None = (
+        None  # "verified" | "invalid" | "unverifiable" (when verify_content=True)
+    )
+    content_reason: str | None = None
 
 
 class HandleCheckResp(BaseModel):

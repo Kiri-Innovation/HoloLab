@@ -16,11 +16,17 @@ export interface ViewNodeData extends Record<string, unknown> {
 /** A non-executing canvas sticker for observing exactly one upstream handle. */
 export function ViewNode({ id, data, selected }: NodeProps) {
   const d = data as ViewNodeData;
-  const { previewLoadRankByNodeId } = useCanvasContext();
+  const { previewLoadRankByNodeId, casePreviewNodes } = useCanvasContext();
   const previewLoadPriority = previewLoadRankByNodeId?.get(id) ?? 0;
   const target = d.target ?? null;
   const title = d.title?.trim();
   const displayTitle = !title || title === "视图" || title === "视图贴纸" ? "visualize" : title;
+  const previewBadges = (casePreviewNodes?.input === id || casePreviewNodes?.output === id) && (
+    <div className="hl-case-preview-badges">
+      {casePreviewNodes.input === id && <span>输入预览</span>}
+      {casePreviewNodes.output === id && <span>输出预览</span>}
+    </div>
+  );
   return (
     <div style={{ position: "relative", width: 300 }}>
       <NodeCommentBanner comment={d.comment} />
@@ -77,6 +83,7 @@ export function ViewNode({ id, data, selected }: NodeProps) {
         )}
       </div>
       </div>
+      {previewBadges}
     </div>
   );
 }

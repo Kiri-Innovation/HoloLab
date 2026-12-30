@@ -68,6 +68,9 @@ def install_submission_guard(app):
     async def serialize(request, call_next, parts, metrics=None):
         applies = request.method == "POST" and (
             request.url.path.endswith("/run")
+            or request.url.path.endswith("/cases/batches")
+            or request.url.path.endswith("/cases/versions/reanchor")
+            or request.url.path.endswith("/rollback-reanchor")
             or "/dispatch/" in request.url.path
             or "/rerun-from/" in request.url.path
         )

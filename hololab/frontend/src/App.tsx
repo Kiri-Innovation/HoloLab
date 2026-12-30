@@ -3255,7 +3255,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
     onRenamePortalIn: viewingSnapshot ? undefined : renamePortalIn,
     onCreatePortalOutput: viewingSnapshot ? undefined : createPortalOutput,
     onFocusNode: viewingSnapshot ? undefined : focusCanvasNode,
-    casePreviewNodes,
+    casePreviewNodes: viewingSnapshot ? undefined : casePreviewNodes,
     effectiveParamsByNode: Object.fromEntries(
       (viewingSnapshot?.graph.nodes ?? analysisGraphNodes ?? []).map(node => {
         if (viewingSnapshot) return [node.id, node.params];
@@ -3872,6 +3872,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
           }} />
       )}
       {nodeMenu && contextMenuNode && !viewingSnapshot && (() => {
+        const contextMenuIsView = (contextMenuNode.data as ViewNodeData).kind === "view";
         const contextMenuNonJobBuiltin = Boolean(
           contextMenuAlgorithm && (
             isConstantName(contextMenuAlgorithm.pack.name)
@@ -3900,7 +3901,7 @@ function AppInner({ initialWorkflowId, onExitToGallery }: AppInnerProps) {
               : undefined
           }
           casePreviewNodes={casePreviewNodes}
-          onToggleCasePreview={contextMenuAlgorithm && !contextMenuNonJobBuiltin ? role => {
+          onToggleCasePreview={(contextMenuIsView || (contextMenuAlgorithm && !contextMenuNonJobBuiltin)) ? role => {
             setCasePreviewNodes(current => {
               const next = { ...current };
               if (next[role] === contextMenuNode.id) delete next[role];
