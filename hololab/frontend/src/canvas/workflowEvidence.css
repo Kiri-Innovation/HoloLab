@@ -76,7 +76,7 @@ button.hl-variable-mode-toggle:hover:not(:disabled), button.hl-variable-mode-tog
 
 :root[data-theme="dark"] button.hl-evidence-primary { background: var(--media-surface); border-color: var(--media-surface); }
 
-.hl-workflow-sidebar { flex: 1; min-height: 0; overflow: auto; }
+.hl-workflow-sidebar { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; }
 .hl-workflow-checks { border-bottom: 1px solid var(--border); }
 .hl-workflow-checks .hl-capability-panel { position: static; width: auto; max-height: none; border: 0; border-radius: 0; box-shadow: none; }
 .hl-workflow-analysis { padding: var(--space-3); font-size: var(--fs-xs); border-bottom: 1px solid var(--border-subtle); }

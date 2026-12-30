@@ -1,4 +1,7 @@
+.hl-left-sidebar,
 .hl-inspector-sidebar { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface); overflow: hidden; }
+.hl-left-sidebar .hl-pack-palette { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.hl-left-sidebar .hl-pack-palette > :last-child { min-height: 0; overscroll-behavior: contain; }
 .hl-sidebar-content { flex: 1; min-height: 0; overflow: auto; }
 .hl-compute-assignment { padding: 12px 14px 0; display: grid; grid-template-columns: 94px minmax(0, 1fr); align-items: center; gap: 8px; font-size: var(--fs-xs); }
 .hl-compute-assignment select { width: 100%; min-width: 0; text-align: left; }
