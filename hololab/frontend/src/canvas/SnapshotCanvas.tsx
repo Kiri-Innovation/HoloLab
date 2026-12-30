@@ -7,6 +7,7 @@ import { ExecutableNode } from "./AssemblyNode";
 import { ASSEMBLE, assemblyPresentation } from "./assembly";
 import { FrameSelectedShortcut } from "./FrameSelectedShortcut";
 import { CanvasControls } from "./CanvasControls";
+import { useDynamicMinZoom } from "./canvasZoom";
 // Read-only xyflow canvas that renders a past run's frozen graph.
 //
 // Same node cards, same edges, same positions as the draft — but
@@ -560,8 +561,12 @@ export function SnapshotCanvas({
     onEdgeSelectionChange(null);
   };
 
+  const [flowElement, setFlowElement] = useState<HTMLDivElement | null>(null);
+  const dynamicMinZoom = useDynamicMinZoom(flowElement, nodes);
+
   return (
     <CanvasContext.Provider value={snapshotCanvasContext}><ReactFlow
+      ref={setFlowElement}
       nodes={nodes}
       edges={edges}
       nodeTypes={NODE_TYPES}
@@ -582,6 +587,7 @@ export function SnapshotCanvas({
       edgesFocusable={false}
       deleteKeyCode={null}
       fitView
+      minZoom={dynamicMinZoom}
       maxZoom={4}
       proOptions={{ hideAttribution: true }}
     >
