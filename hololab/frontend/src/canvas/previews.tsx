@@ -340,6 +340,9 @@ export function Preview({
   if (spec?.viewer === "ply-3dgs" && storage === 'file') {
     return <GaussianScenePreview url={baseUrl} refreshToken={refreshToken} />;
   }
+  if (spec?.viewer === "open4dgs-plys" && storage === "dir") {
+    return <Open4dgsPlysPreview baseUrl={baseUrl} handleId={handleId} refreshToken={refreshToken} />;
+  }
   if (spec?.viewer === "image" && spec.options?.image_type && storage === "file") {
     return <ImagePreview url={baseUrl} refreshToken={refreshToken} />;
   }
@@ -474,6 +477,8 @@ export function Preview({
       return <GaussianScenePreview url={url} ftgsPly refreshToken={refreshToken} />;
     case "ply-3dgs":
       return <GaussianScenePreview url={url} refreshToken={refreshToken} />;
+    case "open4dgs-plys":
+      return <Open4dgsPlysPreview baseUrl={baseUrl} handleId={handleId} refreshToken={refreshToken} />;
     case "splatv":
       return <SplatvPreview url={url} refreshToken={refreshToken} />;
     case "lagsplat":
@@ -1113,6 +1118,95 @@ function humanBytes(n: number | null | undefined): string {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
   if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+function Open4dgsPlysPreview({
+  baseUrl,
+  handleId,
+  refreshToken = 0,
+}: {
+  baseUrl: string;
+  handleId?: string;
+  refreshToken?: number;
+}) {
+  const [state, setState] = useState<
+    { kind: "loading" } | { kind: "ok"; frames: string[] } | { kind: "err"; message: string }
+  >({ kind: "loading" });
+  const [index, setIndex] = useState(0);
+  const reconnectTick = useReconnectTick();
+  const retry = useRetryTick();
+
+  useEffect(() => {
+    let cancelled = false;
+    setState({ kind: "loading" });
+    setIndex(0);
+    (async () => {
+      try {
+        if (!handleId) throw new Error("open4dgs-plys preview needs a handle id");
+        const summary = await getHandleSummary(handleId);
+        const frames = (summary.fields.entries ?? [])
+          .filter((entry) => !entry.is_dir && /^frame_\d{6}\.ply$/.test(entry.name))
+          .map((entry) => entry.name)
+          .sort();
+        if (frames.length === 0) throw new Error("no frame_XXXXXX.ply files in this open4dgs-plys directory");
+        if (!cancelled) setState({ kind: "ok", frames });
+      } catch (e) {
+        if (!cancelled) setState({ kind: "err", message: (e as Error).message });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [handleId, reconnectTick, retry.tick, refreshToken]);
+
+  if (state.kind === "loading") {
+    return (
+      <div style={PREVIEW_SHELL}>
+        <Status text="loading Open4DGS PLY frames" kind="loading" />
+      </div>
+    );
+  }
+  if (state.kind === "err") {
+    return (
+      <div style={PREVIEW_SHELL}>
+        <Status text={state.message} kind="error" />
+      </div>
+    );
+  }
+
+  const safeIndex = Math.min(index, state.frames.length - 1);
+  const frame = state.frames[safeIndex];
+  const frameUrl = `${baseUrl.replace(/\/$/, "")}/${frame}`;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", minHeight: 0, background: "#111" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "6px 8px", color: "#ddd", fontSize: 11 }}>
+        <button type="button" onClick={() => setIndex((value) => Math.max(0, value - 1))} disabled={safeIndex <= 0}>
+          上一帧
+        </button>
+        <input
+          type="range"
+          min={0}
+          max={state.frames.length - 1}
+          value={safeIndex}
+          onChange={(event) => setIndex(Number(event.target.value))}
+          style={{ flex: 1 }}
+        />
+        <button
+          type="button"
+          onClick={() => setIndex((value) => Math.min(state.frames.length - 1, value + 1))}
+          disabled={safeIndex >= state.frames.length - 1}
+        >
+          下一帧
+        </button>
+        <span>
+          {frame} ({safeIndex + 1}/{state.frames.length})
+        </span>
+      </div>
+      <div style={{ flex: 1, minHeight: 0 }}>
+        <GaussianScenePreview url={frameUrl} refreshToken={refreshToken} />
+      </div>
+    </div>
+  );
 }
 
 function GaussianScenePreview({ url, staticPly = true, ftgsPly = false, k4d = false, refreshToken = 0 }: { url: string; staticPly?: boolean; ftgsPly?: boolean; k4d?: boolean; refreshToken?: number }) {

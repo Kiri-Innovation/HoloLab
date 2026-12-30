@@ -10,3 +10,6 @@ preview_rule:
     viewer: colmap4d
     member: "."
 preview_terminal: true
+summary: summary.py:summary
+summary_role: fields
+
